@@ -182,6 +182,7 @@ export function workflowRunReport(input: {
         inline,
         scriptPersisted: run.scriptPath !== undefined,
         argumentsPresent: workflowInputPresent(input.args),
+        chainedFrom: run.chainedFrom,
       },
       diagnostics?.counts,
     );

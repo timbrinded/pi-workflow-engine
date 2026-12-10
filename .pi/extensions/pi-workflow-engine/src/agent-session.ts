@@ -30,7 +30,7 @@ import { hostToolProxy, isMcpToolName, WorkflowHostToolUnavailableError, type Ho
 import { matchesAgentToolHint, WorkflowToolHintUnavailableError } from "./tool-capabilities.ts";
 import { parseAgentModelRef } from "./model-ref.ts";
 import { truncateText } from "./text.ts";
-import { WORKFLOW_TOOL_NAME, type AgentToolHint } from "./types.ts";
+import { WORKFLOW_RUNS_TOOL_NAME, WORKFLOW_TOOL_NAME, type AgentToolHint } from "./types.ts";
 
 export const FINAL_TOOL = "final_answer";
 /** pi's codemode tool; SDK sessions only have it when their resource loader registers the extension. */
@@ -121,8 +121,9 @@ export async function openAgentSession(input: {
     const matchedToolHints = toolSelection.toolHints.length === 0
       ? new Set<AgentToolHint>()
       : applyDynamicToolHints(session, toolSelection);
-    // A nested run would get its own concurrency cap and budget, so subagents may start one only when allowlisted.
-    if (!opts.tools?.includes(WORKFLOW_TOOL_NAME)) withholdWorkflowTool(session);
+    // A nested run would get its own concurrency cap and budget, so subagents may start one only when allowlisted;
+    // the host's run control tool is withheld the same way.
+    withholdHostTools(session, opts.tools);
     if (opts.requireToolHints) {
       const missing = toolSelection.toolHints.filter((hint) => !matchedToolHints.has(hint));
       if (missing.length > 0) throw new WorkflowToolHintUnavailableError(missing, { hostToolsReachable: rc.hostTools !== undefined });
@@ -219,7 +220,13 @@ export async function promptAgentSession(input: {
     // Detach first: recording publishes usage to the UI and must not be able to skip listener cleanup.
     unlinkPromptAbort();
     unsubscribe();
-    rc.usage.recordAgentSession({ label, phase, messages: [...retriedFailures, ...session.messages] });
+    rc.usage.recordAgentSession({
+      label,
+      phase,
+      messages: [...retriedFailures, ...session.messages],
+      // Options arrive with the phase profile applied, so neither field means nothing routed the agent.
+      hostFallback: opts.model === undefined && opts.profile === undefined,
+    });
   }
 }
 
@@ -390,9 +397,13 @@ function buildToolList(
   return allow;
 }
 
-function withholdWorkflowTool(session: AgentRunnerSession): void {
+/** Host-facing tools this extension registers; subagents load extensions too, so each is withheld unless allowlisted. */
+const HOST_TOOL_NAMES: readonly string[] = [WORKFLOW_TOOL_NAME, WORKFLOW_RUNS_TOOL_NAME];
+
+function withholdHostTools(session: AgentRunnerSession, allowlist: readonly string[] | undefined): void {
+  const withheld = HOST_TOOL_NAMES.filter((name) => !allowlist?.includes(name));
   const active = session.getActiveToolNames();
-  if (active.includes(WORKFLOW_TOOL_NAME)) session.setActiveToolsByName(active.filter((name) => name !== WORKFLOW_TOOL_NAME));
+  if (active.some((name) => withheld.includes(name))) session.setActiveToolsByName(active.filter((name) => !withheld.includes(name)));
 }
 
 function applyDynamicToolHints(

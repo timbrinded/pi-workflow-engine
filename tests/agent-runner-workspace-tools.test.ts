@@ -431,6 +431,34 @@ test("subagents cannot start nested workflows unless their allowlist names the w
   assert.ok(activations.every((tools) => tools.includes("workflow")));
 });
 
+test("subagents do not get the host's workflow_runs tool unless their allowlist names it", async () => {
+  const activations: Array<readonly string[]> = [];
+  const createSession: CreateAgentSession = async () => ({
+    session: createAgentRunnerSession({
+      messages: [assistantTextMessage("done")],
+      async prompt() {},
+      subscribe() {
+        return () => {};
+      },
+      dispose() {},
+      async abort() {},
+      getActiveToolNames() {
+        return ["read", "workflow", "workflow_runs"];
+      },
+      setActiveToolsByName(toolNames) {
+        activations.push(toolNames);
+      },
+    }),
+  });
+
+  await runAgent(createRunContext({ createSession }), "hello", { label: "default-tools" });
+  assert.deepEqual(activations, [["read"]]);
+
+  activations.length = 0;
+  await runAgent(createRunContext({ createSession }), "hello", { label: "runs-allowed", tools: ["read", "workflow_runs"] });
+  assert.deepEqual(activations.at(-1), ["read", "workflow_runs"]);
+});
+
 test("external-search tool hints select web capabilities but exclude local and mutating search tools", async () => {
   const cases = [
     ["web_search", "Search the internet and return webpage URLs", true],

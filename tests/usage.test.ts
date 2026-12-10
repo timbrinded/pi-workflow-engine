@@ -315,3 +315,34 @@ test("tool results that report usage, such as codemode classifier calls, count t
   assert.equal(agent?.usage.output, 12);
   assert.ok(Math.abs((agent?.usage.cost.total ?? 0) - 0.015) < 1e-9);
 });
+
+test("the host-facing usage line adds the model mix, most-used first, and the agents that fell back to the host model", () => {
+  const recorder = createWorkflowUsageRecorder();
+  const run = (label: string, model: string, hostFallback?: boolean) =>
+    recorder.recordAgentSession({ label, hostFallback, messages: [assistantUsage({ provider: "openai", model, costTotal: 0.01 })] });
+  run("find:a", "gpt-5-mini");
+  run("synth", "gpt-5.5", true);
+  run("find:b", "gpt-5-mini");
+  run("verify", "gpt-5.5", true);
+  run("find:c", "gpt-5-mini");
+  recorder.recordAgentSession({ label: "unnamed", messages: [assistantUsage({ costTotal: 0.01 })] });
+
+  const snapshot = recorder.snapshot();
+  assert.deepEqual(snapshot.agents.map((agent) => agent.hostFallback), [undefined, true, undefined, true, undefined, undefined]);
+  assert.match(
+    formatWorkflowUsageLine(snapshot, { models: true }) ?? "",
+    / · agents 6 · models openai\/gpt-5-mini ×3, openai\/gpt-5\.5 ×2 · 2 fell back to the host model \(no model or profile\)$/,
+  );
+  // Other surfaces keep the compact line.
+  assert.match(formatWorkflowUsageLine(snapshot) ?? "", / · agents 6$/);
+});
+
+test("a usage snapshot with a host-fallback flag still validates, and a malformed flag does not", () => {
+  const recorder = createWorkflowUsageRecorder();
+  recorder.recordAgentSession({ label: "host", hostFallback: true, messages: [assistantUsage({ provider: "anthropic", model: "claude" })] });
+  const snapshot = recorder.snapshot();
+  assert.ok(formatWorkflowUsageLine(snapshot, { models: true })?.endsWith("models anthropic/claude ×1 · 1 fell back to the host model (no model or profile)"));
+
+  const malformed = { ...snapshot, agents: snapshot.agents.map((agent) => ({ ...agent, hostFallback: "yes" })) };
+  assert.equal(formatWorkflowUsageLine(malformed, { models: true }), undefined);
+});

@@ -1,6 +1,11 @@
 import { join } from "node:path";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { BackgroundWorkflowCoordinator, backgroundOrigin, type BackgroundRunTranscript } from "./background-workflows.ts";
+import {
+  BackgroundWorkflowCoordinator,
+  backgroundOrigin,
+  type BackgroundDeliveryOrigin,
+  type BackgroundRunTranscript,
+} from "./background-workflows.ts";
 import { createWorkflowRunId, WORKFLOW_RUNS_DIR } from "./journal.ts";
 import type { ResolvedWorkflowRunOptions } from "./options.ts";
 import { unknownErrorMessage } from "./unknown-error.ts";
@@ -19,6 +24,10 @@ export interface BackgroundWorkflowToolStartInput {
   readonly options: ResolvedWorkflowRunOptions;
   /** Deliver the completion with a new agent turn instead of silently. */
   readonly wakeOnComplete?: boolean;
+  /** The wake group, and the Dynamax request and turn pool remainder the run's wake continues. */
+  readonly delivery?: BackgroundDeliveryOrigin;
+  /** When the request the run serves was made; an automatic resume keeps its original run's. Defaults to now. */
+  readonly requestedAt?: number;
   /** `remember` hands the settled run's transcript text to its delivery. */
   readonly execute: (
     ctx: ExtensionContext,
@@ -48,7 +57,7 @@ export async function startBackgroundWorkflowTool(
     inspect: false,
     resultViewer: "skip",
     runId,
-    background: backgroundOrigin(input.ctx, Date.now(), input.wakeOnComplete),
+    background: backgroundOrigin(input.ctx, input.requestedAt ?? Date.now(), input.wakeOnComplete, input.delivery),
   };
   let scriptPersisted = false;
   try {
@@ -80,11 +89,18 @@ export async function startBackgroundWorkflowTool(
       isError: true,
     };
   }
+  const wakeGroup = input.delivery?.wakeGroup;
+  const stillRunning = input.coordinator.stillRunningLines(input.ctx, new Set([runId]));
+  const lines = [
+    `Background workflow "${input.name}" started.`,
+    `Run ID: ${runId}`,
+    `Durable record: .pi/.workflow-runs/${runId}.run.json`,
+    ...(scriptPersisted ? [`Script: ${join(WORKFLOW_RUNS_DIR, workflowRunScriptFile(runId))}`] : []),
+    ...(wakeGroup === undefined ? [] : [`Wake group: ${wakeGroup}; its members deliver together once the last of them settles.`]),
+    ...(stillRunning.length === 0 ? [] : ["", ...stillRunning]),
+  ];
   return {
-    content: [{
-      type: "text",
-      text: `Background workflow "${input.name}" started.\nRun ID: ${runId}\nDurable record: .pi/.workflow-runs/${runId}.run.json${scriptPersisted ? `\nScript: ${join(WORKFLOW_RUNS_DIR, workflowRunScriptFile(runId))}` : ""}`,
-    }],
-    details: { background: true, state: "running", name: input.name, runId },
+    content: [{ type: "text", text: lines.join("\n") }],
+    details: { background: true, state: "running", name: input.name, runId, ...(wakeGroup === undefined ? {} : { wakeGroup }) },
   };
 }

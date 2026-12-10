@@ -196,6 +196,12 @@ test("the workflow tool call names the workflow, its detail and tags", () => {
 
   const streaming = plain(workflowToolCallLine({ script: "export const meta = { name: \"repo" }, 80, theme));
   assert.equal(streaming, "▸ workflow inline");
+
+  // A preflight ignores every run option, so its tag replaces them.
+  assert.equal(
+    plain(workflowToolCallLine({ name: "code-review", args: "HEAD~3", background: true, validateOnly: true }, 80, theme)),
+    "▸ workflow code-review · HEAD~3 (validate only)",
+  );
 });
 
 test("the workflow tool row shows a live marker, a background receipt, and errors", () => {

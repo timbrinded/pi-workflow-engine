@@ -1,15 +1,23 @@
 import { fileURLToPath } from "node:url";
 import { Type } from "typebox";
-import { getSelectListTheme, keyText, VERSION, type ExtensionAPI, type ExtensionCommandContext, type ExtensionContext } from "@earendil-works/pi-coding-agent";
-import type { AutocompleteItem, SelectItem } from "@earendil-works/pi-tui";
-import type { WorkflowProgressSnapshot } from "./src/progress-types.ts";
-import type { WorkflowRunState } from "./src/workflow-run-record.ts";
 import {
+  getSelectListTheme,
+  keyText,
+  VERSION,
+  type ExtensionAPI,
+  type ExtensionCommandContext,
+  type ExtensionContext,
+  type ExtensionToolContext,
+} from "@earendil-works/pi-coding-agent";
+import type { AutocompleteItem, SelectItem } from "@earendil-works/pi-tui";
+import {
+  WORKFLOW_RUNS_TOOL_NAME,
   WORKFLOW_TOOL_NAME,
   type LoadedWorkflow,
   type WorkflowModule,
   type WorkflowProgressSource,
   type WorkflowRef,
+  type WorkflowRunInput,
   type WorkflowRunMetadata,
 } from "./src/types.ts";
 import { showWorkflowInspector } from "./src/ui/workflow-inspector.ts";
@@ -17,7 +25,6 @@ import { WorkflowPicker } from "./src/ui/workflow-picker.ts";
 import type { PerfSink } from "./src/perf.ts";
 import type { DiscoverWorkflowsOptions } from "./src/discovery.ts";
 import { registerDynamax, resolveTurnBudget, type DynamaxHandle } from "./src/dynamax.ts";
-import { sessionKey } from "./src/session-identity.ts";
 import { resolveDynamaxShortcuts, type DynamaxShortcuts } from "./src/dynamax-shortcuts.ts";
 import { ReviewSessionCoordinator } from "./src/review/review-session-coordinator.ts";
 import { isWorkflowResult, renderWorkflowResult, type WorkflowResultHints } from "./src/ui/workflow-result-renderer.ts";
@@ -51,13 +58,35 @@ import { formatWorkflowInspection, workflowInspectionSnapshot } from "./src/ui/w
 import { workflowUsageForPi, type WorkflowUsageSnapshot } from "./src/usage.ts";
 import { unknownErrorMessage } from "./src/unknown-error.ts";
 import { formatScriptLineExcerpt } from "./src/script-error-location.ts";
-import { createHostToolBridge } from "./src/host-tools.ts";
+import { createHostToolBridge, isMcpToolName } from "./src/host-tools.ts";
 import { appendSectionToForcedPrompt } from "./src/prompt-sections.ts";
 import { WORKFLOWS_SECTION, WorkflowCatalogPrompt } from "./src/workflow-catalog.ts";
 import { registerWorkflowSizeCommand, resolveWorkflowSize, workflowSettingsPaths } from "./src/workflow-settings.ts";
 import { isRecord } from "./src/guards.ts";
-import { INVALID_WORKFLOW_INVOCATION_MESSAGE, normalizeWorkflowToolRequest, workflowToolReach } from "./src/workflow-tool-request.ts";
+import {
+  INVALID_WORKFLOW_INVOCATION_MESSAGE,
+  normalizeWorkflowToolRequest,
+  workflowToolReach,
+  type WorkflowToolRequest,
+} from "./src/workflow-tool-request.ts";
 import { workflowArgsText } from "./src/workflow-input.ts";
+import { WorkflowInspections, type ActiveWorkflowInspection, type LastWorkflowInspection } from "./src/workflow-inspections.ts";
+import {
+  executeWorkflowRunsTool,
+  formatStillRunningLines,
+  WORKFLOW_RUNS_WAIT_DEFAULT_MS,
+  WORKFLOW_RUNS_WAIT_MAX_MS,
+} from "./src/workflow-runs-tool.ts";
+import { isWakeGroup } from "./src/workflow-run-background.ts";
+import { sessionWorkflowRunIds, WORKFLOW_RESULT_CUSTOM_TYPE } from "./src/session-workflow-runs.ts";
+import { resolveWorkflowRunInputs } from "./src/workflow-run-inputs.ts";
+import { registerWorkflowLedger } from "./src/workflow-ledger.ts";
+import { ProjectWorkflowRunStore } from "./src/workflow-run-store.ts";
+import { formatWorkflowCapacityLine, resolveWorkflowCapacity } from "./src/workflow-capacity.ts";
+import { workflowPreflightResult, type WorkflowPreflight, type WorkflowPreflightResult } from "./src/workflow-preflight.ts";
+import { toolHintMatches } from "./src/tool-capabilities.ts";
+
+export type { ActiveWorkflowInspection, LastWorkflowInspection } from "./src/workflow-inspections.ts";
 
 /** Extension root (this file lives in <repo>/.pi/extensions/pi-workflow-engine/index.ts). */
 const EXTENSION_DIR = fileURLToPath(new URL(".", import.meta.url));
@@ -201,29 +230,15 @@ async function selectWorkflowValue(workflows: ReadonlyMap<string, WorkflowModule
   return choices.find((choice) => choice.display === selected)?.value;
 }
 
-export interface LastWorkflowInspection {
-  readonly name: string;
-  readonly args: string;
-  readonly completedAt: number;
-  readonly snapshot: WorkflowProgressSnapshot;
-  readonly state?: () => WorkflowRunState;
-}
+const workflowInspections = new WeakMap<ExtensionAPI, WorkflowInspections>();
 
-export interface ActiveWorkflowInspection {
-  readonly name: string;
-  readonly args: string;
-  readonly startedAt: number;
-  readonly snapshot: () => WorkflowProgressSnapshot;
-  readonly state?: () => WorkflowRunState;
-  readonly skipAgent?: (agentId: number) => boolean;
+function inspectionsFor(pi: ExtensionAPI): WorkflowInspections {
+  const existing = workflowInspections.get(pi);
+  if (existing) return existing;
+  const created = new WorkflowInspections();
+  workflowInspections.set(pi, created);
+  return created;
 }
-
-interface SessionWorkflowInspections {
-  last?: LastWorkflowInspection;
-  active?: ActiveWorkflowInspection;
-}
-
-const workflowInspections = new WeakMap<ExtensionAPI, Map<string, SessionWorkflowInspections>>();
 
 export async function openWorkflowInspector(ctx: ExtensionContext, inspection: LastWorkflowInspection | ActiveWorkflowInspection): Promise<void> {
   if (!ctx.hasUI || ctx.mode !== "tui") {
@@ -232,21 +247,17 @@ export async function openWorkflowInspector(ctx: ExtensionContext, inspection: L
   }
   // Only a live inspection can skip agents; a finished one is a snapshot.
   const controls = "skipAgent" in inspection ? { skipAgent: inspection.skipAgent } : undefined;
-  await showWorkflowInspector(ctx.ui, () => workflowInspectionSnapshot(inspection), () => ({ state: inspection.state?.() }), controls);
+  await showWorkflowInspector(
+    ctx.ui,
+    () => workflowInspectionSnapshot(inspection),
+    () => ({ state: inspection.state?.(), chainedFrom: inspection.chainedFrom }),
+    controls,
+  );
 }
 
-function workflowInspectionState(pi: ExtensionAPI, ctx: ExtensionContext): SessionWorkflowInspections {
-  const sessions = workflowInspections.get(pi) ?? new Map<string, SessionWorkflowInspections>();
-  const key = sessionKey(ctx);
-  const state = sessions.get(key) ?? {};
-  sessions.set(key, state);
-  workflowInspections.set(pi, sessions);
-  return state;
-}
-
+/** The newest run still executing in this session, else the last one to finish. */
 async function openAvailableWorkflowInspector(pi: ExtensionAPI, ctx: ExtensionContext): Promise<void> {
-  const state = workflowInspectionState(pi, ctx);
-  const inspection = state.active ?? state.last;
+  const inspection = inspectionsFor(pi).current(ctx);
   if (!inspection) {
     ctx.ui.notify("No workflow inspector is available yet", "warning");
     return;
@@ -254,8 +265,27 @@ async function openAvailableWorkflowInspector(pi: ExtensionAPI, ctx: ExtensionCo
   await openWorkflowInspector(ctx, inspection);
 }
 
-function bindActiveWorkflowInspection(name: string, args: string, source: WorkflowProgressSource): ActiveWorkflowInspection {
-  return { name, args, startedAt: Date.now(), snapshot: () => source.snapshot(), state: source.state, skipAgent: source.skipAgent };
+function bindActiveWorkflowInspection(
+  name: string,
+  args: string,
+  source: WorkflowProgressSource,
+  options: Pick<ResolvedWorkflowRunOptions, "background" | "fromRuns">,
+  settled: Promise<WorkflowRunReport | undefined>,
+): ActiveWorkflowInspection {
+  const { runId, startedAt } = source.snapshot();
+  return {
+    runId,
+    name,
+    args,
+    startedAt,
+    background: options.background !== undefined,
+    chainedFrom: options.fromRuns?.map((run) => run.runId),
+    snapshot: () => source.snapshot(),
+    state: source.state,
+    skipAgent: source.skipAgent,
+    diagnostics: source.diagnostics,
+    settled,
+  };
 }
 
 export function buildTemporaryWorkflowAuthorPrompt(brief: string): string {
@@ -294,20 +324,31 @@ export function inlineCompileErrorResult(message: string, excerpt?: string): Wor
   return workflowToolError(excerpt === undefined ? text : `${text}\n${excerpt}`, { error: "inline_compile_error", message });
 }
 
+function unknownWorkflowResult(name: string, workflows: ReadonlyMap<string, unknown>): WorkflowToolErrorResult<unknown> {
+  const available = [...workflows.keys()].join(", ") || "(none)";
+  return workflowToolError(`Unknown workflow "${name}". Available: ${available}`, { error: "unknown_workflow", available });
+}
+
 function invalidScriptPathResult(message: string): WorkflowToolErrorResult {
   return workflowToolError(message, { error: "invalid_script_path", message });
 }
 
-/** Compile the tool's inline `script` or `scriptPath` file, shaping contract failures as tool errors. */
-async function compileInlineToolWorkflow(
+type InlineToolRequest = { readonly kind: "inline"; readonly script: string } | { readonly kind: "script-path"; readonly scriptPath: string };
+
+/**
+ * Compile the tool's inline `script` or `scriptPath` file with `compile` (a run's compiler, or the `validateOnly`
+ * preflight), shaping contract failures as tool errors.
+ */
+async function compileInlineToolWorkflow<T extends object>(
   cwd: string,
-  request: { readonly kind: "inline"; readonly script: string } | { readonly kind: "script-path"; readonly scriptPath: string },
-): Promise<LoadedWorkflow | WorkflowToolErrorResult> {
+  request: InlineToolRequest,
+  compile: (inline: InlineWorkflowModule, source: string) => T,
+): Promise<T | WorkflowToolErrorResult> {
   const [inline, scriptFile] = await Promise.all([loadInlineWorkflow(), loadWorkflowScriptFile()]);
   let source: string | undefined;
   try {
     source = request.kind === "inline" ? request.script : await scriptFile.readWorkflowScriptFile(cwd, request.scriptPath);
-    return inline.compileInlineWorkflow(source);
+    return compile(inline, source);
   } catch (error) {
     if (error instanceof scriptFile.WorkflowScriptPathError) return invalidScriptPathResult(error.message);
     if (error instanceof inline.InlineWorkflowCompileError) {
@@ -316,6 +357,39 @@ async function compileInlineToolWorkflow(
     }
     throw error;
   }
+}
+
+/**
+ * `validateOnly`: compile and lint a script, or read a registered workflow's meta, and report what a run would get,
+ * the capacity line and the installed tools each `toolHints` category matches. No run record, agent or budget.
+ */
+async function validateWorkflowToolRequest(
+  pi: ExtensionAPI,
+  ctx: ExtensionToolContext,
+  request: Exclude<WorkflowToolRequest, { readonly kind: "error" }>,
+): Promise<WorkflowPreflightResult | WorkflowToolErrorResult<unknown>> {
+  let checked: Pick<WorkflowPreflight, "kind" | "meta" | "lint" | "agentCallSites">;
+  if (request.kind === "named") {
+    const workflows = await discoverForSession(ctx);
+    const named = workflows.get(request.name);
+    if (!named) return unknownWorkflowResult(request.name, workflows);
+    // A saved script compiled at discovery and keeps its lint warnings; a TypeScript workflow was never linted.
+    checked = { kind: "registered", meta: named.meta, lint: named.lintWarnings && { errors: [], warnings: named.lintWarnings } };
+  } else {
+    const preflight = await compileInlineToolWorkflow(ctx.cwd, request, (inline, source) => inline.preflightInlineWorkflow(source));
+    if ("isError" in preflight) return preflight;
+    checked = { kind: "script", ...preflight };
+  }
+  // pi's own and extension tools reach every run; host MCP tools only through a synchronous run's bridge.
+  const installed = [
+    ...pi.getAllTools().filter((tool) => !isMcpToolName(tool.name) && tool.name !== WORKFLOW_TOOL_NAME && tool.name !== WORKFLOW_RUNS_TOOL_NAME),
+    ...createHostToolBridge(() => pi.getAllTools(), ctx).tools(),
+  ];
+  return workflowPreflightResult({
+    ...checked,
+    capacity: formatWorkflowCapacityLine(await resolveWorkflowCapacity(ctx)),
+    toolHints: toolHintMatches(installed),
+  });
 }
 
 export type WorkflowPickerSelection =
@@ -379,38 +453,53 @@ async function executeResolvedWorkflow(
   const { perfRecorder } = hooks;
   const { runResolvedWorkflow } = await loadEngine();
   let liveInspection: ActiveWorkflowInspection | undefined;
-  const inspections = workflowInspectionState(pi, ctx);
+  const inspections = inspectionsFor(pi).forSession(ctx);
   const args = workflowArgsText(input);
-  return await executeWorkflowInvocation({
-    ctx,
-    name,
-    mod,
-    args: input,
-    options,
-    perfRecorder,
-    runResolvedWorkflow,
-    resolveWorkflow: (ref) => resolveWorkflowRef(ctx, ref, perfRecorder),
-    onSettled: hooks.onSettled,
-    onProgressSource(source) {
-      if (source) {
-        liveInspection = bindActiveWorkflowInspection(name, args, source);
-        inspections.active = liveInspection;
-      } else if (inspections.active === liveInspection) {
-        inspections.active = undefined;
-        liveInspection = undefined;
-      }
-    },
-    onProgressSnapshot(snapshot) {
-      // The durable state settles after this final snapshot; keep reading it from the live source.
-      inspections.last = { name, args, completedAt: snapshot.doneAt ?? Date.now(), snapshot, state: liveInspection?.state };
-    },
-  });
+  // Resolves once the run's record has settled, so a `workflow_runs` wait then reads its final state.
+  const settled = Promise.withResolvers<WorkflowRunReport | undefined>();
+  let report: WorkflowRunReport | undefined;
+  try {
+    return await executeWorkflowInvocation({
+      ctx,
+      name,
+      mod,
+      args: input,
+      options,
+      perfRecorder,
+      runResolvedWorkflow,
+      resolveWorkflow: (ref) => resolveWorkflowRef(ctx, ref, perfRecorder),
+      onSettled(settledReport) {
+        report = settledReport;
+        hooks.onSettled?.(settledReport);
+      },
+      onProgressSource(source) {
+        // The run stays listed until its record settles below, not just until its progress source clears.
+        if (!source) return;
+        liveInspection = bindActiveWorkflowInspection(name, args, source, options, settled.promise);
+        inspections.active.set(liveInspection.runId, liveInspection);
+      },
+      onProgressSnapshot(snapshot) {
+        // The durable state settles after this final snapshot; keep reading it from the live source.
+        inspections.last = {
+          name,
+          args,
+          completedAt: snapshot.doneAt ?? Date.now(),
+          snapshot,
+          state: liveInspection?.state,
+          chainedFrom: liveInspection?.chainedFrom,
+        };
+      },
+    });
+  } finally {
+    if (liveInspection && inspections.active.get(liveInspection.runId) === liveInspection) inspections.active.delete(liveInspection.runId);
+    settled.resolve(report);
+  }
 }
 
 function publishWorkflowResult(pi: ExtensionAPI, envelope: WorkflowResultEnvelope): void {
   pi.sendMessage(
     {
-      customType: "workflow-result",
+      customType: WORKFLOW_RESULT_CUSTOM_TYPE,
       content: formatWorkflowResultForContext(envelope),
       display: true,
       details: envelope,
@@ -432,7 +521,9 @@ function createReviewSessionCoordinator(pi: ExtensionAPI): ReviewSessionCoordina
 export default function workflowEngine(pi: ExtensionAPI, shortcuts: DynamaxShortcuts = resolveDynamaxShortcuts()): void {
   assertSupportedPiVersion(VERSION);
   const reviewSessions = createReviewSessionCoordinator(pi);
-  const backgroundWorkflows = new BackgroundWorkflowCoordinator(pi);
+  const backgroundWorkflows = new BackgroundWorkflowCoordinator(pi, {
+    stillRunning: (ctx, excludeRunIds) => formatStillRunningLines(inspectionsFor(pi).activeRuns(ctx), excludeRunIds),
+  });
   const sessionProjectDir = trackProjectWorkflowDir(pi);
   const workflowRuns = new WorkflowRunController(backgroundWorkflows, {
     async resolveWorkflow(name, ctx) {
@@ -450,13 +541,17 @@ export default function workflowEngine(pi: ExtensionAPI, shortcuts: DynamaxShort
       return [...(await discoverForSession(ctx)).values()].map((workflow) => workflow.meta);
     },
     size: (ctx) => resolveWorkflowSize(workflowSettingsPaths(ctx.cwd)).size,
+    capacity: async (ctx) => formatWorkflowCapacityLine(await resolveWorkflowCapacity(ctx)),
   });
   // Before Dynamax, so the stable catalog section precedes the per-turn opt-in section.
   registerWorkflowCatalog(pi, workflowCatalog);
   registerWorkflowSizeCommand(pi, (ctx) => workflowCatalog.forget(ctx));
   const dynamax = registerDynamax(pi, shortcuts, { openInspector: (ctx) => openAvailableWorkflowInspector(pi, ctx) });
-  registerWorkflowModelProfileCommand(pi);
+  backgroundWorkflows.onDynamaxContinuation((ctx, continuation) => dynamax.armContinuation(ctx, continuation));
+  // The catalog's capacity line names the profile routes, so a route change rebuilds it.
+  registerWorkflowModelProfileCommand(pi, (ctx) => workflowCatalog.forget(ctx));
   registerWorkflowRunCommand(pi, workflowRuns);
+  registerWorkflowLedger(pi);
   pi.on("session_start", async (_event, ctx) => {
     await backgroundWorkflows.sessionStarted(ctx);
     await workflowRuns.sessionStarted(ctx);
@@ -467,8 +562,7 @@ export default function workflowEngine(pi: ExtensionAPI, shortcuts: DynamaxShort
   pi.on("session_shutdown", async (_event, ctx) => {
     workflowRuns.sessionShutdown(ctx);
     await backgroundWorkflows.sessionShutdown(ctx);
-    const key = sessionKey(ctx);
-    workflowInspections.get(pi)?.delete(key);
+    inspectionsFor(pi).forget(ctx);
     reviewSessions.dispose(ctx);
   });
   if (shortcuts.results) {
@@ -480,18 +574,23 @@ export default function workflowEngine(pi: ExtensionAPI, shortcuts: DynamaxShort
     });
   }
 
-  pi.registerMessageRenderer("workflow-result", (message, { expanded }, theme) => {
+  pi.registerMessageRenderer(WORKFLOW_RESULT_CUSTOM_TYPE, (message, { expanded }, theme) => {
     const details = message.details;
     const view = isWorkflowResult(details) ? details : { name: "workflow", result: details ?? message.content };
     return renderWorkflowResult(view, expanded, theme, workflowResultHints(shortcuts));
   });
 
   pi.registerCommand("workflow:inspector", {
-    description: "Open the current, last, or a retained run inspector",
+    description: "Open the current, last, or a given run's inspector (live while it runs in this session)",
     getArgumentCompletions: (argumentPrefix) => workflowRuns.inspectorArgumentCompletions(argumentPrefix),
     handler: async (args: string, ctx: ExtensionCommandContext) => {
       const trimmed = args.trim();
       if (trimmed && trimmed !== "last") {
+        const live = inspectionsFor(pi).activeRun(ctx, trimmed);
+        if (live) {
+          await openWorkflowInspector(ctx, live);
+          return;
+        }
         if (await workflowRuns.inspectStoredRun(ctx, trimmed)) return;
         ctx.ui.notify(`Workflow run ${trimmed} was not found.`, "warning");
         return;
@@ -554,6 +653,7 @@ export default function workflowEngine(pi: ExtensionAPI, shortcuts: DynamaxShort
   });
 
   registerWorkflowTool(pi, reviewSessions, backgroundWorkflows, shortcuts, dynamax);
+  registerWorkflowRunsTool(pi, backgroundWorkflows);
 }
 
 /** Add the `<workflows>` catalog to every run that can call the workflow tool. */
@@ -607,7 +707,7 @@ function registerWorkflowTool(
       "Set `profile: \"small\"`, `\"medium\"`, or `\"big\"` on every `api.agent()` call so the user's central model routes apply; use `model`/`thinkingLevel` only for an intentional override.",
       "When using `isolation: \"worktree\"`, `api.agent()` returns `{ result, patch, changed }`; use `.result` for the answer and `.patch` for the isolated diff.",
       "Host MCP tools reach subagents only in synchronous workflow tool runs, never in background runs.",
-      "Set background: true only when the user explicitly wants the workflow to continue after this tool call; the tool returns a durable run ID and completion is delivered later.",
+      "Set background: true only when the user explicitly wants the workflow to continue after this tool call, or the `<dynamax>` section allows it; the tool returns a durable run ID and completion is delivered later.",
       "Set autoResumeOnUsageLimit: true only for an explicitly backgrounded workflow when the user wants bounded automatic continuation after a recognized provider usage window.",
       "Set resumeEditedWorkflow: true only with resumeFromRunId when the user explicitly accepts reusing behaviorally identical calls after workflow source edits.",
     ],
@@ -626,8 +726,18 @@ function registerWorkflowTool(
             "Arguments for the workflow: a string (e.g. target or focus) or any JSON value. The workflow reads the value as `api.input` and its text (JSON for non-strings) as `api.args`.",
         }),
       ),
-      concurrency: Type.Optional(Type.Number({ description: "Optional per-run agent concurrency cap" })),
-      parallelSubmissionLimit: Type.Optional(Type.Number({ description: "Optional limit for eagerly submitted parallel thunks" })),
+      concurrency: Type.Optional(
+        Type.Number({
+          description:
+            "Agents this run executes at once; default the user's PI_WORKFLOW_CONCURRENCY, else min(8, max(2, CPU count)), clamped to 1-64. Leave unset unless the user asks or a provider rate-limits: a lower cap makes agents wait for a slot, and the result's Time line says when it throttled the run",
+        }),
+      ),
+      parallelSubmissionLimit: Type.Optional(
+        Type.Number({
+          description:
+            "How many parallel() thunks start ahead of a free concurrency slot; default twice the concurrency. Leave unset unless the user asks or a provider rate-limits: the concurrency cap already bounds running agents",
+        }),
+      ),
       maxAgents: Type.Optional(
         Type.Integer({
           description: `Maximum live model calls started across this run; replay hits are excluded; clamped to ${WORKFLOW_MAX_AGENTS_MIN}-${WORKFLOW_MAX_AGENTS_MAX}. Leave unset for a registered workflow unless the user asks for a cap: it sizes its own stages`,
@@ -660,12 +770,37 @@ function registerWorkflowTool(
           description: "Maximum delay accepted from a provider reset hint before automatic resume",
         }),
       ),
-      perf: Type.Optional(Type.Boolean({ description: "Include workflow performance timing aggregates in the result details" })),
+      perf: Type.Optional(
+        Type.Boolean({
+          description:
+            "Add the engine's internal timing aggregates to the result. Leave unset unless the user asks to profile the engine: every result's Health block already has a Time line with wall time, queue wait and the slowest agents",
+        }),
+      ),
       resumeFromRunId: Type.Optional(Type.String({ minLength: 1, description: "Workflow run id to resume from by replaying matching completed agent results" })),
       resumeEditedWorkflow: Type.Optional(
         Type.Boolean({ description: "With resumeFromRunId, ignore only workflow-source fingerprint changes while retaining all other replay checks" }),
       ),
       background: Type.Optional(Type.Boolean({ description: "Return a durable run ID immediately and deliver completion to this conversation later" })),
+      validateOnly: Type.Optional(
+        Type.Boolean({
+          description:
+            "Check the workflow without running it: compile and lint a script or scriptPath, or read a registered name's meta. Returns the meta and phases, the agent() call sites, lint errors and warnings with their lines, the Workflow capacity line, and the installed tools each toolHints category matches. Starts no run, agent or record and spends no budget; every other option is ignored",
+        }),
+      ),
+      inputFromRun: Type.Optional(
+        Type.Union([Type.String({ minLength: 1 }), Type.Array(Type.String({ minLength: 1 }), { minItems: 1 })], {
+          description:
+            "Run ID, or a list of them, of completed workflow runs whose results this conversation received: the script reads each run's full result, uncut, as `api.fromRuns[runId]`. Use it to hand one phase's result to the next instead of copying it into args or the script",
+        }),
+      ),
+      wakeGroup: Type.Optional(
+        Type.String({
+          minLength: 1,
+          maxLength: 64,
+          description:
+            "With background: true, a short label (letters, digits, . _ : -) shared by background runs whose results you want together: each member's completion arrives silently until the last of them settles, whose delivery carries every member's result and, when they wake you, wakes you once",
+        }),
+      ),
     }),
     renderCall(args, theme) {
       return renderWorkflowToolCall(args, theme);
@@ -676,12 +811,23 @@ function registerWorkflowTool(
     async execute(_toolCallId, params, signal, onUpdate, ctx) {
       const request = normalizeWorkflowToolRequest(params);
       if (request.kind === "error") return invalidWorkflowInvocationResult();
+      // A preflight runs nothing, so no run option, budget check or run mode applies to it.
+      if (params.validateOnly === true) return await validateWorkflowToolRequest(pi, ctx, request);
       const resumeFromRunId = params.resumeFromRunId?.trim();
       if (params.resumeFromRunId !== undefined && resumeFromRunId === "") {
         return workflowToolError("resumeFromRunId must be non-empty.", { error: "invalid_resume_from_run_id" });
       }
       if (params.resumeEditedWorkflow && !resumeFromRunId) {
         return workflowToolError("resumeEditedWorkflow requires resumeFromRunId.", { error: "invalid_edited_workflow_resume" });
+      }
+      if (params.wakeGroup !== undefined && !params.background) {
+        return workflowToolError("wakeGroup requires background: true.", { error: "invalid_wake_group" });
+      }
+      if (params.wakeGroup !== undefined && !isWakeGroup(params.wakeGroup)) {
+        return workflowToolError(
+          "wakeGroup must be a short label: a letter or digit, then up to 63 letters, digits, '.', '_', ':' or '-'.",
+          { error: "invalid_wake_group" },
+        );
       }
       if (params.background) {
         const unavailable = backgroundUnavailableResult(ctx.mode);
@@ -694,6 +840,17 @@ function registerWorkflowTool(
           `The user's +${budget.total} output-token budget for this turn is spent by its earlier workflow runs. Do not start another workflow this turn unless the user raises the budget.`,
           { error: "turn_budget_spent", total: budget.total },
         );
+      }
+      let fromRuns: readonly WorkflowRunInput[] | undefined;
+      if (params.inputFromRun !== undefined) {
+        // Only runs this session received a result for: a run id read from elsewhere may name a planted record.
+        const inputs = await resolveWorkflowRunInputs(
+          params.inputFromRun,
+          sessionWorkflowRunIds(ctx.sessionManager.getEntries()),
+          new ProjectWorkflowRunStore(ctx.cwd),
+        );
+        if (inputs.kind === "error") return workflowToolError(inputs.message, { error: "invalid_input_from_run", runIds: inputs.runIds });
+        fromRuns = inputs.runs;
       }
 
       const runOptions = resolveWorkflowRunOptions({
@@ -708,6 +865,7 @@ function registerWorkflowTool(
         budget: budget.budget,
         perf: params.perf,
         resumeFromRunId,
+        fromRuns,
         // Rerunning an edited script file is the point of scriptPath; each call's own replay identity still guards reuse.
         resumeEditedWorkflow: params.resumeEditedWorkflow === true || request.kind === "script-path",
         signal,
@@ -719,14 +877,11 @@ function registerWorkflowTool(
       if (request.kind === "named") {
         const workflows = await discoverForSession(ctx, { perf: perfRecorder });
         const named = workflows.get(request.name);
-        if (!named) {
-          const available = [...workflows.keys()].join(", ") || "(none)";
-          return workflowToolError(`Unknown workflow "${request.name}". Available: ${available}`, { error: "unknown_workflow", available });
-        }
+        if (!named) return unknownWorkflowResult(request.name, workflows);
         mod = named;
         resultName = request.name;
       } else {
-        const compiled = await compileInlineToolWorkflow(ctx.cwd, request);
+        const compiled = await compileInlineToolWorkflow(ctx.cwd, request, (inline, source) => inline.compileInlineWorkflow(source));
         if ("isError" in compiled) return compiled;
         mod = compiled;
         resultName = mod.meta.name;
@@ -735,13 +890,20 @@ function registerWorkflowTool(
       // Omitted args match a slash command without arguments; any other value, null included, is kept verbatim.
       const resultArgs: unknown = params.args === undefined ? "" : params.args;
       if (params.background) {
+        const orchestrating = dynamax.isActive(ctx);
         return await startBackgroundWorkflowTool({
           coordinator: backgroundWorkflows,
           ctx,
           name: resultName,
           options: runOptions,
-          // Under Dynamax the agent is orchestrating, so its completion starts a turn to act on the result.
-          wakeOnComplete: dynamax.isActive(ctx),
+          // Under Dynamax the agent is orchestrating, so its completion starts a turn to act on the result,
+          // and that turn continues this request with what the turn pool has left.
+          wakeOnComplete: orchestrating,
+          delivery: {
+            wakeGroup: params.wakeGroup,
+            dynamaxContinuation: orchestrating,
+            turnBudgetRemaining: orchestrating ? turnBudget?.remaining() : undefined,
+          },
           async execute(backgroundCtx, backgroundOptions, remember) {
             const envelope = await executeResolvedWorkflow(
               pi,
@@ -793,8 +955,13 @@ function registerWorkflowTool(
           ...report,
           run: run && { runId: run.runId, resumedFromRunId: run.resumedFromRunId, scriptPersisted: run.scriptPath !== undefined },
         });
+        // The run id keeps a failed run in the session's own list of runs, so the compaction ledger still names
+        // the run a resume needs.
+        const failedRun = run === undefined
+          ? {}
+          : { runId: run.runId, ...(run.resumedFromRunId === undefined ? {} : { resumedFromRunId: run.resumedFromRunId }) };
         return {
-          ...workflowToolError(text, { error: "workflow_failed", name: resultName, message }),
+          ...workflowToolError(text, { error: "workflow_failed", name: resultName, message, ...failedRun }),
           usage: workflowUsageForPi(spent),
         };
       } finally {
@@ -808,6 +975,56 @@ function registerWorkflowTool(
         // pi counts tool-result usage toward the session cost; subagent spend was invisible there before.
         usage: workflowUsageForPi(envelope.usage),
       };
+    },
+  });
+}
+
+/**
+ * Register the host's run control tool. It only reads run state, except `stop`, which reaches the background
+ * coordinator under the same rule as `/workflow:runs stop` for an active run.
+ */
+function registerWorkflowRunsTool(pi: ExtensionAPI, backgroundWorkflows: BackgroundWorkflowCoordinator): void {
+  pi.registerTool({
+    name: WORKFLOW_RUNS_TOOL_NAME,
+    label: "Workflow runs",
+    description:
+      "List, check, wait on, or stop workflow runs. `list`: this session's active runs and the project's recent runs. `status`: one run's digest (a live run's health so far, phase, running agents and recent log; a finished run's outcome, health and resume call). `wait`: block until the run settles, or with until: \"phase\" until its phase changes, for at most waitMs, then return its digest. `stop`: stop a background run this session started.",
+    promptSnippet: "List, check, wait on, or stop workflow runs",
+    // Like the workflow tool, a top-level model action: a wait inside a codemode script would hold one of pi's
+    // two script slots for its whole duration.
+    exposure: "model-only",
+    // It reads run state and never calls another tool, so pi's MCP extension has no server to wait for.
+    reachesTools: () => [],
+    promptGuidelines: [
+      "Use workflow_runs to check (`status`) or block on (`wait`) a workflow run, background runs included, instead of reading its .pi/.workflow-runs files; `list` finds run IDs.",
+      "Call workflow_runs `stop` only when the user asks or a run is clearly mis-scoped; it stops only background runs this session started.",
+    ],
+    parameters: Type.Object({
+      action: Type.Union([Type.Literal("list"), Type.Literal("status"), Type.Literal("wait"), Type.Literal("stop")], {
+        description: "list, status, wait or stop",
+      }),
+      runId: Type.Optional(
+        Type.String({ minLength: 1, description: "The run ID a workflow result, background receipt or list names; required except for list" }),
+      ),
+      waitMs: Type.Optional(
+        Type.Integer({
+          minimum: 0,
+          maximum: WORKFLOW_RUNS_WAIT_MAX_MS,
+          description: `For wait: the longest to block, in milliseconds (default ${WORKFLOW_RUNS_WAIT_DEFAULT_MS})`,
+        }),
+      ),
+      until: Type.Optional(
+        Type.Union([Type.Literal("settled"), Type.Literal("phase")], {
+          description: "For wait: return when the run settles (default) or as soon as its current phase changes",
+        }),
+      ),
+    }),
+    async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+      return await executeWorkflowRunsTool(params, signal, ctx, {
+        live: inspectionsFor(pi),
+        stop: (stopCtx, runId) => backgroundWorkflows.stop(stopCtx, runId),
+        observe: (observeCtx, runId) => backgroundWorkflows.resultObserved(observeCtx, runId),
+      });
     },
   });
 }

@@ -10,7 +10,7 @@ import {
 } from "./advisory-schema.ts";
 import { isRecord } from "./guards.ts";
 import { WORKFLOW_RUNS_DIR } from "./journal.ts";
-import { workflowRunScriptFile } from "./workflow-run-record.ts";
+import { captureWorkflowRunResult, workflowRunScriptFile } from "./workflow-run-record.ts";
 import { WORKFLOW_RUN_RECORD_SUFFIX } from "./workflow-run-store.ts";
 import { toReviewIssues } from "./review/review-issues.ts";
 import { formatPerfSummary } from "./perf.ts";
@@ -30,7 +30,7 @@ export function formatWorkflowResultForContext(envelope: WorkflowResultEnvelope)
   return [
     `## Workflow: ${envelope.name}`,
     ...(envelope.health && envelope.health.length > 0 ? [envelope.health.join("\n")] : []),
-    formatResultForContext(envelope.result),
+    formatResultForContext(envelope.result, envelope.runId),
     ...(details.length > 0 ? [details.join("\n")] : []),
   ].join("\n\n");
 }
@@ -42,7 +42,7 @@ function formatWorkflowDetailLines(envelope: WorkflowResultEnvelope): string[] {
       ? [formatWorkflowRunLine({ runId: envelope.runId, resumedFromRunId: envelope.resumedFromRunId }), ...formatWorkflowRunFileLines(envelope.runId, envelope.scriptPersisted === true)]
       : []),
     ...(envelope.recovery ?? []),
-    formatWorkflowUsageLine(envelope.usage),
+    formatWorkflowUsageLine(envelope.usage, { models: true }),
     envelope.perf ? formatPerfSummary(envelope.perf.aggregates) : undefined,
   ].filter((line): line is string => line !== undefined);
 }
@@ -101,13 +101,16 @@ const VerifiedCandidateSchema = Type.Object({
 });
 type VerifiedCandidate = Static<typeof VerifiedCandidateSchema>;
 
-/** A workflow result as the host model reads it: advisory reports as findings, other values as bounded JSON. */
-export function formatResultForContext(result: unknown): string {
+/**
+ * A workflow result as the host model reads it: advisory reports as findings, other values as bounded JSON. A
+ * cut JSON value names `runId` so a later workflow can take the full value with `inputFromRun`.
+ */
+export function formatResultForContext(result: unknown, runId?: string): string {
   if (typeof result === "string") return result;
   if (isAdvisoryReport(result)) return formatAdvisoryReportForContext(result, unreportedCandidates(result));
   const summary = workflowResultSummary(result);
   if (summary !== undefined && isRecord(result) && Object.keys(result).length === 1) return summary;
-  const json = formatResultJson(result);
+  const json = formatResultJson(result, runId);
   if (json === undefined) return summary ?? "Workflow finished.";
   return summary === undefined ? json : `${summary}\n\n${json}`;
 }
@@ -156,12 +159,18 @@ function formatAdvisoryReportForContext(report: AdvisoryReport, unreported: read
   return lines.join("\n");
 }
 
-function formatResultJson(result: unknown): string | undefined {
+function formatResultJson(result: unknown, runId: string | undefined): string | undefined {
   if (result === null || result === undefined) return undefined;
   const json = prettyJson(result);
   if (json === undefined) return undefined;
   if (json.length <= MAX_CONTEXT_RESULT_JSON_CHARS) return `Result:\n\`\`\`json\n${json}\n\`\`\``;
-  return `Result (first ${MAX_CONTEXT_RESULT_JSON_CHARS} of ${json.length} characters; truncated, the run record holds the full value):\n\`\`\`json\n${json.slice(0, MAX_CONTEXT_RESULT_JSON_CHARS)}\n\`\`\``;
+  // Copying a cut value into the next script loses its tail, and re-typing the rest costs output tokens. A value
+  // too large for the record to keep cannot be handed on either, and the record does not hold it.
+  const kept = captureWorkflowRunResult(result);
+  const where = kept.kind === "value"
+    ? `truncated, the run record holds the full value${runId === undefined ? "" : `; to use it in another workflow, pass inputFromRun: ${JSON.stringify(runId)} and read api.fromRuns[${JSON.stringify(runId)}] instead of copying it`}`
+    : `truncated, and the run record could not keep the full value either (${kept.reason})`;
+  return `Result (first ${MAX_CONTEXT_RESULT_JSON_CHARS} of ${json.length} characters; ${where}):\n\`\`\`json\n${json.slice(0, MAX_CONTEXT_RESULT_JSON_CHARS)}\n\`\`\``;
 }
 
 /** The review anchor that the findings viewer and PR comments cite comes first, then every other cited location. */

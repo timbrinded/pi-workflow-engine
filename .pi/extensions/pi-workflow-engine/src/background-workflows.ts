@@ -15,6 +15,7 @@ import {
 import { updateWorkflowRunDelivery, type WorkflowRunDelivery } from "./workflow-run-background.ts";
 import { isInlineWorkflowRun } from "./workflow-run-history.ts";
 import { verifyWorkflowRunScriptSeal } from "./workflow-run-seal.ts";
+import { WORKFLOW_RESULT_CUSTOM_TYPE, workflowResultMessageDetails } from "./session-workflow-runs.ts";
 import { ProjectWorkflowRunStore, readWorkflowRunScript, type WorkflowRunStore } from "./workflow-run-store.ts";
 import { truncateText } from "./text.ts";
 import { formatWorkflowUsageLine } from "./usage.ts";
@@ -22,7 +23,6 @@ import { workflowResultSummary } from "./workflow-execution.ts";
 import { formatResultForContext, formatWorkflowRunFileLines } from "./workflow-result-context.ts";
 import { unknownErrorMessage } from "./unknown-error.ts";
 
-const BACKGROUND_DELIVERY_CUSTOM_TYPE = "workflow-result";
 const SHUTDOWN_WAIT_MS = 5_000;
 const SUMMARY_LIMIT = 500;
 
@@ -45,6 +45,16 @@ export interface BackgroundWorkflowResultDetails {
   readonly resumedFromRunId?: string;
   readonly background: true;
   readonly status: WorkflowRunState;
+  /** On a wake group's final delivery: the group and every member run it carries. */
+  readonly wakeGroup?: { readonly name: string; readonly runIds: readonly string[] };
+}
+
+/** The Dynamax request a waking delivery continues, with what is left of its turn's output-token pool. */
+export interface DynamaxContinuation {
+  /** Absent when the request's turn set no pool. */
+  readonly budgetRemaining?: number;
+  /** When the request was made: the newest continuing run's `origin.requestedAt`. */
+  readonly requestedAt: number;
 }
 
 /**
@@ -66,6 +76,11 @@ interface BackgroundWorkflowDependencies {
   readonly sessionAvailability?: (cwd: string, sessionId: string) => Promise<SessionAvailability>;
   readonly log?: (message: string) => void;
   readonly shutdownWaitMs?: number;
+  /**
+   * `Still running in this session:` lines for the session's other executing runs, synchronous ones included,
+   * leaving out `excludeRunIds`; none when nothing else runs.
+   */
+  readonly stillRunning?: (ctx: ExtensionContext, excludeRunIds: ReadonlySet<string>) => readonly string[];
 }
 
 interface ActiveBackgroundRun {
@@ -77,19 +92,30 @@ interface ActiveBackgroundRun {
 }
 
 type BackgroundWorkflowSettledListener = (ctx: ExtensionContext, runId: string) => void | Promise<void>;
+type DynamaxContinuationListener = (ctx: ExtensionContext, continuation: DynamaxContinuation) => void;
 
 /** Owns background runs for one extension instance and routes their durable completion delivery. */
 export class BackgroundWorkflowCoordinator {
   private readonly active = new Map<string, ActiveBackgroundRun>();
   private settledListener: BackgroundWorkflowSettledListener | undefined;
+  private continuationListener: DynamaxContinuationListener | undefined;
   private readonly pendingDelivery = new Map<string, Set<string>>();
   private readonly transcripts = new Map<string, BackgroundRunTranscript>();
+  /** Per session, wake group members delivered silently whose transcripts wait for the group's final delivery. */
+  private readonly heldTranscripts = new Map<string, Set<string>>();
+  /** Per session, runs a wake group's final delivery carried, so their own delivery sends nothing more. */
+  private readonly carriedRuns = new Map<string, Set<string>>();
+  /** Per session, settled runs whose result the host already read from a `workflow_runs` result, so their delivery wakes no one. */
+  private readonly observedRuns = new Map<string, Set<string>>();
+  /** Deliveries run one at a time, so of a wake group's members settling together exactly one sends the final delivery. */
+  private deliveries: Promise<void> = Promise.resolve();
   private readonly shuttingDown = new Set<string>();
   private readonly storeForCwd: (cwd: string) => WorkflowRunStore;
   private readonly readRunScript: (cwd: string, record: WorkflowRunRecord) => Promise<string | undefined>;
   private readonly sessionAvailability: (cwd: string, sessionId: string) => Promise<SessionAvailability>;
   private readonly log: (message: string) => void;
   private readonly shutdownWaitMs: number;
+  private readonly stillRunning: BackgroundWorkflowDependencies["stillRunning"];
 
   constructor(
     private readonly pi: Pick<ExtensionAPI, "sendMessage">,
@@ -100,6 +126,7 @@ export class BackgroundWorkflowCoordinator {
     this.sessionAvailability = dependencies.sessionAvailability ?? defaultSessionAvailability;
     this.log = dependencies.log ?? ((message) => process.stderr.write(`${message}\n`));
     this.shutdownWaitMs = dependencies.shutdownWaitMs ?? SHUTDOWN_WAIT_MS;
+    this.stillRunning = dependencies.stillRunning;
   }
 
   async start(input: BackgroundWorkflowStartInput): Promise<void> {
@@ -171,6 +198,27 @@ export class BackgroundWorkflowCoordinator {
     this.settledListener = listener;
   }
 
+  /** Called just before a waking delivery of a run started under Dynamax, so the turn it starts continues that request. */
+  onDynamaxContinuation(listener: DynamaxContinuationListener): void {
+    this.continuationListener = listener;
+  }
+
+  /**
+   * The host read this settled run's result in a `workflow_runs` result during its own turn, so the run's delivery
+   * still lands in the session, but silently and with its summary: waking the agent again would only repeat it.
+   */
+  resultObserved(ctx: Pick<ExtensionContext, "sessionManager">, runId: string): void {
+    const sessionId = ctx.sessionManager.getSessionId();
+    const observed = this.observedRuns.get(sessionId) ?? new Set<string>();
+    observed.add(runId);
+    this.observedRuns.set(sessionId, observed);
+  }
+
+  /** The session's other executing runs as `Still running in this session:` lines; none when nothing else runs. */
+  stillRunningLines(ctx: ExtensionContext, excludeRunIds: ReadonlySet<string>): readonly string[] {
+    return this.stillRunning?.(ctx, excludeRunIds) ?? [];
+  }
+
   async stop(ctx: ExtensionContext, runId: string): Promise<WorkflowRunRecord> {
     const active = this.active.get(runId);
     if (!active || active.sessionId !== ctx.sessionManager.getSessionId()) {
@@ -193,7 +241,21 @@ export class BackgroundWorkflowCoordinator {
     await this.flushPending(ctx);
   }
 
+  /**
+   * A run's record settled again outside its own run: the user stopped it while paused, or its automatic resume
+   * could not start. A wake group waited on such a member, whose own delivery already went out silently, so that
+   * delivery is made again: with no other member in flight it is the group's final one.
+   */
   async durableRunSettled(ctx: ExtensionContext, runId: string): Promise<void> {
+    const store = this.storeForCwd(ctx.cwd);
+    const record = await store.load(runId);
+    if (
+      record?.background?.origin.wakeGroup !== undefined
+      && record.background.origin.sessionId === ctx.sessionManager.getSessionId()
+      && record.background.delivery.state === "delivered"
+    ) {
+      await store.save(updateWorkflowRunDelivery(record, { state: "pending" }));
+    }
     await this.queueOrDeliver(ctx, runId);
   }
 
@@ -249,8 +311,13 @@ export class BackgroundWorkflowCoordinator {
     const sessionId = ctx.sessionManager.getSessionId();
     this.shuttingDown.add(sessionId);
     // A later session delivers these from their records.
-    for (const runId of this.pendingDelivery.get(sessionId) ?? []) this.transcripts.delete(runId);
+    for (const runId of [...(this.pendingDelivery.get(sessionId) ?? []), ...(this.heldTranscripts.get(sessionId) ?? [])]) {
+      this.transcripts.delete(runId);
+    }
     this.pendingDelivery.delete(sessionId);
+    this.heldTranscripts.delete(sessionId);
+    this.carriedRuns.delete(sessionId);
+    this.observedRuns.delete(sessionId);
     const runs = [...this.active.entries()].filter(([, run]) => run.sessionId === sessionId);
     for (const [, run] of runs) {
       run.controller.abort(new WorkflowPauseError());
@@ -312,50 +379,218 @@ export class BackgroundWorkflowCoordinator {
     this.pendingDelivery.set(sessionId, pending);
   }
 
-  private async deliver(ctx: ExtensionContext, runId: string): Promise<boolean> {
+  private deliver(ctx: ExtensionContext, runId: string): Promise<boolean> {
+    const delivery = this.deliveries.then(() => this.deliverNow(ctx, runId));
+    this.deliveries = delivery.then(() => undefined, () => undefined);
+    return delivery;
+  }
+
+  private async deliverNow(ctx: ExtensionContext, runId: string): Promise<boolean> {
     const store = this.storeForCwd(ctx.cwd);
     const record = await store.load(runId);
+    const sessionId = ctx.sessionManager.getSessionId();
+    // A wake group member delivered silently keeps its transcript for the group's final delivery.
+    const releaseTranscript = () => {
+      if (!this.heldTranscripts.get(sessionId)?.has(runId)) this.transcripts.delete(runId);
+    };
     if (!record?.background || record.background.delivery.state !== "pending") {
-      this.transcripts.delete(runId);
+      releaseTranscript();
       return true;
     }
-    if (record.background.origin.sessionId !== ctx.sessionManager.getSessionId()) return false;
+    if (record.background.origin.sessionId !== sessionId) return false;
     if (!isDeliverableState(record.state)) return false;
 
-    if (!sessionHasBackgroundDelivery(ctx, runId)) {
-      const details = backgroundResultDetails(record);
-      const transcript = this.transcripts.get(runId);
-      // After a restart only the record remains, and it keeps script error lines, never their text.
-      const script = transcript === undefined && quotesOwnScript(record) ? await this.readRunScript(ctx.cwd, record) : undefined;
-      this.pi.sendMessage(
-        {
-          customType: BACKGROUND_DELIVERY_CUSTOM_TYPE,
-          content: formatBackgroundDelivery(record, details, transcript, script),
-          display: true,
-          details,
-        },
-        // Delivery waits for an idle session, and pi steers a message sent while a run starts into that run.
-        { triggerTurn: wakesAgent(record) },
-      );
-    }
+    // The session already shows this run's own delivery when its record missed the mark, or when it went out
+    // silently while its wake group waited on it; a wake group member then still owes the group's final one.
+    const delivered = sessionHasBackgroundDelivery(ctx, runId);
+    const group = record.background.origin.wakeGroup;
+    if (group !== undefined) await this.sendGroupMember(ctx, store, record, group, delivered);
+    else if (!delivered) await this.sendRun(ctx, record);
     await markDelivery(store, runId, { state: "delivered", deliveredAt: Date.now() });
-    this.transcripts.delete(runId);
+    releaseTranscript();
     return true;
   }
+
+  private async sendRun(ctx: ExtensionContext, record: WorkflowRunRecord): Promise<void> {
+    const observed = this.observed(ctx, record.runId);
+    const wake = wakesAgent(record) && !observed;
+    const content = await this.deliveryText(ctx, record, {
+      // The host already read an observed run's result, so its delivery keeps the summary.
+      ...(observed ? { woken: false } : {}),
+      stillRunning: wake ? this.stillRunningLines(ctx, new Set([record.runId])) : [],
+    });
+    this.send(ctx, content, backgroundResultDetails(record), wake, wake ? dynamaxContinuation([record]) : undefined);
+    this.observedRuns.get(ctx.sessionManager.getSessionId())?.delete(record.runId);
+  }
+
+  private observed(ctx: ExtensionContext, runId: string): boolean {
+    return this.observedRuns.get(ctx.sessionManager.getSessionId())?.has(runId) === true;
+  }
+
+  /**
+   * A wake group member delivers silently while another member is still in flight, keeping its transcript for
+   * the group's final delivery. The first member to find none in flight sends that final delivery: it carries
+   * every settled member's result, its own delivery made or not, and wakes the agent once. A member it carried
+   * then delivers nothing more, and a member relaunched later starts a new round. A member whose own delivery
+   * the session already shows (`delivered`) sends only that final delivery, never its silent one again.
+   */
+  private async sendGroupMember(
+    ctx: ExtensionContext,
+    store: WorkflowRunStore,
+    record: WorkflowRunRecord,
+    group: string,
+    delivered: boolean,
+  ): Promise<void> {
+    const sessionId = ctx.sessionManager.getSessionId();
+    const carried = this.carriedGroupRunIds(ctx, group);
+    if (carried.has(record.runId)) return;
+    const records = await store.list();
+    const members = [
+      record,
+      ...records.filter((candidate) =>
+        candidate.runId !== record.runId
+        && candidate.background?.origin.sessionId === sessionId
+        && candidate.background.origin.wakeGroup === group
+        && !carried.has(candidate.runId)
+      ),
+    ];
+    const others = members.filter((member) => member !== record && this.awaitsMember(member, records)).length;
+    // This member paused with an automatic resume still to start, whose run settles in its place.
+    const resuming = this.awaitsMember(record, records);
+    if (others > 0 || resuming) {
+      if (delivered) return;
+      const content = await this.deliveryText(ctx, record, { woken: false, note: wakeGroupWaitingNote(group, others, resuming) });
+      const held = this.heldTranscripts.get(sessionId) ?? new Set<string>();
+      held.add(record.runId);
+      this.heldTranscripts.set(sessionId, held);
+      this.send(ctx, content, backgroundResultDetails(record), false, undefined);
+      return;
+    }
+
+    const ordered = [...members].sort((left, right) => left.createdAt - right.createdAt);
+    const runIds = ordered.map((member) => member.runId);
+    // Members whose results the host already read wake no one; any other member that wakes still does.
+    const wake = ordered.some((member) => wakesAgent(member) && !this.observed(ctx, member.runId));
+    const parts: string[] = [];
+    for (const member of ordered) parts.push(await this.deliveryText(ctx, member, { woken: true }));
+    const stillRunning = wake ? this.stillRunningLines(ctx, new Set(runIds)) : [];
+    this.send(
+      ctx,
+      formatWakeGroupDelivery(group, parts, stillRunning),
+      { ...backgroundResultDetails(record), wakeGroup: { name: group, runIds } },
+      wake,
+      wake ? dynamaxContinuation(ordered) : undefined,
+    );
+    const sessionCarried = this.carriedRuns.get(sessionId) ?? new Set<string>();
+    const held = this.heldTranscripts.get(sessionId);
+    for (const runId of runIds) {
+      sessionCarried.add(runId);
+      held?.delete(runId);
+      this.observedRuns.get(sessionId)?.delete(runId);
+      if (runId !== record.runId) this.transcripts.delete(runId);
+    }
+    this.carriedRuns.set(sessionId, sessionCarried);
+    if (held?.size === 0) this.heldTranscripts.delete(sessionId);
+  }
+
+  /**
+   * Whether a wake group still waits on this member: it is in flight, or it paused with an automatic resume
+   * that has not started yet, whose run then settles in its place.
+   */
+  private awaitsMember(member: WorkflowRunRecord, records: readonly WorkflowRunRecord[]): boolean {
+    if (this.active.has(member.runId) || member.state === "queued" || member.state === "running") return true;
+    return member.state === "paused" && member.pause?.autoResume === true
+      && !records.some((other) => other.options.resumeFromRunId === member.runId);
+  }
+
+  /** Runs a final delivery of this wake group already carried: sent by this process, or found in the session after a restart. */
+  private carriedGroupRunIds(ctx: ExtensionContext, group: string): ReadonlySet<string> {
+    const carried = new Set(this.carriedRuns.get(ctx.sessionManager.getSessionId()));
+    for (const details of sessionBackgroundDeliveries(ctx)) {
+      const wakeGroup = details.wakeGroup;
+      if (!isRecord(wakeGroup) || wakeGroup.name !== group || !Array.isArray(wakeGroup.runIds)) continue;
+      for (const runId of wakeGroup.runIds) if (typeof runId === "string") carried.add(runId);
+    }
+    return carried;
+  }
+
+  /** One run's delivery text: its in-process transcript, else what its record and sealed script keep. */
+  private async deliveryText(ctx: ExtensionContext, record: WorkflowRunRecord, format: BackgroundDeliveryFormat): Promise<string> {
+    const transcript = this.transcripts.get(record.runId);
+    // After a restart only the record remains, and it keeps script error lines, never their text.
+    const script = transcript === undefined && quotesOwnScript(record) ? await this.readRunScript(ctx.cwd, record) : undefined;
+    return formatBackgroundDelivery(record, backgroundResultDetails(record), transcript, script, format);
+  }
+
+  private send(
+    ctx: ExtensionContext,
+    content: string,
+    details: BackgroundWorkflowResultDetails,
+    wake: boolean,
+    continuation: DynamaxContinuation | undefined,
+  ): void {
+    // Before the message: the turn it starts must already see the request it continues. A session that is not
+    // idle steers the message into the turn already running instead, which starts no turn to continue it.
+    if (continuation !== undefined && ctx.isIdle()) this.continuationListener?.(ctx, continuation);
+    this.pi.sendMessage(
+      { customType: WORKFLOW_RESULT_CUSTOM_TYPE, content, display: true, details },
+      // Delivery waits for an idle session, and pi steers a message sent while a run starts into that run.
+      { triggerTurn: wake },
+    );
+  }
 }
+
+/** How a background run delivers beyond waking: its wake group and the Dynamax request it continues. */
+export type BackgroundDeliveryOrigin = Pick<WorkflowBackgroundOrigin, "wakeGroup" | "dynamaxContinuation" | "turnBudgetRemaining">;
 
 export function backgroundOrigin(
   ctx: Pick<ExtensionContext, "sessionManager">,
   requestedAt = Date.now(),
   wakeOnComplete = false,
+  delivery: BackgroundDeliveryOrigin = {},
 ): WorkflowBackgroundOrigin {
   const origin = { sessionId: ctx.sessionManager.getSessionId(), requestedAt };
-  return wakeOnComplete ? { ...origin, wakeOnComplete } : origin;
+  return {
+    ...(wakeOnComplete ? { ...origin, wakeOnComplete } : origin),
+    ...(delivery.wakeGroup === undefined ? {} : { wakeGroup: delivery.wakeGroup }),
+    ...(delivery.dynamaxContinuation ? { dynamaxContinuation: true } : {}),
+    ...(delivery.turnBudgetRemaining === undefined ? {} : { turnBudgetRemaining: delivery.turnBudgetRemaining }),
+  };
+}
+
+/**
+ * What the Dynamax turn pool these runs started from has left once their own output is counted, since a
+ * background run's spend is never drawn from the pool; undefined when that turn set none. A resumed run's
+ * remainder already counts the run it resumed, so only the newest run of a resume chain counts.
+ */
+export function remainingTurnBudget(records: readonly WorkflowRunRecord[]): number | undefined {
+  const newest = records.filter((record) => !records.some((other) => other.options.resumeFromRunId === record.runId));
+  const pools = newest.flatMap((record) => record.background?.origin.turnBudgetRemaining ?? []);
+  if (pools.length === 0) return undefined;
+  const spent = newest.reduce((total, record) => total + ((record.usage ?? record.progress.usage)?.totals.output ?? 0), 0);
+  return Math.max(0, Math.min(...pools) - spent);
+}
+
+/** The Dynamax request a waking delivery of these runs continues; undefined when none started under Dynamax. */
+function dynamaxContinuation(records: readonly WorkflowRunRecord[]): DynamaxContinuation | undefined {
+  const continuing = records.flatMap((record) => record.background?.origin.dynamaxContinuation === true ? [record.background.origin] : []);
+  if (continuing.length === 0) return undefined;
+  const requestedAt = Math.max(...continuing.map((origin) => origin.requestedAt));
+  const budgetRemaining = remainingTurnBudget(records);
+  return budgetRemaining === undefined ? { requestedAt } : { budgetRemaining, requestedAt };
+}
+
+/** A wake group member's note while the group waits: how many other members, and its own scheduled resume. */
+function wakeGroupWaitingNote(group: string, others: number, resuming: boolean): string {
+  const waiting = resuming
+    ? `this run's scheduled resume${others > 0 ? ` and ${others} more ${others === 1 ? "run" : "runs"}` : ""}`
+    : `${others} ${others === 1 ? "run" : "runs"}`;
+  return `Wake group ${group}: ${waiting} still to settle; the last to settle delivers every member's result together.`;
 }
 
 export function backgroundResultDetails(record: WorkflowRunRecord): BackgroundWorkflowResultDetails {
   if (!isDeliverableState(record.state)) throw new Error(`Workflow run ${record.runId} has not finished or paused.`);
-  const summary = backgroundSummary(record);
+  const summary = retainedRunSummary(record);
   return {
     name: record.workflow.name,
     result: record.state === "completed" && record.result.kind === "value" ? record.result.value : { summary },
@@ -370,13 +605,23 @@ export function backgroundResultDetails(record: WorkflowRunRecord): BackgroundWo
   };
 }
 
-function backgroundSummary(record: WorkflowRunRecord): string {
+/** A settled run's one-line outcome from its record: the result's summary, or its state and message. */
+export function retainedRunSummary(record: WorkflowRunRecord): string {
   if (record.state !== "completed") return truncateText(`Workflow ${record.state}: ${record.message}`, SUMMARY_LIMIT);
   if (record.result.kind === "unavailable") {
     return truncateText(`Workflow completed; retained result is unavailable: ${record.result.reason}`, SUMMARY_LIMIT);
   }
   const summary = workflowResultSummary(record.result.value);
-  return summary === undefined ? "Workflow completed. Open run history for the retained result." : truncateText(summary, SUMMARY_LIMIT);
+  return summary === undefined ? "Workflow completed; its result has no summary line." : truncateText(summary, SUMMARY_LIMIT);
+}
+
+export interface BackgroundDeliveryFormat {
+  /** Render the full result, as for an agent acting on it at once; by default, when the run asked to wake it. */
+  readonly woken?: boolean;
+  /** A line under the outcome, such as the wake group's progress on a member delivered silently. */
+  readonly note?: string;
+  /** `Still running in this session:` lines that close the delivery. */
+  readonly stillRunning?: readonly string[];
 }
 
 /**
@@ -389,9 +634,11 @@ export function formatBackgroundDelivery(
   details: BackgroundWorkflowResultDetails,
   transcript?: BackgroundRunTranscript,
   script?: string,
+  format: BackgroundDeliveryFormat = {},
 ): string {
-  const woken = record.background?.origin.wakeOnComplete === true;
-  const usage = woken && record.state === "completed" ? formatWorkflowUsageLine(record.usage) : undefined;
+  const woken = format.woken ?? record.background?.origin.wakeOnComplete === true;
+  const stillRunning = format.stillRunning ?? [];
+  const usage = woken && record.state === "completed" ? formatWorkflowUsageLine(record.usage, { models: true }) : undefined;
   // After a restart, the record's script error lines are quoted from the run's sealed script.
   const quote: ScriptLineQuoter | undefined = script === undefined
     ? undefined
@@ -413,18 +660,31 @@ export function formatBackgroundDelivery(
     "",
     woken ? wokenDeliveryBody(record, details.summary) : details.summary,
     ...(excerpt === undefined ? [] : [excerpt]),
+    ...(format.note === undefined ? [] : [format.note]),
     "",
     ...backgroundRunFileLines(record),
-    ...backgroundRecoveryLines(record),
+    ...retainedRunRecoveryLines(record),
     ...(usage === undefined ? [] : [usage]),
+    ...(stillRunning.length === 0 ? [] : ["", ...stillRunning]),
+  ].join("\n");
+}
+
+/** A wake group's final delivery: every member's woken delivery, oldest first, then what else still runs. */
+export function formatWakeGroupDelivery(group: string, members: readonly string[], stillRunning: readonly string[] = []): string {
+  return [
+    `# Background wake group: ${group}`,
+    "",
+    `All ${members.length} ${members.length === 1 ? "run" : "runs"} in this wake group have settled; each one's delivery follows.`,
+    ...members.flatMap((member) => ["", member]),
+    ...(stillRunning.length === 0 ? [] : ["", ...stillRunning]),
   ].join("\n");
 }
 
 /**
- * The exact call that resumes a run that failed, paused or lost coverage. A run the user stopped gets none,
- * nor one whose automatic resume is already scheduled.
+ * The exact call that resumes a run that failed, paused or lost coverage, from its record. A run the user
+ * stopped gets none, nor one still in flight or whose automatic resume is already scheduled.
  */
-function backgroundRecoveryLines(record: WorkflowRunRecord): string[] {
+export function retainedRunRecoveryLines(record: WorkflowRunRecord): string[] {
   if (record.state === "stopped" || record.state === "queued" || record.state === "running") return [];
   if (record.state === "paused" && record.pause?.autoResume === true) return [];
   if (record.state === "completed" && !isRunHealthDegraded(record.progress, record.health)) return [];
@@ -437,6 +697,7 @@ function backgroundRecoveryLines(record: WorkflowRunRecord): string[] {
       inline: isInlineWorkflowRun(record),
       scriptPersisted: record.scriptFile !== undefined,
       argumentsPresent: record.options.argumentsPresent,
+      chainedFrom: record.chainedFrom,
     },
     record.health?.counts,
     record.state === "paused" ? record.pause : undefined,
@@ -469,7 +730,7 @@ export async function readSealedRunScript(cwd: string, record: WorkflowRunRecord
 
 function wokenDeliveryBody(record: WorkflowRunRecord, summary: string): string {
   if (record.state !== "completed") return `Workflow ${record.state}: ${record.message}`;
-  return record.result.kind === "value" ? formatResultForContext(record.result.value) : summary;
+  return record.result.kind === "value" ? formatResultForContext(record.result.value, record.runId) : summary;
 }
 
 /** The retained record, script and journal, relative to the workflow cwd like the synchronous result's lines. */
@@ -477,12 +738,17 @@ function backgroundRunFileLines(record: WorkflowRunRecord): string[] {
   return formatWorkflowRunFileLines(record.runId, record.scriptFile !== undefined);
 }
 
-function sessionHasBackgroundDelivery(ctx: ExtensionContext, runId: string): boolean {
+/** The details of every background delivery already in the session. */
+function* sessionBackgroundDeliveries(ctx: ExtensionContext): Generator<Record<string, unknown>> {
   for (const entry of ctx.sessionManager.getEntries()) {
-    if (entry.type !== "message" || entry.message.role !== "custom") continue;
-    if (entry.message.customType !== BACKGROUND_DELIVERY_CUSTOM_TYPE) continue;
-    const details = entry.message.details;
-    if (isRecord(details) && details.background === true && details.runId === runId) return true;
+    const details = workflowResultMessageDetails(entry);
+    if (details?.background === true) yield details;
+  }
+}
+
+function sessionHasBackgroundDelivery(ctx: ExtensionContext, runId: string): boolean {
+  for (const details of sessionBackgroundDeliveries(ctx)) {
+    if (details.runId === runId) return true;
   }
   return false;
 }

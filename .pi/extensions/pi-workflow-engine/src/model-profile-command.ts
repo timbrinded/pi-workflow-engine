@@ -44,7 +44,11 @@ const MODEL_COMMAND_SCOPES = [
   { value: "--project", description: "Write the project-level workflow model config" },
 ] as const;
 
-export function registerWorkflowModelProfileCommand(pi: ExtensionAPI): void {
+/** Register `/workflow:models`; `onChange` lets the session's prompt pick up the new routes. */
+export function registerWorkflowModelProfileCommand(
+  pi: Pick<ExtensionAPI, "registerCommand">,
+  onChange: (ctx: ExtensionCommandContext) => void = () => {},
+): void {
   pi.registerCommand("workflow:models", {
     description: "Inspect or configure exact small, medium, and big workflow model profiles",
     getArgumentCompletions: workflowModelProfileArgumentCompletions,
@@ -70,6 +74,7 @@ export function registerWorkflowModelProfileCommand(pi: ExtensionAPI): void {
         } else if (command.kind === "clear") {
           clearWorkflowModelProfile(paths[command.scope], command.profile);
         }
+        if (command.kind !== "status") onChange(ctx);
 
         const profiles = resolveWorkflowModelProfiles({
           cwd: ctx.cwd,

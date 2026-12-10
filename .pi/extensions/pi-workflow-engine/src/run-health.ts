@@ -2,6 +2,7 @@ import { join } from "node:path";
 import { AUTHORING_WARNING_FIXES, AUTHORING_WARNING_KINDS, type AuthoringWarningKind } from "./authoring-warnings.ts";
 import type { AgentErrorCode } from "./error-codes.ts";
 import { WORKFLOW_RUNS_DIR } from "./journal.ts";
+import { configuredConcurrency } from "./options.ts";
 import type { AgentRowSnapshot, WorkflowProgressSnapshot } from "./progress-types.ts";
 import {
   describeScriptErrorSite,
@@ -45,6 +46,11 @@ export interface RunHealthOptions {
   /** The run itself failed or paused, so the transcript shows its recent log lines even when no agent failed. */
   readonly runFailed?: boolean;
   /**
+   * The run is still going: its queued and running agents read as in progress, not unfinished, and the block
+   * leaves out the recent log, which a live digest lists in full beside its running agents.
+   */
+  readonly live?: boolean;
+  /**
    * Quotes the run's own script, for a delivery built from a record: the record keeps a script error's line,
    * never its text, so the line is read back from the run's sealed script.
    */
@@ -52,6 +58,8 @@ export interface RunHealthOptions {
 }
 
 const MAX_FAILURE_LINES = 5;
+/** The share of agent time spent waiting for a slot above which a lowered concurrency cap held the run back. */
+const THROTTLED_WAIT_SHARE = 0.25;
 const MAX_LOG_LINES = 8;
 const MAX_MESSAGE_LENGTH = 200;
 
@@ -84,14 +92,14 @@ export function formatRunHealth(
 ): string[] {
   const tally = tallyRows(snapshot);
   const transcript = options.audience === "transcript";
-  const lines = [`Health: ${healthParts(tally, diagnostics?.counts ?? {}).join(" · ")}`];
+  const lines = [`Health: ${healthParts(tally, diagnostics?.counts ?? {}, options.live === true).join(" · ")}`];
   lines.push(...failureLines(tally.failed, transcript));
   lines.push(...scriptErrorLines(diagnostics?.scriptErrors ?? [], transcript, options.quote));
   const warnings = warningLine(diagnostics?.warnings ?? {});
   if (warnings !== undefined) lines.push(warnings);
   lines.push(...authoringLines(diagnostics?.authoring ?? {}, transcript ? diagnostics?.authoringExamples ?? {} : {}));
   if (diagnostics?.timing !== undefined) lines.push(timingLine(diagnostics.timing));
-  if (transcript && (options.runFailed === true || isDegraded(tally, diagnostics?.counts ?? {}))) {
+  if (transcript && options.live !== true && (options.runFailed === true || isDegraded(tally, diagnostics?.counts ?? {}))) {
     lines.push(...logLines(snapshot.logs));
   }
   return lines;
@@ -151,12 +159,12 @@ function tallyRows(snapshot: WorkflowProgressSnapshot): RowTally {
  * The `Health:` line's parts, zero parts left out. Refusals before an agent was queued have no row, so the
  * diagnostics count wins over the rows that carry a refusal code.
  */
-function healthParts(tally: RowTally, counts: Readonly<Partial<RunDiagnosticCounts>>): string[] {
-  const parts = [tally.total === 0 ? "no agents ran" : `${tally.done}/${tally.total} agents ok`];
+function healthParts(tally: RowTally, counts: Readonly<Partial<RunDiagnosticCounts>>, live: boolean): string[] {
+  const parts = [tally.total === 0 ? (live ? "no agents yet" : "no agents ran") : `${tally.done}/${tally.total} agents ok`];
   if (tally.failed.length > 0) parts.push(`${tally.failed.length} failed (${formatCodeCounts(tally.failed)})`);
   if (tally.skipped > 0) parts.push(`${tally.skipped} skipped`);
   if (tally.stopped > 0) parts.push(`${tally.stopped} stopped`);
-  if (tally.unfinished > 0) parts.push(`${tally.unfinished} unfinished`);
+  if (tally.unfinished > 0) parts.push(`${tally.unfinished} ${live ? "in progress" : "unfinished"}`);
   const refused = formatRefusals(
     Math.max(tally.refusedBudget, counts.refusedBudget ?? 0),
     Math.max(tally.refusedLimit, counts.refusedLimit ?? 0),
@@ -266,7 +274,11 @@ function authoringLines(
   return lines.length === 0 ? [] : ["Authoring warnings:", ...lines];
 }
 
-/** `Time: 4m 12s wall · 38m agent-time · peak 8/8 concurrent · queue wait p95 2m 10s · slowest: synth 3m 2s`. */
+/**
+ * `Time: 4m 12s wall · 38m agent-time · peak 8/8 concurrent · queue wait p95 2m 10s · slowest: synth 3m 2s`, ending
+ * `· concurrency 4 throttled this run (…)` when a cap below the default kept agents waiting for a slot. The default
+ * is the user's PI_WORKFLOW_CONCURRENCY when set, so only a call's own lower `concurrency` reads as throttling.
+ */
 function timingLine(timing: RunTimingSnapshot): string {
   const parts = [`${formatDuration(timing.wallMs)} wall`];
   if (timing.agentMs > 0) parts.push(`${formatDuration(timing.agentMs)} agent-time`);
@@ -275,7 +287,17 @@ function timingLine(timing: RunTimingSnapshot): string {
   if (timing.slowestAgents.length > 0) {
     parts.push(`slowest: ${timing.slowestAgents.map((agent) => `${agent.label} ${formatDuration(agent.durationMs)}`).join(", ")}`);
   }
+  const waitShare = slotWaitShare(timing);
+  if (timing.concurrencyCap < configuredConcurrency() && waitShare > THROTTLED_WAIT_SHARE) {
+    parts.push(`concurrency ${timing.concurrencyCap} throttled this run (${Math.round(waitShare * 100)}% of agent time waiting for a slot)`);
+  }
   return `Time: ${parts.join(" · ")}`;
+}
+
+/** The share of agents' time from queued to done spent waiting for a concurrency slot; 0 when the wait was not kept. */
+function slotWaitShare(timing: RunTimingSnapshot): number {
+  const wait = timing.queueWaitMs ?? 0;
+  return wait > 0 ? wait / (wait + timing.agentMs) : 0;
 }
 
 function logLines(logs: readonly string[]): string[] {
@@ -301,6 +323,8 @@ export interface WorkflowRecoveryTarget {
   readonly scriptPersisted: boolean;
   /** Whether the run had args; undefined when a record written before it was kept does not say. */
   readonly argumentsPresent?: boolean;
+  /** Runs whose results the run read through `inputFromRun`, which the call passes again. */
+  readonly chainedFrom?: readonly string[];
 }
 
 /**
@@ -313,7 +337,10 @@ export function formatRecoveryHint(
   counts?: Readonly<Partial<RunDiagnosticCounts>>,
   pause?: { readonly nextEligibleAt: number },
 ): string[] {
-  const resume = `resumeFromRunId: ${JSON.stringify(target.runId)}`;
+  // The same inputFromRun gives the same values, so the calls built from them replay.
+  const chainedFrom = target.chainedFrom ?? [];
+  const inputs = chainedFrom.length === 0 ? "" : `, inputFromRun: ${JSON.stringify(chainedFrom.length === 1 ? chainedFrom[0] : chainedFrom)}`;
+  const resume = `resumeFromRunId: ${JSON.stringify(target.runId)}${inputs}`;
   const refusedBudget = counts?.refusedBudget ?? 0;
   const refusedLimit = counts?.refusedLimit ?? 0;
   const maxAgents = refusedLimit > 0 ? ", maxAgents: <higher than this run's>" : "";

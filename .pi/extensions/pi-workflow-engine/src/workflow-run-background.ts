@@ -4,6 +4,11 @@ import type { WorkflowBackgroundOrigin } from "./types.ts";
 import type { WorkflowRunRecord } from "./workflow-run-record.ts";
 
 const MAX_BACKGROUND_TEXT = 2_048;
+/**
+ * A wake group is a short label, never free text: the record keeps it, and records never hold prompts. A
+ * letter or digit, then up to 63 letters, digits, `.`, `_`, `:` or `-`.
+ */
+const WAKE_GROUP_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/;
 
 export type WorkflowRunDelivery =
   | { readonly state: "pending" }
@@ -15,6 +20,14 @@ export interface PersistedWorkflowBackground {
   readonly delivery: WorkflowRunDelivery;
 }
 
+export function isWakeGroup(value: unknown): value is string {
+  return typeof value === "string" && WAKE_GROUP_PATTERN.test(value);
+}
+
+function isTurnBudgetRemaining(value: unknown): value is number {
+  return isFiniteNumber(value) && value >= 0;
+}
+
 export function createPersistedWorkflowBackground(
   origin: WorkflowBackgroundOrigin | undefined,
 ): PersistedWorkflowBackground | undefined {
@@ -24,6 +37,9 @@ export function createPersistedWorkflowBackground(
       sessionId: truncateText(origin.sessionId, MAX_BACKGROUND_TEXT),
       requestedAt: origin.requestedAt,
       ...(origin.wakeOnComplete ? { wakeOnComplete: true } : {}),
+      ...(isWakeGroup(origin.wakeGroup) ? { wakeGroup: origin.wakeGroup } : {}),
+      ...(origin.dynamaxContinuation ? { dynamaxContinuation: true } : {}),
+      ...(isTurnBudgetRemaining(origin.turnBudgetRemaining) ? { turnBudgetRemaining: Math.floor(origin.turnBudgetRemaining) } : {}),
     },
     delivery: { state: "pending" },
   };
@@ -49,8 +65,12 @@ export function updateWorkflowRunDelivery(
 
 export function isPersistedWorkflowBackground(value: unknown): value is PersistedWorkflowBackground {
   if (!isRecord(value) || !isRecord(value.origin) || !isRecord(value.delivery)) return false;
-  if (typeof value.origin.sessionId !== "string" || !isFiniteNumber(value.origin.requestedAt)) return false;
-  if (value.origin.wakeOnComplete !== undefined && typeof value.origin.wakeOnComplete !== "boolean") return false;
+  const origin = value.origin;
+  if (typeof origin.sessionId !== "string" || !isFiniteNumber(origin.requestedAt)) return false;
+  if (origin.wakeOnComplete !== undefined && typeof origin.wakeOnComplete !== "boolean") return false;
+  if (origin.wakeGroup !== undefined && !isWakeGroup(origin.wakeGroup)) return false;
+  if (origin.dynamaxContinuation !== undefined && typeof origin.dynamaxContinuation !== "boolean") return false;
+  if (origin.turnBudgetRemaining !== undefined && !isTurnBudgetRemaining(origin.turnBudgetRemaining)) return false;
   switch (value.delivery.state) {
     case "pending":
       return true;
