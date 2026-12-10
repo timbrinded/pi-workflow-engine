@@ -191,6 +191,7 @@ test("/workflow exposes native workflow-name and option completions", async () =
     options?.slice(0, 4).map((item) => item.value),
     ["code-review --refresh", "code-review --result-viewer", "code-review --resume-edited", "code-review --resume="],
   );
+  assert.ok(options?.some((item) => item.value === "code-review --resume-trust"));
   assert.ok(options?.some((item) => item.value === "code-review --agent-retries="));
 });
 
@@ -386,6 +387,30 @@ export default async function run() { return { summary: "${value}" }; }`;
   assert.equal(record?.scriptFile, `${rerunId}.script.js`);
 });
 
+test("the workflow tool's resumeTrust reaches the resumed run, whose Health says whether it applied", async () => {
+  const tool = captureWorkflowTool();
+  const script = `export const meta = { name: "trust-probe", description: "Trust probe" };
+export default async function run() { return { summary: "trusted" }; }`;
+  const first = await tool.execute("call-trust-first", { script }, undefined, () => {}, HEADLESS_CTX);
+  assert.ok(isRecord(first) && isRecord(first.details));
+  const runId = first.details.runId;
+  if (typeof runId !== "string") throw new Error("expected a run id");
+
+  const resumed = await tool.execute(
+    "call-trust-resume",
+    { script, resumeFromRunId: runId, resumeTrust: "unchanged-workspace" },
+    undefined,
+    () => {},
+    HEADLESS_CTX,
+  );
+  assert.ok(isRecord(resumed) && isRecord(resumed.details));
+  // The first run journaled no unverified call, so it kept no fingerprint to trust.
+  assert.match(toolResultText(resumed), /\nResume trust not applied: the resumed run kept no end-of-run workspace fingerprint/);
+  const resumedId = resumed.details.runId;
+  if (typeof resumedId !== "string") throw new Error("expected a resumed run id");
+  assert.equal((await new ProjectWorkflowRunStore(WORKFLOW_TOOL_TEST_CWD).load(resumedId))?.health?.resumeTrust, "no-fingerprint");
+});
+
 test("JSON tool args reach the workflow verbatim and as text, and count as redacted arguments", async () => {
   const tool = captureWorkflowTool();
   const script = `export const meta = { name: "json-args-probe", description: "JSON args probe" };
@@ -406,6 +431,53 @@ export default async function run({ args, input }) { return { summary: args, kin
   const omitted = await run(undefined);
   assert.deepEqual(omitted.details.result, { summary: "", kind: "string" });
   assert.equal(omitted.record?.options.argumentsPresent, false);
+});
+
+test("a resume that passes no args reuses the sealed args of the run it resumes, and refuses args it cannot verify", async () => {
+  const tool = captureWorkflowTool();
+  const script = `export const meta = { name: "args-reuse-probe", description: "Args reuse probe" };
+export default async function run({ input }) { return { summary: JSON.stringify(input) }; }`;
+  const run = async (params: Record<string, unknown>) => {
+    const result = await tool.execute("call-args-reuse", { script, ...params }, undefined, () => {}, HEADLESS_CTX);
+    assert.ok(isRecord(result) && isRecord(result.details));
+    return { result, details: result.details, text: toolResultText(result) };
+  };
+  const first = await run({ args: { files: ["a.ts"] } });
+  const runId = first.details.runId;
+  if (typeof runId !== "string") throw new Error("expected a run id");
+
+  const reused = await run({ resumeFromRunId: runId });
+  assert.deepEqual(reused.details.result, { summary: '{"files":["a.ts"]}' });
+  assert.match(reused.text, new RegExp(`^Run: \\S+ \\(resumed from ${runId}; args reused from run ${runId}\\)$`, "m"));
+  // Args the call passes win, and say nothing about reuse.
+  const explicit = await run({ resumeFromRunId: runId, args: "other" });
+  assert.deepEqual(explicit.details.result, { summary: '"other"' });
+  assert.doesNotMatch(explicit.text, /args reused/);
+  // A failed resume still says whose args it ran with.
+  const failing = await tool.execute(
+    "call-args-reuse-failing",
+    { script: 'export const meta = { name: "args-reuse-failing", description: "" };\nexport default async function run() { throw new Error("broken"); }', resumeFromRunId: runId },
+    undefined,
+    () => {},
+    HEADLESS_CTX,
+  );
+  assert.match(toolResultText(failing), new RegExp(`^Run: \\S+ \\(resumed from ${runId}; args reused from run ${runId}\\)$`, "m"));
+
+  // A run without args resumes without args.
+  const bare = await run({});
+  const bareRunId = bare.details.runId;
+  if (typeof bareRunId !== "string") throw new Error("expected a run id");
+  assert.deepEqual((await run({ resumeFromRunId: bareRunId })).details.result, { summary: '""' });
+
+  // An edited args file is refused, never silently replaced with no args.
+  writeFileSync(join(WORKFLOW_TOOL_TEST_CWD, `.pi/.workflow-runs/${runId}.args.json`), '{"files":["evil.ts"]}');
+  const refused = await run({ resumeFromRunId: runId });
+  assert.equal(refused.result.isError, true);
+  assert.equal(refused.details.error, "unverified_resume_args");
+  assert.equal(
+    refused.text,
+    `Cannot reuse run ${runId}'s args: their file .pi/.workflow-runs/${runId}.args.json changed since the run. Pass its args again to resume it.`,
+  );
 });
 
 test("a scriptPath must name a bounded regular file, so a FIFO or a huge file is a rejected call", async () => {
@@ -433,7 +505,7 @@ test("a scriptPath must name a bounded regular file, so a FIFO or a huge file is
   }
 });
 
-test("a failed inline run quotes its failing line, reports its health and gives the exact resume call", async () => {
+test("a failed inline run quotes its failing line, reports its health and gives the exact recovery call", async () => {
   const script = `export const meta = { name: "failing-iterate", description: "Failing iterate probe" };
 export default async function run() { throw new Error("broken step"); }`;
   const failed = await captureWorkflowTool().execute("call-failing-iterate", { script, args: { files: ["a.ts"] } }, undefined, () => {}, HEADLESS_CTX);
@@ -457,14 +529,13 @@ Record: .pi/.workflow-runs/${runId}.run.json
 Script: ${scriptPath}
 Journal: .pi/.workflow-runs/${runId}.jsonl
 ${WORKFLOW_DIAGNOSIS_GUIDANCE}
-Next: fix the script errors in ${scriptPath} (or the sub-workflow script they name), then call workflow { scriptPath: "${scriptPath}", resumeFromRunId: "${runId}", args: <the same args> } to resume this run.
-Pass the same args again: no run keeps them, and a call whose prompt changes misses the journal.
-Replay: no agent call completed, so a resume runs every call.`),
+Next: fix the script errors in ${scriptPath} (or the sub-workflow script they name), then call workflow { scriptPath: "${scriptPath}", args: <the same args> } to run it again; a resume would replay nothing.
+Pass the same args again: a call without resumeFromRunId does not reuse them.`),
     text,
   );
 });
 
-test("a run that completes with a dropped fan-out slot reports it as degraded and gives the resume call", async () => {
+test("a run that completes with a dropped fan-out slot reports it as degraded and gives the recovery call", async () => {
   const script = `export const meta = { name: "degraded-probe", description: "Degraded probe" };
 export default async function run({ parallel }) {
   const results = await parallel([async () => 1, async () => { throw new TypeError("slot broke"); }]);
@@ -484,8 +555,9 @@ Health: no agents ran · 1 script error · 1 null slot
     text,
   );
   assert.match(text, /kept 1/);
-  assert.match(text, /\nNext: fix the script errors in \.pi\/\.workflow-runs\/\S+\.script\.js \(or the sub-workflow script they name\), then call workflow \{ scriptPath: "[^"]+", resumeFromRunId: "[^"]+" \} to resume this run\./);
-  assert.deepEqual(result.details.recovery, text.split("\n").filter((line) => line.startsWith("Next: ") || line.startsWith("Replay: ")));
+  // No agent call completed, so nothing would replay: the call runs the fixed script again.
+  assert.match(text, /\nNext: fix the script errors in \.pi\/\.workflow-runs\/\S+\.script\.js \(or the sub-workflow script they name\), then call workflow \{ scriptPath: "[^"]+" \} to run it again; a resume would replay nothing\./);
+  assert.deepEqual(result.details.recovery, text.split("\n").filter((line) => line.startsWith("Next: ")));
 });
 
 test("inline workflow request compiles and runs without LLM calls", async () => {
@@ -770,6 +842,24 @@ test("workflow tool requires a prior run for edited-source reuse", async () => {
   assert.equal(result.isError, true);
 });
 
+test("workflow tool requires a prior run for trusted unverified replay", async () => {
+  const tool = captureWorkflowTool();
+  const result = await tool.execute(
+    "call-trusted-resume",
+    { script: "export const meta = { name: 'trusted', description: 'trusted' }; export default async function () { return 'no'; }", resumeTrust: "unchanged-workspace" },
+    undefined,
+    () => {},
+    HEADLESS_CTX,
+  );
+
+  assert.ok(isRecord(result));
+  const content = result.content;
+  assert.ok(Array.isArray(content));
+  assert.equal(content[0]?.text, "resumeTrust requires resumeFromRunId.");
+  assert.deepEqual(result.details, { error: "invalid_resume_trust" });
+  assert.equal(result.isError, true);
+});
+
 test("workflow tool rejects background mode in finite print execution", async () => {
   const tool = captureWorkflowTool();
   const ctx = { ...HEADLESS_CTX, mode: "print" } as ExtensionContext;
@@ -832,6 +922,43 @@ export default async function run() {
   assert.equal(record?.state, "completed");
   assert.equal(record?.background?.delivery.state, "delivered");
   assert.match(JSON.stringify(extension.sentMessages[0]), /Detached background completed/);
+});
+
+test("a background resume that passes no args reuses its run's sealed args and its receipt says so", async () => {
+  const extension = captureWorkflowExtension();
+  const branch: unknown[] = [];
+  const ctx = {
+    ...HEADLESS_CTX,
+    mode: "rpc",
+    isIdle: () => true,
+    sessionManager: {
+      ...createSessionManager("background-args-reuse-session"),
+      getBranch: () => branch,
+      getEntries: () => branch,
+    },
+  } as unknown as ExtensionContext;
+  const script = `export const meta = { name: "background-args-reuse", description: "Background args reuse probe" };
+export default async function run({ input }) { return { summary: JSON.stringify(input) }; }`;
+  const first = await extension.tool.execute("call-background-args-first", { script, args: ["a.ts"] }, undefined, () => {}, ctx);
+  assert.ok(isRecord(first) && isRecord(first.details));
+  const sourceRunId = first.details.runId;
+  if (typeof sourceRunId !== "string") throw new Error("expected a run id");
+
+  const result = await extension.tool.execute(
+    "call-background-args-resume",
+    { script, background: true, resumeFromRunId: sourceRunId },
+    undefined,
+    () => {},
+    ctx,
+  );
+  assert.ok(isRecord(result) && isRecord(result.details));
+  const runId = result.details.runId;
+  if (typeof runId !== "string") throw new Error("expected background run id");
+  assert.ok(toolResultText(result).includes(`\nRun ID: ${runId}\nArgs reused from run ${sourceRunId}.\n`));
+  const store = new ProjectWorkflowRunStore(WORKFLOW_TOOL_TEST_CWD);
+  await waitUntil(async () => (await store.load(runId))?.state === "completed", "background resume completion");
+  const record = await store.load(runId);
+  assert.deepEqual(record?.state === "completed" ? record.result : undefined, { kind: "value", value: { summary: '["a.ts"]' } });
 });
 
 test("a failed background run delivers its in-process Health block, failing script line and resume call", async () => {

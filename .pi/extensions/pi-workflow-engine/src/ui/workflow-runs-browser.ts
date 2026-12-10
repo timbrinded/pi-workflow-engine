@@ -4,11 +4,10 @@ import { isRecord } from "../guards.ts";
 import { formatCount, truncateText } from "../text.ts";
 import {
   availableWorkflowRunActions,
-  canRelaunchWorkflowRun,
+  formatJournaledCalls,
   formatWorkflowRunDuration,
-  hasRelaunchableWorkflowSource,
-  isChainedWorkflowRun,
   isInlineWorkflowRun,
+  workflowRunRelaunchBlocker,
   type WorkflowRunActionContext,
   type WorkflowRunLifecycleAction,
 } from "../workflow-run-history.ts";
@@ -290,8 +289,12 @@ export class WorkflowRunsBrowser implements Component {
     const outcomeColor: ThemeColor = record.state === "failed" ? "error" : record.state === "completed" ? "text" : "warning";
     push("Outcome", outcome && theme.fg(outcomeColor, outcome), OUTCOME_LINES);
 
+    // What a resume would replay; a settled record counts its completed calls.
+    const journaled = formatJournaledCalls(record);
+    push("Replay", journaled && muted(journaled));
+
     const blocker = relaunchBlocker(record);
-    push(record.state === "paused" ? "Resume" : "Restart", blocker && theme.fg("dim", `unavailable · ${blocker}`));
+    push(relaunchLabel(record), blocker && theme.fg("dim", `unavailable · ${blocker}`));
     return lines;
   }
 
@@ -454,22 +457,26 @@ function describeOutcome(record: WorkflowRunRecord): string | undefined {
   return typeof value === "string" ? value : JSON.stringify(value);
 }
 
-/** Why a finished or paused run cannot be relaunched, mirroring `canRelaunchWorkflowRun`. */
+/** Why a finished or paused run cannot be relaunched. */
 function relaunchBlocker(record: WorkflowRunRecord): string | undefined {
-  if (record.state === "queued" || record.state === "running" || canRelaunchWorkflowRun(record)) return undefined;
-  if (!hasRelaunchableWorkflowSource(record)) {
-    if (!isInlineWorkflowRun(record)) return "the workflow source cannot be verified";
-    if (record.scriptFile === undefined) return "its inline script was not retained";
-    return "its inline script has no seal from this pi install";
-  }
-  if (record.options.argumentsPresent !== false) return "its arguments were not retained";
-  return isChainedWorkflowRun(record) ? "a relaunch does not pass the results it chained from" : undefined;
+  return record.state === "queued" || record.state === "running" ? undefined : workflowRunRelaunchBlocker(record);
+}
+
+/** A state whose run `/workflow:runs` can resume from its journal. */
+function resumable(record: WorkflowRunRecord): boolean {
+  return record.state === "paused" || record.state === "failed" || record.state === "stopped";
+}
+
+/** The relaunches a blocker rules out: a paused run's resume, a completed run's restart, or a failed or stopped run's both. */
+function relaunchLabel(record: WorkflowRunRecord): string {
+  if (record.state === "paused") return "Resume";
+  return record.state === "completed" ? "Restart" : "Relaunch";
 }
 
 function unavailableReason(action: WorkflowRunLifecycleAction, record: WorkflowRunRecord, runs: WorkflowRunActionContext): string {
   const resumedAs = action === "resume" ? runs.resumedAs.get(record.runId) : undefined;
   if (resumedAs) return `already resumed as ${shortId(resumedAs)}`;
-  const relaunch = (action === "resume" && record.state === "paused") || (action === "restart" && record.state !== "paused");
+  const relaunch = (action === "resume" && resumable(record)) || (action === "restart" && record.state !== "paused");
   const blocker = relaunch ? relaunchBlocker(record) : undefined;
   return blocker ? `${action} unavailable · ${blocker}` : `${action} is not available for a ${record.state} run`;
 }

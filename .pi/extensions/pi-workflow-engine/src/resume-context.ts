@@ -69,6 +69,12 @@ export interface AgentResumeContext {
   readonly skills: readonly ResolvedSkillIdentity[];
 }
 
+/**
+ * What an unverified journal entry binds: its call's workflow, effective session and skills, but never the
+ * repository the call observed. Only a resume that trusts an unchanged workspace replays one.
+ */
+export type UnverifiedAgentResumeContext = Omit<AgentResumeContext, "repository"> & { readonly repository?: never };
+
 export interface ResumeContextComparisonOptions {
   readonly allowWorkflowSourceMismatch?: boolean;
 }
@@ -199,6 +205,9 @@ async function captureRepositoryInputs(
   });
 }
 
+/** Why the mutation guard, and so the end-of-run workspace fingerprint, cannot be taken outside a Git work tree. */
+export const MUTATION_GUARD_NON_GIT_REASON = "isolated mutation guard requires a Git worktree";
+
 /**
  * Capture Git-visible dirty state around an isolated attempt.
  *
@@ -213,7 +222,7 @@ export async function captureRepositoryMutationGuard(
   const repository = await inspectRepository(cwd, signal);
   if (repository.kind === "unverifiable") return repository;
   if (repository.kind === "non-git") {
-    return { kind: "unverifiable", reason: "isolated mutation guard requires a Git worktree" };
+    return { kind: "unverifiable", reason: MUTATION_GUARD_NON_GIT_REASON };
   }
   const visible = await captureGitVisibleState(repository.root, signal);
   if (visible.kind === "unverifiable") return visible;
@@ -490,8 +499,15 @@ export function resumeContextMismatchReason(
   current: AgentResumeContext,
   options: ResumeContextComparisonOptions = {},
 ): string | undefined {
-  const repository = repositoryMismatchReason(stored.repository, current.repository);
-  if (repository) return repository;
+  return repositoryMismatchReason(stored.repository, current.repository) ?? callContextMismatchReason(stored, current, options);
+}
+
+/** Why two calls' workflow, effective session or skills differ: everything an unverified entry binds. */
+export function callContextMismatchReason(
+  stored: Omit<AgentResumeContext, "repository">,
+  current: Omit<AgentResumeContext, "repository">,
+  options: ResumeContextComparisonOptions = {},
+): string | undefined {
   if (stored.workflow.name !== current.workflow.name) return "workflow name changed";
   if (
     !options.allowWorkflowSourceMismatch
@@ -522,9 +538,15 @@ export function resumeContextMismatchReason(
 }
 
 export function isAgentResumeContext(value: unknown): value is AgentResumeContext {
-  if (!isRecord(value)) return false;
+  return isRecord(value) && isVerifiedRepositoryResumeContext(value.repository) && hasCallContext(value);
+}
+
+export function isUnverifiedAgentResumeContext(value: unknown): value is UnverifiedAgentResumeContext {
+  return isRecord(value) && value.repository === undefined && hasCallContext(value);
+}
+
+function hasCallContext(value: Record<string, unknown>): boolean {
   return (
-    isVerifiedRepositoryResumeContext(value.repository) &&
     isVerifiedWorkflowResumeContext(value.workflow) &&
     isEffectiveAgentSessionIdentity(value.session) &&
     Array.isArray(value.skills) &&

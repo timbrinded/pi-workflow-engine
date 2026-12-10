@@ -170,6 +170,18 @@ test("edited-workflow reuse is explicit and requires a resume run", () => {
   assert.equal(resolveWorkflowRunOptions({ resumeFromRunId: "old-run", resumeEditedWorkflow: true }, {}).resumeEditedWorkflow, true);
 });
 
+test("resume trust is explicit and requires a resume run", () => {
+  assert.deepEqual(parseWorkflowInvocation("code-review --resume old-run --resume-trust review src").options, {
+    resumeFromRunId: "old-run",
+    resumeTrust: "unchanged-workspace",
+  });
+  assert.deepEqual(parseWorkflowInvocation("code-review --resume-trust review src").optionErrors, [
+    "--resume-trust requires --resume <run-id>",
+  ]);
+  assert.equal(resolveWorkflowRunOptions({ resumeTrust: "unchanged-workspace" }, {}).resumeTrust, undefined);
+  assert.equal(resolveWorkflowRunOptions({ resumeFromRunId: "old-run", resumeTrust: "unchanged-workspace" }, {}).resumeTrust, "unchanged-workspace");
+});
+
 test("resolveWorkflowRunOptions resolves budget env values strictly and rejects non-finite explicit budgets", () => {
   assert.equal(resolveWorkflowRunOptions({}, { PI_WORKFLOW_BUDGET: "50000" }).budget, 50000);
 

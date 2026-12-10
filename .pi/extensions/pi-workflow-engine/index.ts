@@ -79,6 +79,7 @@ import {
 } from "./src/workflow-runs-tool.ts";
 import { isWakeGroup } from "./src/workflow-run-background.ts";
 import { sessionWorkflowRunIds, WORKFLOW_RESULT_CUSTOM_TYPE } from "./src/session-workflow-runs.ts";
+import { loadResumeArgs } from "./src/workflow-run-args.ts";
 import { resolveWorkflowRunInputs } from "./src/workflow-run-inputs.ts";
 import { registerWorkflowLedger } from "./src/workflow-ledger.ts";
 import { ProjectWorkflowRunStore } from "./src/workflow-run-store.ts";
@@ -177,6 +178,7 @@ const WORKFLOW_OPTION_COMPLETIONS = [
   { value: "--agent-retries=", description: "Restart an agent after pi's in-session turn retries are exhausted" },
   { value: "--budget=", description: "Set the workflow output-token budget" },
   { value: "--resume=", description: "Resume from a retained workflow run ID" },
+  { value: "--resume-trust", description: "With --resume, also replay unverified results while the workspace is unchanged" },
 ] as const;
 
 /** Completions get no context, so the project's scripts come from the active session's tracked dir. */
@@ -529,9 +531,9 @@ export default function workflowEngine(pi: ExtensionAPI, shortcuts: DynamaxShort
     async resolveWorkflow(name, ctx) {
       return (await discoverForSession(ctx)).get(name);
     },
-    async execute(ctx, name, workflow, options, remember) {
+    async execute(ctx, name, workflow, input, options, remember) {
       const perfRecorder = await createInvocationPerf(options);
-      const envelope = await executeResolvedWorkflow(pi, ctx, name, workflow, "", options, { perfRecorder, onSettled: remember });
+      const envelope = await executeResolvedWorkflow(pi, ctx, name, workflow, input, options, { perfRecorder, onSettled: remember });
       reviewSessions.remember(ctx, envelope, options);
     },
   });
@@ -710,6 +712,7 @@ function registerWorkflowTool(
       "Set background: true only when the user explicitly wants the workflow to continue after this tool call, or the `<dynamax>` section allows it; the tool returns a durable run ID and completion is delivered later.",
       "Set autoResumeOnUsageLimit: true only for an explicitly backgrounded workflow when the user wants bounded automatic continuation after a recognized provider usage window.",
       "Set resumeEditedWorkflow: true only with resumeFromRunId when the user explicitly accepts reusing behaviorally identical calls after workflow source edits.",
+      "Set resumeTrust: \"unchanged-workspace\" only with resumeFromRunId when the user explicitly accepts reusing earlier results the engine cannot verify, which replay only while the workspace is unchanged since that run ended.",
     ],
     parameters: Type.Object({
       name: Type.Optional(Type.String({ description: "Workflow name, e.g. code-review. Provide exactly one of name, script, or scriptPath." })),
@@ -723,7 +726,7 @@ function registerWorkflowTool(
       args: Type.Optional(
         Type.Unknown({
           description:
-            "Arguments for the workflow: a string (e.g. target or focus) or any JSON value. The workflow reads the value as `api.input` and its text (JSON for non-strings) as `api.args`.",
+            "Arguments for the workflow: a string (e.g. target or focus) or any JSON value. The workflow reads the value as `api.input` and its text (JSON for non-strings) as `api.args`. Omitted with resumeFromRunId, the resumed run's kept args are reused.",
         }),
       ),
       concurrency: Type.Optional(
@@ -780,6 +783,12 @@ function registerWorkflowTool(
       resumeEditedWorkflow: Type.Optional(
         Type.Boolean({ description: "With resumeFromRunId, ignore only workflow-source fingerprint changes while retaining all other replay checks" }),
       ),
+      resumeTrust: Type.Optional(
+        Type.Literal("unchanged-workspace", {
+          description:
+            "With resumeFromRunId, also replay that run's unverified results (shared agents with no resume policy) when the Git-visible workspace is unchanged since it ended; otherwise they run live and the Health block says why",
+        }),
+      ),
       background: Type.Optional(Type.Boolean({ description: "Return a durable run ID immediately and deliver completion to this conversation later" })),
       validateOnly: Type.Optional(
         Type.Boolean({
@@ -820,6 +829,9 @@ function registerWorkflowTool(
       if (params.resumeEditedWorkflow && !resumeFromRunId) {
         return workflowToolError("resumeEditedWorkflow requires resumeFromRunId.", { error: "invalid_edited_workflow_resume" });
       }
+      if (params.resumeTrust !== undefined && !resumeFromRunId) {
+        return workflowToolError("resumeTrust requires resumeFromRunId.", { error: "invalid_resume_trust" });
+      }
       if (params.wakeGroup !== undefined && !params.background) {
         return workflowToolError("wakeGroup requires background: true.", { error: "invalid_wake_group" });
       }
@@ -852,6 +864,23 @@ function registerWorkflowTool(
         if (inputs.kind === "error") return workflowToolError(inputs.message, { error: "invalid_input_from_run", runIds: inputs.runIds });
         fromRuns = inputs.runs;
       }
+      // Omitted args match a slash command without arguments, except that a resume reuses the args its run sealed;
+      // any other value, null included, is kept verbatim.
+      let resultArgs: unknown = params.args === undefined ? "" : params.args;
+      let argsReusedFromRunId: string | undefined;
+      if (params.args === undefined && resumeFromRunId !== undefined) {
+        const kept = await loadResumeArgs(ctx.cwd, resumeFromRunId);
+        if (kept.kind === "unverified") {
+          return workflowToolError(
+            `Cannot reuse run ${resumeFromRunId}'s args: ${kept.reason}. Pass its args again to resume it.`,
+            { error: "unverified_resume_args", runId: resumeFromRunId, reason: kept.reason },
+          );
+        }
+        if (kept.kind === "sealed") {
+          resultArgs = kept.input;
+          argsReusedFromRunId = resumeFromRunId;
+        }
+      }
 
       const runOptions = resolveWorkflowRunOptions({
         concurrency: params.concurrency,
@@ -868,6 +897,7 @@ function registerWorkflowTool(
         fromRuns,
         // Rerunning an edited script file is the point of scriptPath; each call's own replay identity still guards reuse.
         resumeEditedWorkflow: params.resumeEditedWorkflow === true || request.kind === "script-path",
+        resumeTrust: params.resumeTrust,
         signal,
       });
       const perfRecorder = await createInvocationPerf(runOptions);
@@ -887,8 +917,6 @@ function registerWorkflowTool(
         resultName = mod.meta.name;
       }
 
-      // Omitted args match a slash command without arguments; any other value, null included, is kept verbatim.
-      const resultArgs: unknown = params.args === undefined ? "" : params.args;
       if (params.background) {
         const orchestrating = dynamax.isActive(ctx);
         return await startBackgroundWorkflowTool({
@@ -904,6 +932,7 @@ function registerWorkflowTool(
             dynamaxContinuation: orchestrating,
             turnBudgetRemaining: orchestrating ? turnBudget?.remaining() : undefined,
           },
+          argsReusedFromRunId,
           async execute(backgroundCtx, backgroundOptions, remember) {
             const envelope = await executeResolvedWorkflow(
               pi,
@@ -938,22 +967,23 @@ function registerWorkflowTool(
       let report: WorkflowRunReport = {};
       let envelope: WorkflowResultEnvelope;
       try {
-        envelope = await executeResolvedWorkflow(
+        const settled = await executeResolvedWorkflow(
           pi,
           ctx,
           resultName,
           mod,
           resultArgs,
           { ...runOptions, hostTools, onUsageSnapshot, onRunMetadata },
-          { perfRecorder, onSettled: (settled) => { report = settled; } },
+          { perfRecorder, onSettled: (settledReport) => { report = settledReport; } },
         );
+        envelope = argsReusedFromRunId === undefined ? settled : { ...settled, argsReusedFromRunId };
       } catch (error) {
         const message = unknownErrorMessage(error);
         const text = formatWorkflowFailureForContext({
           name: resultName,
           message,
           ...report,
-          run: run && { runId: run.runId, resumedFromRunId: run.resumedFromRunId, scriptPersisted: run.scriptPath !== undefined },
+          run: run && { runId: run.runId, resumedFromRunId: run.resumedFromRunId, argsReusedFromRunId, scriptPersisted: run.scriptPath !== undefined },
         });
         // The run id keeps a failed run in the session's own list of runs, so the compaction ledger still names
         // the run a resume needs.

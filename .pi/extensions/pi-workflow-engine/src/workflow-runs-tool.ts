@@ -3,7 +3,7 @@ import { retainedRunRecoveryLines, retainedRunSummary } from "./background-workf
 import { validateWorkflowRunId } from "./journal.ts";
 import type { WorkflowProgressSnapshot } from "./progress-types.ts";
 import { AUTHORING_WARNING_LOG_PREFIX, RUN_ID_LOG_PREFIX } from "./run-diagnostics.ts";
-import { formatRunHealth } from "./run-health.ts";
+import { formatRunHealth, resumeReplay } from "./run-health.ts";
 import { sessionWorkflowRunIds } from "./session-workflow-runs.ts";
 import { truncateText } from "./text.ts";
 import { countAgents, formatDuration } from "./ui/workflow-format.ts";
@@ -236,10 +236,16 @@ class WorkflowRunsView {
     ];
   }
 
-  /** `yes`, `no`, or why a chained run resumes only from the session that started it. */
+  /**
+   * `yes`, `yes, with resumeTrust`, `no`, `no (nothing journaled)` when its recovery call runs the workflow again,
+   * or why a chained run resumes only from the session that started it.
+   */
   private resumable(record: WorkflowRunRecord, resumedAs: string | undefined): string {
     if (resumedAs !== undefined || retainedRunRecoveryLines(record).length === 0) return "no";
-    return (record.chainedFrom ?? []).every((runId) => this.sessionRuns().has(runId)) ? "yes" : "only from the session that started it";
+    const replay = resumeReplay(record.health?.counts);
+    if (replay === "none") return "no (nothing journaled)";
+    if (!(record.chainedFrom ?? []).every((runId) => this.sessionRuns().has(runId))) return "only from the session that started it";
+    return replay === "trusted" ? "yes, with resumeTrust" : "yes";
   }
 
   /** Runs this session received a result, receipt or delivery for; read once per call, and only when needed. */

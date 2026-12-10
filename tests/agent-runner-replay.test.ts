@@ -5,10 +5,18 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "bun:test";
 import { Type, type TSchema } from "typebox";
+import { createAgentReplayPlan } from "../.pi/extensions/pi-workflow-engine/src/agent-replay.ts";
 import type { CreateAgentSession } from "../.pi/extensions/pi-workflow-engine/src/agent-runner.ts";
 import type { WorkflowBudget } from "../.pi/extensions/pi-workflow-engine/src/budget.ts";
-import type { JournalLookup, WorkflowJournal } from "../.pi/extensions/pi-workflow-engine/src/journal.ts";
+import { Semaphore } from "../.pi/extensions/pi-workflow-engine/src/concurrency.ts";
+import {
+  isVerifiedJournalIdentity,
+  type JournalIdentity,
+  type JournalLookup,
+  type WorkflowJournal,
+} from "../.pi/extensions/pi-workflow-engine/src/journal.ts";
 import type { AgentResumeContext } from "../.pi/extensions/pi-workflow-engine/src/resume-context.ts";
+import { RunDiagnostics } from "../.pi/extensions/pi-workflow-engine/src/run-diagnostics.ts";
 import { createWorkflowUsageRecorder } from "../.pi/extensions/pi-workflow-engine/src/usage.ts";
 import {
   DEFAULT_SESSION_MODEL,
@@ -309,16 +317,68 @@ test("an agent that recovers through an agentRetries restart is still journaled"
   assert.deepEqual(recorded, ["done"]);
 });
 
-test("shared-workspace agents run live without touching the journal by default", async () => {
+test("a resumed call is accounted once however many attempts it takes, its reason text kept for the transcript", async () => {
+  const reason = "repository replay does not support tracked symbolic links: secrets/key.pem";
+  const journal: WorkflowJournal = {
+    lookup: () => ({ hit: false, reason }),
+    async record() {
+      return { ok: true };
+    },
+  };
+  const failedTurn = { ...assistantTextMessage(""), stopReason: "error" as const, errorMessage: "503 service unavailable" };
+  let sessions = 0;
+  // A tool-free session, as `tools: []` gives a text agent, so its replay needs no Git capture.
+  const createSession: CreateAgentSession = async () => {
+    sessions += 1;
+    const messages = sessions === 1 ? [failedTurn] : [assistantTextMessage("done")];
+    return { session: createAgentRunnerSession({ model: DEFAULT_SESSION_MODEL, messages, getLastAssistantText: () => "done" }) };
+  };
+  const progress = createProgress();
+  const diagnostics = new RunDiagnostics({ semaphore: new Semaphore(1), resuming: true });
+  const rc = createRunContext({ createSession, journal, progress, diagnostics, agentRetries: 1, retryScheduler: { async sleep() {} } });
+
+  assert.equal(await runAgent(rc, "judge", { label: "judge", tools: [] }), "done");
+  assert.equal(sessions, 2, "the provider retry ran the call twice");
+  const snapshot = diagnostics.snapshot();
+  assert.deepEqual(snapshot.resume, { "invalidated:unsupported-repository": 1 });
+  assert.equal(snapshot.resumeExamples?.["invalidated:unsupported-repository"], `judge: ${reason}`);
+  assert.ok(progress.events.includes(`log:judge: cached result invalidated (${reason})`));
+});
+
+test("a completed call with no resume policy is named by its label pattern, and an opted-out call is not", async () => {
+  const rc = createRunContext({ createSession: async () => createTextSession() });
+  await runAgent(rc, "inspect a", { label: "find:1" });
+  await runAgent(rc, "inspect b", { label: "find:2" });
+  await runAgent(rc, "inspect c", { label: "find:3", resume: "off" });
+  assert.deepEqual(rc.diagnostics.snapshot().unpolicied, { calls: 2, labels: ["find:#"], more: false });
+});
+
+test("with no resume policy only an agent with no workspace capability plans verified replay", () => {
+  const key = verifiedJournalKey("p", {});
+  assert.deepEqual(createAgentReplayPlan("p", { tools: [] }), { kind: "shared", key: verifiedJournalKey("p", { tools: [] }), additionalInputs: [] });
+  assert.deepEqual(createAgentReplayPlan("p", {}), { kind: "unverified", key });
+  // A read-only allowlist can still observe the workspace.
+  assert.equal(createAgentReplayPlan("p", { tools: ["read", "grep"] }).kind, "unverified");
+  assert.equal(createAgentReplayPlan("p", { tools: [], toolHints: ["search"] }).kind, "unverified");
+  assert.deepEqual(createAgentReplayPlan("p", { tools: [], resume: "off" }), { kind: "off" });
+  assert.deepEqual(createAgentReplayPlan("p", { resume: "off" }), { kind: "off" });
+  // A call that cannot be keyed runs live without a replay_disabled warning it never asked for.
+  const cyclic: Record<string, unknown> = {};
+  cyclic.self = cyclic;
+  assert.deepEqual(createAgentReplayPlan("p", { tools: [], schema: cyclic }), { kind: "off" });
+  assert.equal(createAgentReplayPlan("p", { tools: [], schema: cyclic, resume: "read-only" }).kind, "disabled");
+});
+
+test("shared-workspace agents with no resume policy run live and are journaled unverified", async () => {
   let lookups = 0;
-  let records = 0;
+  const recorded: { readonly key: string; readonly identity: JournalIdentity }[] = [];
   const journal: WorkflowJournal = {
     lookup() {
       lookups += 1;
       return { hit: true, value: "stale" };
     },
-    async record() {
-      records += 1;
+    async record(key, _result, identity) {
+      recorded.push({ key, identity });
       return { ok: true };
     },
   };
@@ -327,12 +387,37 @@ test("shared-workspace agents run live without touching the journal by default",
   const result = await runAgent(rc, "hello", {
     label: "default-live",
   });
-  assert.equal(result, "done");
-  assert.equal(lookups, 0);
-  assert.equal(records, 0);
-  // A resume would run it again, and the recovery hint says so.
+  assert.equal(result, "done", "only a run that trusts an unchanged workspace replays an unverified entry");
+  // An untrusted run only checks whether one exists, and whether its workflow source matches, to say why the call ran live.
+  assert.equal(lookups, 2);
+  assert.equal(recorded.length, 1);
+  assert.equal(recorded[0]!.key, verifiedJournalKey("hello", { label: "default-live" }));
+  assert.equal(isVerifiedJournalIdentity(recorded[0]!.identity), false, "no repository state is captured");
+  // A resume would run it again unless it trusts the workspace, and the recovery hint says so.
   assert.equal(rc.diagnostics.snapshot().counts.unjournaledCalls, 1);
+  assert.equal(rc.diagnostics.snapshot().counts.unverifiedCalls, 1);
   assert.equal(rc.diagnostics.snapshot().counts.journaledCalls, 0);
+});
+
+test("a trusted run replays an unverified entry without prompting or spending budget", async () => {
+  const lookups: JournalIdentity[] = [];
+  const journal: WorkflowJournal = {
+    lookup(_key, identity) {
+      lookups.push(identity);
+      return isVerifiedJournalIdentity(identity) ? { hit: false } : { hit: true, value: "earlier" };
+    },
+    async record() {
+      return { ok: true };
+    },
+  };
+  const progress = createProgress();
+  const exhausted: WorkflowBudget = { total: 100, spent: () => 250, remaining: () => 0 };
+  const rc = createRunContext({ createSession: async () => createTextSession(), journal, progress, budget: exhausted, replayUnverified: true });
+
+  assert.equal(await runAgent(rc, "hello", { label: "trusted" }), "earlier");
+  assert.equal(lookups.length, 1);
+  assert.ok(progress.events.includes("log:trusted: using unverified cached result from workflow journal (resume trust)"));
+  assert.equal(rc.diagnostics.snapshot().counts.unverifiedCalls, 1, "the hit is journaled unverified again, so resume chains keep working");
 });
 
 test("read-only workspace replay defaults to the Git-visible repository contract", async () => {
@@ -360,16 +445,16 @@ test("read-only workspace replay defaults to the Git-visible repository contract
   assert.ok(!progress.events.some((event) => event.includes("resume disabled")));
 });
 
-test("read-only agents that mutate the repository are not recorded", async () => {
+test("read-only agents that mutate the repository are journaled only unverified", async () => {
   const cwd = await mkdtemp(join(tmpdir(), "pi-workflow-read-only-contract-"));
-  let records = 0;
+  const recorded: JournalIdentity[] = [];
   const progress = createProgress();
   const journal: WorkflowJournal = {
     lookup() {
       return { hit: false };
     },
-    async record() {
-      records += 1;
+    async record(_key, _result, identity) {
+      recorded.push(identity);
       return { ok: true };
     },
   };
@@ -408,7 +493,8 @@ test("read-only agents that mutate the repository are not recorded", async () =>
       }),
       "done",
     );
-    assert.equal(records, 0);
+    assert.equal(recorded.length, 1);
+    assert.equal(isVerifiedJournalIdentity(recorded[0]!), false, "no verified entry binds the changed repository");
     assert.ok(progress.events.some((event) => event.includes("read-only resume contract was not recorded")));
   } finally {
     await rm(cwd, { recursive: true, force: true });

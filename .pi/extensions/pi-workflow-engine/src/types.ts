@@ -17,6 +17,7 @@ import type { HostToolBridge } from "./host-tools.ts";
 import type { WorkflowRunState } from "./workflow-run-record.ts";
 import type { RunDiagnosticsSnapshot, ScriptErrorLocator, ScriptLineQuoter } from "./run-diagnostics.ts";
 import type { ScriptLintWarning } from "./authoring-warnings.ts";
+import type { WorkflowResumeTrust } from "./resume-trust.ts";
 
 export type { WorkflowLaneItemStatus } from "./progress-types.ts";
 
@@ -54,6 +55,8 @@ export interface WorkflowRunMetadata {
   readonly recordPath: string;
   /** The inline run's persisted script; absent for registered workflows or when the write failed. */
   readonly scriptPath?: string;
+  /** The run's args were kept beside its record under its seal, so a resume that passes none reuses them. */
+  readonly argsSealed?: boolean;
   /** Runs whose results the run read as `api.fromRuns`, in the order the call named them; absent when none. */
   readonly chainedFrom?: readonly string[];
 }
@@ -114,6 +117,11 @@ export interface WorkflowRunOptions {
   resumeFromRunId?: string;
   /** Explicitly allow resume to ignore only a workflow-source fingerprint mismatch. */
   resumeEditedWorkflow?: boolean;
+  /**
+   * With `resumeFromRunId`, also replay the prior run's unverified results (calls with no resume policy) when the
+   * Git-visible workspace is unchanged since that run ended. Dropped without `resumeFromRunId`.
+   */
+  resumeTrust?: WorkflowResumeTrust;
   /**
    * Completed runs' results the run reads as `api.fromRuns`, loaded by the caller from their records; the record
    * keeps their run ids as `chainedFrom`, never the values.
@@ -197,10 +205,13 @@ export interface AgentOptions<S extends TSchema = TSchema> {
    */
   cacheKey?: string;
   /**
-   * Resume policy for this call. Shared-workspace agents run live unless they
-   * explicitly declare themselves read-only. Those calls bind replay to the full
-   * Git-visible workspace; isolated agents bind to their disposable baseline.
-   * Use "off" to disable both journal reads and writes.
+   * Resume policy for this call. A shared-workspace agent that declares itself
+   * read-only binds replay to the full Git-visible workspace; isolated agents bind
+   * to their disposable baseline. An agent with no workspace capability (`tools: []`,
+   * no tool hints or skills) replays on its prompt and session without a policy.
+   * Any other shared agent is journaled unverified and replays only on a resume
+   * with `resumeTrust` while the workspace is unchanged. Use "off" to disable both
+   * journal reads and writes.
    */
   resume?: AgentResumePolicy;
   /**

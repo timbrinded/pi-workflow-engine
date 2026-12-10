@@ -28,6 +28,8 @@ export interface BackgroundWorkflowToolStartInput {
   readonly delivery?: BackgroundDeliveryOrigin;
   /** When the request the run serves was made; an automatic resume keeps its original run's. Defaults to now. */
   readonly requestedAt?: number;
+  /** The run whose sealed args this resume reuses because its call passed none; the receipt says so. */
+  readonly argsReusedFromRunId?: string;
   /** `remember` hands the settled run's transcript text to its delivery. */
   readonly execute: (
     ctx: ExtensionContext,
@@ -94,6 +96,7 @@ export async function startBackgroundWorkflowTool(
   const lines = [
     `Background workflow "${input.name}" started.`,
     `Run ID: ${runId}`,
+    ...(input.argsReusedFromRunId === undefined ? [] : [`Args reused from run ${input.argsReusedFromRunId}.`]),
     `Durable record: .pi/.workflow-runs/${runId}.run.json`,
     ...(scriptPersisted ? [`Script: ${join(WORKFLOW_RUNS_DIR, workflowRunScriptFile(runId))}`] : []),
     ...(wakeGroup === undefined ? [] : [`Wake group: ${wakeGroup}; its members deliver together once the last of them settles.`]),

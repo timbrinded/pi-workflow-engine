@@ -14,7 +14,7 @@ import {
   WORKFLOW_RUNS_DIR,
   workflowJournalPath,
 } from "../.pi/extensions/pi-workflow-engine/src/journal.ts";
-import type { AgentResumeContext } from "../.pi/extensions/pi-workflow-engine/src/resume-context.ts";
+import type { AgentResumeContext, UnverifiedAgentResumeContext } from "../.pi/extensions/pi-workflow-engine/src/resume-context.ts";
 import { verifiedJournalKey } from "./resume-fixtures.ts";
 
 const RESUME_CONTEXT = {
@@ -310,6 +310,8 @@ test("journal records append JSONL and explicit resume load failures are visible
   ]);
   assert.deepEqual(await loadJournalEntries(join(dir, "missing.jsonl")), []);
   await assert.rejects(() => createWorkflowJournal({ resumePath: join(dir, "missing.jsonl"), writePath: join(dir, "next.jsonl") }), WorkflowJournalLoadError);
+  // The run's own journal exists first, so a resume of the run that failed to load its source can start.
+  assert.equal(await readFile(join(dir, "next.jsonl"), "utf8"), "");
 
   await writeFile(join(dir, "corrupt.jsonl"), "{nope\n", "utf8");
   assert.deepEqual(await loadJournalEntries(join(dir, "corrupt.jsonl")), []);
@@ -332,6 +334,35 @@ test("a journal entry names its call's label and phase outside the replay key an
   ]);
   const resumed = await createWorkflowJournal({ resumePath: path, writePath: join(dir, "next.jsonl") });
   assert.deepEqual(resumed.lookup("key-1", RESUME_CONTEXT), { hit: true, value: { ok: true } });
+});
+
+test("unverified entries answer only unverified lookups, and entries without replay stay verified", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-workflow-journal-unverified-"));
+  const path = join(dir, "run.jsonl");
+  const journal = await createWorkflowJournal({ writePath: path });
+  const call: UnverifiedAgentResumeContext = { workflow: RESUME_CONTEXT.workflow, session: RESUME_CONTEXT.session, skills: RESUME_CONTEXT.skills };
+
+  await journal.record("verified", "checked", RESUME_CONTEXT);
+  await journal.record("unverified", "trusted", call, { label: "find", phase: "Find" });
+  const entries = await loadJournalEntries(path);
+  assert.deepEqual(entries, [
+    { version: 2, key: "verified", result: "checked", identity: RESUME_CONTEXT },
+    { version: 2, key: "unverified", label: "find", phase: "Find", replay: "unverified", result: "trusted", identity: call },
+  ]);
+
+  const resumed = createMemoryBackedJournal(entries);
+  assert.deepEqual(resumed.lookup("verified", RESUME_CONTEXT), { hit: true, value: "checked" }, "an entry without replay is verified, as in older journals");
+  assert.deepEqual(resumed.lookup("unverified", RESUME_CONTEXT), { hit: false }, "a default lookup ignores unverified entries");
+  assert.deepEqual(resumed.lookup("verified", call), { hit: false });
+  assert.deepEqual(resumed.lookup("unverified", call), { hit: true, value: "trusted" });
+  assert.deepEqual(
+    resumed.lookup("unverified", { ...call, session: { ...call.session, model: { provider: "openai", id: "gpt-b" } } }),
+    { hit: false, reason: "effective model changed" },
+  );
+  assert.deepEqual(
+    resumed.lookup("unverified", { ...call, workflow: { ...call.workflow, sourceFingerprint: "source-b" } }, { allowWorkflowSourceMismatch: true }),
+    { hit: true, value: "trusted" },
+  );
 });
 
 test("workflowJournalPath validates run ids and pruneWorkflowJournals keeps newest files", async () => {

@@ -179,10 +179,19 @@ test("generic results show the summary collapsed and the remaining JSON only whe
   assert.match(noSummary, /result · areas, risks/);
 });
 
-test("background runs that ended without a result point at run history", () => {
-  const lines = render(view("code-review", { summary: "Workflow paused: host exited" }, { background: true, status: "paused" }), false);
-  assert.match(lines[0] ?? "", /^⚠ code-review {2}paused/);
-  assert.match(lines.at(-1) ?? "", /\/workflow:runs resume · ctrl\+alt\+i inspect · ctrl\+o expand · run 3cfb22c2 · background$/);
+test("background runs that ended without a result point at the relaunches they offered", () => {
+  const paused = render(view("code-review", { summary: "Workflow paused: host exited" }, { background: true, status: "paused", relaunchActions: ["resume"] }), false);
+  assert.match(paused[0] ?? "", /^⚠ code-review {2}paused/);
+  assert.match(paused.at(-1) ?? "", /\/workflow:runs resume · ctrl\+alt\+i inspect · ctrl\+o expand · run 3cfb22c2 · background$/);
+
+  const stopped = render(view("code-review", { summary: "Workflow stopped" }, { background: true, status: "stopped", relaunchActions: ["resume", "restart"] }), false);
+  assert.match(stopped.at(-1) ?? "", / {2}\/workflow:runs resume or restart · /);
+
+  // A run that cannot be relaunched, or a delivery made before the actions were kept, names no action.
+  for (const relaunchActions of [[], undefined]) {
+    const failed = render(view("code-review", { summary: "Workflow failed" }, { background: true, status: "failed", relaunchActions }), false);
+    assert.match(failed.at(-1) ?? "", / {2}\/workflow:runs run history · /);
+  }
 });
 
 test("the workflow tool call names the workflow, its detail and tags", () => {

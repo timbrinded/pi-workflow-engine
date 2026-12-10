@@ -7,27 +7,43 @@ import { canonicalizeIdentity } from "./identity-canonicalization.ts";
 import { isExistingPathError } from "./filesystem-error.ts";
 import { unknownErrorMessage } from "./unknown-error.ts";
 import {
+  callContextMismatchReason,
   isAgentResumeContext,
+  isUnverifiedAgentResumeContext,
   resumeContextMismatchReason,
   type AgentResumeContext,
   type ResumeContextComparisonOptions,
+  type UnverifiedAgentResumeContext,
 } from "./resume-context.ts";
 
 export const WORKFLOW_RUNS_DIR = join(".pi", ".workflow-runs");
 export const WORKFLOW_JOURNAL_KEEP = 50;
+/** Why a lookup that several prior entries match replays none of them. */
+export const AMBIGUOUS_JOURNAL_MATCH_REASON = "multiple cached entries match this agent call";
 
 /** Ignores everything in the runs directory, including this file, so user projects never commit run data. */
 const WORKFLOW_RUNS_GITIGNORE = "*\n";
 
-export interface JournalEntryV2 {
+interface JournalEntryFields {
   readonly version: 2;
   readonly key: string;
   /** The call's label and phase, for a reader of the file: outside the key and identity, so replay ignores them. */
   readonly label?: string;
   readonly phase?: string;
   readonly result: unknown;
-  readonly identity: AgentResumeContext;
 }
+
+/**
+ * A verified entry binds the repository state its call observed, so any resume replays it while that state
+ * holds. An unverified entry (`replay: "unverified"`) binds only its call, so only a resume that trusts an
+ * unchanged workspace replays it. Journals written before unverified entries existed have no `replay`.
+ */
+export type JournalEntryV2 =
+  | (JournalEntryFields & { readonly replay?: "verified"; readonly identity: AgentResumeContext })
+  | (JournalEntryFields & { readonly replay: "unverified"; readonly identity: UnverifiedAgentResumeContext });
+
+/** What a lookup or record names its call by: an identity without a repository is unverified. */
+export type JournalIdentity = AgentResumeContext | UnverifiedAgentResumeContext;
 
 /** What a journal entry says about its call beyond the replay contract; see {@link JournalEntryV2.label}. */
 export interface JournalEntryLabel {
@@ -39,6 +55,7 @@ export interface JournalEntryLabel {
 export interface LegacyJournalEntryV2 {
   readonly version: 2;
   readonly key: string;
+  readonly replay?: unknown;
   readonly result: unknown;
   readonly identity: unknown;
 }
@@ -61,8 +78,10 @@ export type AgentJournalKeyCapture =
   | { readonly kind: "unverifiable"; readonly reason: string };
 
 export interface WorkflowJournal {
-  lookup(key: string, identity: AgentResumeContext, options?: ResumeContextComparisonOptions): JournalLookup;
-  record(key: string, result: unknown, identity: AgentResumeContext, label?: JournalEntryLabel): Promise<JournalRecordResult>;
+  /** A verified identity reads only the prior run's verified entries, an unverified one only its unverified entries. */
+  lookup(key: string, identity: JournalIdentity, options?: ResumeContextComparisonOptions): JournalLookup;
+  /** An unverified identity writes an unverified entry. */
+  record(key: string, result: unknown, identity: JournalIdentity, label?: JournalEntryLabel): Promise<JournalRecordResult>;
 }
 
 export class WorkflowJournalLoadError extends Error {
@@ -183,13 +202,17 @@ export async function loadJournalEntries(path: string, options: { readonly requi
   return entries;
 }
 
+/**
+ * The run's own journal file is created before the resumed one is read, so a run that fails because that journal
+ * is missing or incompatible still leaves a journal of its own, and a resume of it starts rather than failing again.
+ */
 export async function createWorkflowJournal(options: {
   readonly resumePath?: string;
   readonly writePath: string;
 }): Promise<WorkflowJournal> {
-  const priorEntries = options.resumePath ? await loadJournalEntries(options.resumePath, { required: true }) : [];
   await ensureWorkflowRunsDir(dirname(options.writePath));
   await appendFile(options.writePath, "", "utf8");
+  const priorEntries = options.resumePath ? await loadJournalEntries(options.resumePath, { required: true }) : [];
   return createMemoryBackedJournal(priorEntries, options.writePath);
 }
 
@@ -205,27 +228,36 @@ export function createMemoryBackedJournal(priorEntries: readonly JournalEntry[] 
     lookup(key, identity, options) {
       const entries = priorByKey.get(key);
       if (!entries || entries.length === 0) return { hit: false };
+      if (!isVerifiedJournalIdentity(identity)) {
+        const unverified = entries.flatMap((entry) =>
+          entry.version === 2 && entry.replay === "unverified" && isUnverifiedAgentResumeContext(entry.identity)
+            ? [{ result: entry.result, identity: entry.identity }]
+            : []);
+        return unverified.length === 0
+          ? { hit: false }
+          : lookupMatching(unverified, (stored) => callContextMismatchReason(stored, identity, options));
+      }
 
-      const current = entries.filter(
-        (entry): entry is JournalEntryV2 => entry.version === 2 && isAgentResumeContext(entry.identity),
-      );
+      // Unverified entries bind no repository state, so a verified lookup never reads them.
+      const verifiable = entries.filter((entry) => entry.version !== 2 || entry.replay === undefined || entry.replay === "verified");
+      if (verifiable.length === 0) return { hit: false };
+      const current = verifiable.flatMap((entry) =>
+        entry.version === 2 && isAgentResumeContext(entry.identity) ? [{ result: entry.result, identity: entry.identity }] : []);
       if (current.length === 0) {
         return {
           hit: false,
-          reason: entries.some((entry) => entry.version === 2)
+          reason: verifiable.some((entry) => entry.version === 2)
             ? "journal entry predates effective replay identity"
             : "journal entry predates replay contract v2",
         };
       }
-      const matches = current.filter(
-        (entry) => resumeContextMismatchReason(entry.identity, identity, options) === undefined,
-      );
-      if (matches.length === 1) return { hit: true, value: matches[0]!.result };
-      if (matches.length > 1) return { hit: false, reason: "multiple cached entries match this agent call" };
-      return { hit: false, reason: resumeContextMismatchReason(current[0]!.identity, identity, options) };
+      return lookupMatching(current, (stored) => resumeContextMismatchReason(stored, identity, options));
     },
     async record(key, result, identity, label) {
-      const entry: JournalEntryV2 = { version: 2, key, ...(label === undefined ? {} : { label: label.label, phase: label.phase }), result, identity };
+      const fields = { version: 2 as const, key, ...(label === undefined ? {} : { label: label.label, phase: label.phase }), result };
+      const entry: JournalEntryV2 = isVerifiedJournalIdentity(identity)
+        ? { ...fields, identity }
+        : { ...fields, replay: "unverified", identity };
       if (writePath) {
         try {
           await ensureWorkflowRunsDir(dirname(writePath));
@@ -237,6 +269,22 @@ export function createMemoryBackedJournal(priorEntries: readonly JournalEntry[] 
       return { ok: true };
     },
   };
+}
+
+/** Whether an identity binds the repository state its call observed, so its entry is verified. */
+export function isVerifiedJournalIdentity(identity: JournalIdentity): identity is AgentResumeContext {
+  return identity.repository !== undefined;
+}
+
+/** The one prior entry whose identity matches; several matches are ambiguous, and none explains the first mismatch. */
+function lookupMatching<Identity>(
+  entries: readonly { readonly result: unknown; readonly identity: Identity }[],
+  mismatchReason: (stored: Identity) => string | undefined,
+): JournalLookup {
+  const matches = entries.filter((entry) => mismatchReason(entry.identity) === undefined);
+  if (matches.length === 1) return { hit: true, value: matches[0]!.result };
+  if (matches.length > 1) return { hit: false, reason: AMBIGUOUS_JOURNAL_MATCH_REASON };
+  return { hit: false, reason: mismatchReason(entries[0]!.identity) };
 }
 
 export async function pruneWorkflowJournals(cwd: string, keep = WORKFLOW_JOURNAL_KEEP): Promise<void> {

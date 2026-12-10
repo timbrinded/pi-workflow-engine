@@ -5,8 +5,9 @@ import { abortReason, linkAbortSignal, throwIfAborted, WorkflowAgentSkippedError
 import { executeAgentAttempt } from "./agent-attempt.ts";
 import {
   createAgentReplayPlan,
-  isReplayEnabled,
+  mayReplay,
   settleAgentAttempt,
+  type AccountResume,
   type AgentAttemptResult,
   type AgentReplayPlan,
 } from "./agent-replay.ts";
@@ -58,17 +59,24 @@ export async function runAgent(
       ? opts
       : { ...opts, thinkingLevel: routing.thinkingLevel };
     const replay = createAgentReplayPlan(prompt, effectiveOpts);
-    if (!isReplayEnabled(replay)) assertBudgetBeforeQueue(rc);
+    const replayable = mayReplay(replay, rc);
+    if (!replayable) assertBudgetBeforeQueue(rc);
 
     const rowId = rc.progress.agentQueued(opts.phase, label);
     const liveScope = createAgentLiveScope(rc, label);
+    let resumeAccounted = false;
+    const accountResume: AccountResume = (outcome) => {
+      if (resumeAccounted) return;
+      resumeAccounted = true;
+      rc.diagnostics.recordResumeOutcome(label, outcome);
+    };
     let slotAcquiredAt: number | undefined;
     try {
       return await rc.semaphore.run(
         async () => {
           const agentRc: RunContext = { ...rc, signal: liveScope.signal };
           throwIfAborted(agentRc.signal);
-          if (!isReplayEnabled(replay)) assertWorkflowBudgetAvailable(agentRc.budget);
+          if (!replayable) assertWorkflowBudgetAvailable(agentRc.budget);
           rc.progress.agentStart(rowId, liveScope.skip);
           if (replay.kind === "disabled") {
             rc.progress.log(`${label}: resume disabled for this call (${replay.reason})`);
@@ -91,6 +99,7 @@ export async function runAgent(
                 rowId,
                 phase,
                 admitLiveAgent: liveScope.admit,
+                accountResume,
               });
             } catch (error) {
               if (!(error instanceof WorkflowProviderError) || !error.retryable) throw error;
@@ -114,11 +123,13 @@ export async function runAgent(
             }
             // A skip that lands as the attempt finishes still wins, so its result is neither returned nor journaled.
             liveScope.throwIfSkipped();
-            const settlement = await settleAgentAttempt({ rc: agentRc, label, phase, outcome });
+            const settlement = await settleAgentAttempt({ rc: agentRc, label, phase, outcome, accountResume });
             if (settlement.kind === "retry-live") {
               attemptPlan = { kind: "off" };
               continue;
             }
+            // Only a resume with resumeTrust replays it; the Health block names it when nothing else replays.
+            if (replay.kind === "unverified") rc.diagnostics.recordUnpoliciedCall(label);
             rc.progress.agentDone(rowId);
             return settlement.result;
           }

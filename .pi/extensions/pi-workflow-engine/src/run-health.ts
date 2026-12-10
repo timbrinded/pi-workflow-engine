@@ -4,6 +4,8 @@ import type { AgentErrorCode } from "./error-codes.ts";
 import { WORKFLOW_RUNS_DIR } from "./journal.ts";
 import { configuredConcurrency } from "./options.ts";
 import type { AgentRowSnapshot, WorkflowProgressSnapshot } from "./progress-types.ts";
+import { RESUME_OUTCOME_FIXES, RESUME_OUTCOME_KEYS, type ResumeOutcomeKey } from "./resume-accounting.ts";
+import { describeResumeTrust, type ResumeTrustOutcome } from "./resume-trust.ts";
 import {
   describeScriptErrorSite,
   RUN_WARNING_KINDS,
@@ -14,6 +16,7 @@ import {
   type ScriptErrorExample,
   type ScriptErrorSite,
   type ScriptLineQuoter,
+  type UnpoliciedCalls,
 } from "./run-diagnostics.ts";
 import { truncateText } from "./text.ts";
 import { formatDuration } from "./ui/workflow-format.ts";
@@ -39,6 +42,16 @@ export interface RunHealthDiagnostics {
   readonly authoringExamples?: Readonly<Partial<Record<AuthoringWarningKind, readonly string[]>>>;
   /** The run's own script line its failure escaped from. */
   readonly failureLine?: number;
+  /** What a run that asked for `resumeTrust` found at its start. */
+  readonly resumeTrust?: ResumeTrustOutcome;
+  /** How a resumed run's agent calls used the journal it resumed, by fixed outcome key. */
+  readonly resume?: Readonly<Partial<Record<ResumeOutcomeKey, number>>>;
+  /** Transcript only: the first call and reason text behind an outcome key. */
+  readonly resumeExamples?: Readonly<Partial<Record<ResumeOutcomeKey, string>>>;
+  /** Transcript only: completed calls with no resume policy, named when none was journaled. */
+  readonly unpolicied?: UnpoliciedCalls;
+  /** Transcript only: why the end-of-run workspace fingerprint could not be taken. */
+  readonly untrustableReason?: string;
 }
 
 export interface RunHealthOptions {
@@ -62,6 +75,10 @@ const MAX_FAILURE_LINES = 5;
 const THROTTLED_WAIT_SHARE = 0.25;
 const MAX_LOG_LINES = 8;
 const MAX_MESSAGE_LENGTH = 200;
+
+/** What makes the calls a resume cannot replay replayable: static text, beside the labels that lacked a policy. */
+const NO_RESUME_POLICY_FIX =
+  "give synthesis, judge and gap-analysis agents tools: [] so they replay automatically, and advisory agents whose inputs are Git-visible resume: \"read-only\"";
 
 interface FailedRow {
   readonly row: AgentRowSnapshot;
@@ -95,6 +112,13 @@ export function formatRunHealth(
   const lines = [`Health: ${healthParts(tally, diagnostics?.counts ?? {}, options.live === true).join(" · ")}`];
   lines.push(...failureLines(tally.failed, transcript));
   lines.push(...scriptErrorLines(diagnostics?.scriptErrors ?? [], transcript, options.quote));
+  lines.push(...replayableLines(
+    diagnostics?.counts ?? {},
+    transcript ? diagnostics?.unpolicied : undefined,
+    transcript ? diagnostics?.untrustableReason : undefined,
+  ));
+  lines.push(...resumeLines(diagnostics?.resume ?? {}, transcript ? diagnostics?.resumeExamples ?? {} : {}, diagnostics?.resumeTrust));
+  if (diagnostics?.resumeTrust !== undefined) lines.push(`Resume trust ${describeResumeTrust(diagnostics.resumeTrust)}.`);
   const warnings = warningLine(diagnostics?.warnings ?? {});
   if (warnings !== undefined) lines.push(warnings);
   lines.push(...authoringLines(diagnostics?.authoring ?? {}, transcript ? diagnostics?.authoringExamples ?? {} : {}));
@@ -249,6 +273,70 @@ export function quoteLine(quote: ScriptLineQuoter, line: number): string | undef
   }
 }
 
+/**
+ * `Replayable: 3 of 5 completed agent calls journaled (2 more with resumeTrust)`: what a resume from this run
+ * would replay, then why resumeTrust cannot replay unverified calls when the run kept no workspace fingerprint.
+ * When it would replay nothing, the transcript names the calls that had no resume policy and the fix. A run
+ * that completed no agent call gets no line, nor a record written before calls were counted.
+ */
+function replayableLines(
+  counts: Readonly<Partial<RunDiagnosticCounts>>,
+  unpolicied: UnpoliciedCalls | undefined,
+  untrustableReason: string | undefined,
+): string[] {
+  const journaled = counts.journaledCalls;
+  const unjournaled = counts.unjournaledCalls;
+  if (journaled === undefined || unjournaled === undefined || journaled + unjournaled === 0) return [];
+  const unverified = counts.unverifiedCalls ?? 0;
+  const lines = [
+    `Replayable: ${journaled} of ${journaled + unjournaled} completed agent calls journaled${unverified > 0 ? ` (${unverified} more with resumeTrust)` : ""}`,
+  ];
+  const untrustable = counts.untrustableCalls ?? 0;
+  if (untrustable > 0) {
+    const why = untrustableReason === undefined ? "" : ` (${firstLine(untrustableReason)})`;
+    lines.push(`- resumeTrust cannot replay ${plural(untrustable, "unverified call")}: the workspace could not be fingerprinted when the run ended${why}`);
+  }
+  if (journaled === 0 && unpolicied !== undefined && unpolicied.calls > 0) {
+    const labels = `${unpolicied.labels.join(", ")}${unpolicied.more ? ", …" : ""}`;
+    lines.push(`- no resume policy on ${plural(unpolicied.calls, "call")} (${labels}): ${NO_RESUME_POLICY_FIX}`);
+  }
+  return lines;
+}
+
+/**
+ * `Resume: 18 of 24 agent calls replayed; 6 ran live (live-no-entry ×4, ambiguous ×2)`, then a line per outcome
+ * with a fix, or for the transcript with the first call and reason text behind it. Absent unless the run resumed.
+ */
+function resumeLines(
+  resume: Readonly<Partial<Record<ResumeOutcomeKey, number>>>,
+  examples: Readonly<Partial<Record<ResumeOutcomeKey, string>>>,
+  trust: ResumeTrustOutcome | undefined,
+): string[] {
+  const outcomes = RESUME_OUTCOME_KEYS.flatMap((key) => {
+    const count = resume[key] ?? 0;
+    return count > 0 ? [{ key, count }] : [];
+  });
+  if (outcomes.length === 0) return [];
+  const replayed = resume.replayed ?? 0;
+  const live = outcomes.filter(({ key }) => key !== "replayed");
+  const liveCount = live.reduce((sum, { count }) => sum + count, 0);
+  const head = `Resume: ${replayed} of ${replayed + liveCount} agent calls replayed${
+    liveCount > 0 ? `; ${liveCount} ran live (${live.map(({ key, count }) => `${key} ×${count}`).join(", ")})` : ""
+  }`;
+  return [
+    head,
+    ...live.flatMap(({ key, count }) => {
+      const example = examples[key];
+      // A run that asked for resumeTrust skips unverified calls only when it was not applied, as its own line says.
+      const fix = key === "unverified-skipped" && trust !== undefined && trust !== "applied"
+        ? "resumeTrust was requested but not applied; the Resume trust line says why"
+        : RESUME_OUTCOME_FIXES[key];
+      if (example === undefined && fix === undefined) return [];
+      return [`- ${key} ×${count}${example === undefined ? "" : ` (${firstLine(example)})`}${fix === undefined ? "" : `: ${fix}`}`];
+    }),
+  ];
+}
+
 function warningLine(warnings: Readonly<Partial<Record<RunWarningKind, number>>>): string | undefined {
   const parts = RUN_WARNING_KINDS.flatMap((kind) => {
     const count = warnings[kind] ?? 0;
@@ -323,58 +411,86 @@ export interface WorkflowRecoveryTarget {
   readonly scriptPersisted: boolean;
   /** Whether the run had args; undefined when a record written before it was kept does not say. */
   readonly argumentsPresent?: boolean;
+  /** The run kept its args beside its record under its seal, so a resume that passes none reuses them. */
+  readonly argumentsSealed?: boolean;
   /** Runs whose results the run read through `inputFromRun`, which the call passes again. */
   readonly chainedFrom?: readonly string[];
 }
 
+/** What a resume from a run would replay: its journaled calls, with `resumeTrust` only its unverified ones, or nothing. */
+export type ResumeReplay = "journaled" | "trusted" | "none";
+
+export function resumeReplay(counts: Readonly<Partial<RunDiagnosticCounts>> | undefined): ResumeReplay {
+  const journaled = counts?.journaledCalls;
+  // A record written before calls were counted does not say, so a resume may still replay.
+  if (journaled === undefined || journaled > 0) return "journaled";
+  return (counts?.unverifiedCalls ?? 0) > 0 ? "trusted" : "none";
+}
+
 /**
- * The exact call that resumes a failed or degraded run, what it must get past first, and what it would
- * replay. Script errors need a fix before the call, refusals a larger budget or agent limit, and a usage-limit
- * pause the time it lifts. No run keeps its args, so the call names them as the ones to pass again.
+ * The exact call that recovers a failed or degraded run, and what it must get past first: script errors need a
+ * fix, refusals a larger budget or agent limit, and a usage-limit pause the time it lifts. The call resumes the
+ * run only when that replays something, with `resumeTrust` when only unverified calls would; otherwise it runs
+ * the workflow again. Unverified calls beside journaled ones get their own line, since trust needs the user's
+ * consent. A resume reuses the args a run sealed; any other call names them as the ones to pass again.
  */
 export function formatRecoveryHint(
   target: WorkflowRecoveryTarget,
   counts?: Readonly<Partial<RunDiagnosticCounts>>,
   pause?: { readonly nextEligibleAt: number },
 ): string[] {
-  // The same inputFromRun gives the same values, so the calls built from them replay.
+  const replay = resumeReplay(counts);
+  const resuming = replay !== "none";
+  const unverified = counts?.unverifiedCalls ?? 0;
   const chainedFrom = target.chainedFrom ?? [];
-  const inputs = chainedFrom.length === 0 ? "" : `, inputFromRun: ${JSON.stringify(chainedFrom.length === 1 ? chainedFrom[0] : chainedFrom)}`;
-  const resume = `resumeFromRunId: ${JSON.stringify(target.runId)}${inputs}`;
   const refusedBudget = counts?.refusedBudget ?? 0;
   const refusedLimit = counts?.refusedLimit ?? 0;
-  const maxAgents = refusedLimit > 0 ? ", maxAgents: <higher than this run's>" : "";
-  const args = target.argumentsPresent === false ? "" : `, args: <the same args${target.argumentsPresent === undefined ? ", if any" : ""}>`;
   const scriptPath = join(WORKFLOW_RUNS_DIR, workflowRunScriptFile(target.runId));
   const fix = (counts?.scriptErrors ?? 0) > 0;
+  const reusesArgs = resuming && target.argumentsSealed === true && target.argumentsPresent !== false;
+  const passArgs = target.argumentsPresent !== false && !reusesArgs;
+  const call = (source: string, edited = false): string => `call workflow { ${[
+    source,
+    ...(resuming ? [`resumeFromRunId: ${JSON.stringify(target.runId)}`] : []),
+    ...(replay === "trusted" ? ['resumeTrust: "unchanged-workspace"'] : []),
+    // The same inputFromRun gives the same values, so the calls built from them replay.
+    ...(chainedFrom.length === 0 ? [] : [`inputFromRun: ${JSON.stringify(chainedFrom.length === 1 ? chainedFrom[0] : chainedFrom)}`]),
+    ...(edited && resuming ? ["resumeEditedWorkflow: true"] : []),
+    ...(refusedLimit > 0 ? ["maxAgents: <higher than this run's>"] : []),
+    ...(passArgs ? [`args: <the same args${target.argumentsPresent === undefined ? ", if any" : ""}>`] : []),
+  ].join(", ")} }`;
+  const purpose = resuming ? "to resume this run" : "to run it again; a resume would replay nothing";
   const when = pause === undefined ? "" : `after ${new Date(pause.nextEligibleAt).toISOString()}, when the provider usage limit lifts, `;
   const next = !target.inline
-    ? `Next: ${when}call workflow { name: ${JSON.stringify(target.name)}, ${resume}${maxAgents}${args} } to resume this run.`
+    ? `Next: ${when}${call(`name: ${JSON.stringify(target.name)}`)} ${purpose}.`
     : target.scriptPersisted
-      ? `Next: ${when}${fix ? `fix the script errors in ${scriptPath} (or the sub-workflow script they name), then ` : ""}call workflow { scriptPath: ${JSON.stringify(scriptPath)}, ${resume}${maxAgents}${args} } to resume this run.`
+      ? `Next: ${when}${fix ? `fix the script errors in ${scriptPath} (or the sub-workflow script they name), then ` : ""}${call(`scriptPath: ${JSON.stringify(scriptPath)}`)} ${purpose}.`
       : fix
-        ? `Next: ${when}the script was not persisted, so fix its script errors, then call workflow { script: <the fixed script>, ${resume}, resumeEditedWorkflow: true${maxAgents}${args} } to resume this run.`
-        : `Next: ${when}the script was not persisted, so call workflow { script: <the same script>, ${resume}${maxAgents}${args} } to resume this run, with resumeEditedWorkflow: true if you edit it.`;
+        ? `Next: ${when}the script was not persisted, so fix its script errors, then ${call("script: <the fixed script>", true)} ${purpose}.`
+        : `Next: ${when}the script was not persisted, so ${call("script: <the same script>")} ${purpose}${resuming ? ", with resumeEditedWorkflow: true if you edit it" : ""}.`;
+  const before = resuming ? "Before resuming" : "Before running it again";
   const lines: string[] = [];
   if (refusedBudget > 0) {
-    lines.push(`Before resuming: the output budget refused ${plural(refusedBudget, "call")}, and a resume spends it again on every call that does not replay; ask the user to raise it (a larger +N token in their message).`);
+    const spends = resuming ? "a resume spends it again on every call that does not replay" : "a rerun spends it again on every call";
+    lines.push(`${before}: the output budget refused ${plural(refusedBudget, "call")}, and ${spends}; ask the user to raise it (a larger +N token in their message).`);
   }
   if (refusedLimit > 0) {
-    lines.push(`Before resuming: the agent limit refused ${plural(refusedLimit, "call")}; pass a higher maxAgents (replayed calls do not count against it).`);
+    lines.push(`${before}: the agent limit refused ${plural(refusedLimit, "call")}; pass a higher maxAgents${resuming ? " (replayed calls do not count against it)" : ""}.`);
   }
   lines.push(next);
-  if (target.argumentsPresent !== false) {
-    lines.push("Pass the same args again: no run keeps them, and a call whose prompt changes misses the journal.");
+  if (replay === "trusted") {
+    // Declining trust must not lose the args a resume reuses, so a run that kept them keeps resumeFromRunId.
+    lines.push(reusesArgs
+      ? "Set resumeTrust only if the user accepts reusing results the engine cannot verify; without it, leave out only resumeTrust: nothing replays, but the call still reuses the args this run kept."
+      : "Set resumeTrust only if the user accepts reusing results the engine cannot verify; without it, leave out resumeFromRunId too, since nothing else would replay.");
+  } else if (resuming && unverified > 0) {
+    lines.push(`Add resumeTrust: "unchanged-workspace" only if the user accepts reusing results the engine cannot verify: without it, ${plural(unverified, "unverified call")} ${unverified === 1 ? "runs" : "run"} live, and calls whose prompts embed their results usually miss the journal too.`);
   }
-  const replay = formatReplayCounts(counts);
-  if (replay !== undefined) lines.push(replay);
+  if (passArgs) {
+    const why = target.argumentsSealed === true ? "a call without resumeFromRunId does not reuse them" : "this run did not keep them";
+    lines.push(`Pass the same args again: ${why}${resuming ? ", and a call whose prompt changes misses the journal" : ""}.`);
+  } else if (reusesArgs) {
+    lines.push("Leave out args: the resume reuses the args this run kept.");
+  }
   return lines;
-}
-
-function formatReplayCounts(counts: Readonly<Partial<RunDiagnosticCounts>> | undefined): string | undefined {
-  const journaled = counts?.journaledCalls;
-  const unjournaled = counts?.unjournaledCalls;
-  if (journaled === undefined || unjournaled === undefined) return undefined;
-  if (journaled + unjournaled === 0) return "Replay: no agent call completed, so a resume runs every call.";
-  return `Replay: ${journaled} completed call${journaled === 1 ? " is" : "s are"} journaled and will replay; ${unjournaled} ${unjournaled === 1 ? "is" : "are"} not journaled and will run again.`;
 }

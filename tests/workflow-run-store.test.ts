@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "bun:test";
@@ -23,8 +23,11 @@ import {
   type WorkflowRunStore,
 } from "../.pi/extensions/pi-workflow-engine/src/workflow-run-store.ts";
 import { compileInlineWorkflow } from "../.pi/extensions/pi-workflow-engine/src/inline-workflow.ts";
+import { readSealedWorkflowRunArgs, workflowRunArgsPath } from "../.pi/extensions/pi-workflow-engine/src/workflow-run-args.ts";
 import { WorkflowProviderUsageLimitError } from "../.pi/extensions/pi-workflow-engine/src/provider-usage-limit.ts";
 import { formatWorkflowRunDetails } from "../.pi/extensions/pi-workflow-engine/src/workflow-run-history.ts";
+import { Semaphore } from "../.pi/extensions/pi-workflow-engine/src/concurrency.ts";
+import { RunDiagnostics } from "../.pi/extensions/pi-workflow-engine/src/run-diagnostics.ts";
 
 const USAGE: WorkflowUsageSnapshot = {
   agents: [],
@@ -202,7 +205,7 @@ test("background provider limits persist a bounded resumable pause record", asyn
   }
 });
 
-test("provider-limit auto resume stays disabled when invocation arguments are not persisted", async () => {
+test("provider-limit auto resume needs the run's args kept and sealed beside its record, and says why it is refused", async () => {
   const cwd = await mkdtemp(join(tmpdir(), "pi-workflow-provider-args-"));
   const ctx = fakeContext(cwd);
   const limited: LoadedWorkflow = {
@@ -220,17 +223,32 @@ test("provider-limit auto resume stays disabled when invocation arguments are no
       });
     },
   };
-  try {
+  const store = new ProjectWorkflowRunStore(cwd);
+  const pausedRun = async (runId: string) => {
     await assert.rejects(runWorkflow(ctx, limited, "private invocation args", {
-      runId: "provider-args-run",
+      runId,
       background: { sessionId: "workflow-run-store-test", requestedAt: 1 },
       autoResumeOnUsageLimit: true,
     }), WorkflowProviderUsageLimitError);
-    const record = await new ProjectWorkflowRunStore(cwd).load("provider-args-run");
-    assert.equal(record?.state, "paused");
+    const record = await store.load(runId);
     if (record?.state !== "paused") throw new Error("Expected provider pause record.");
     assert.equal(record.options.argumentsPresent, true);
-    assert.equal(record.pause?.autoResume, false);
+    return record;
+  };
+  try {
+    const sealed = await pausedRun("provider-args-run");
+    assert.equal(sealed.pause?.autoResume, true);
+    assert.match(sealed.argsDigest ?? "", /^[0-9a-f]{64}$/);
+    assert.equal(await readFile(workflowRunArgsPath(cwd, "provider-args-run"), "utf8"), JSON.stringify("private invocation args"));
+    assert.doesNotMatch(await readFile(workflowRunRecordPath(cwd, "provider-args-run"), "utf8"), /private invocation args/);
+
+    // A directory where the args file goes makes the write fail: the run pauses without its args, and says so.
+    await mkdir(workflowRunArgsPath(cwd, "provider-unkept-run"), { recursive: true });
+    const unkept = await pausedRun("provider-unkept-run");
+    assert.equal(unkept.argsDigest, undefined);
+    assert.equal(unkept.pause?.autoResume, false);
+    assert.match(unkept.message, /; it can resume from \S+\. No automatic resume: its arguments were not retained\.$/);
+    assert.equal(unkept.health?.warnings.args_persist_failed, 1);
   } finally {
     await rm(cwd, { recursive: true, force: true });
   }
@@ -480,6 +498,79 @@ test("a run record keeps its health counts, row error codes and script error sit
   }
 });
 
+test("a run record keeps its end-of-run workspace fingerprint and resume trust outcome, dropping an outcome it does not know", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "pi-workflow-run-trust-"));
+  try {
+    const runId = "trust-record";
+    const fingerprint = "a".repeat(64);
+    const running = transitionWorkflowRun(queuedRecord(runId), { state: "running", progress: progress(runId), at: 2 });
+    const failed = transitionWorkflowRun(running, {
+      state: "failed",
+      progress: progress(runId, { doneAt: 3 }),
+      usage: USAGE,
+      error: new Error("boom"),
+      health: { counts: { unjournaledCalls: 1, unverifiedCalls: 1 }, warnings: {}, resumeTrust: "workspace-changed" },
+      workspaceFingerprintAtEnd: fingerprint,
+      at: 3,
+    });
+    const store = new ProjectWorkflowRunStore(cwd);
+    await store.save(failed);
+
+    const loaded = await store.load(runId);
+    assert.equal(loaded?.workspaceFingerprintAtEnd, fingerprint);
+    assert.deepEqual(loaded?.health?.counts, { unjournaledCalls: 1, unverifiedCalls: 1 });
+    assert.equal(loaded?.health?.resumeTrust, "workspace-changed");
+
+    const path = workflowRunRecordPath(cwd, runId);
+    const saved = await readFile(path, "utf8");
+    await writeFile(path, saved.replace('"resumeTrust":"workspace-changed"', '"resumeTrust":"from-a-later-version"'));
+    const later = await store.load(runId);
+    assert.equal(later?.state, "failed");
+    assert.equal(later?.health?.resumeTrust, undefined);
+
+    await writeFile(path, saved.replace(fingerprint, "not-a-hash"));
+    assert.equal(await store.load(runId), undefined);
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test("a resumed run's record keeps its resume accounting by fixed key only, dropping a key it does not know", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "pi-workflow-run-resume-accounting-"));
+  try {
+    const runId = "accounting-record";
+    const diagnostics = new RunDiagnostics({ semaphore: new Semaphore(1), resuming: true });
+    diagnostics.recordResumeOutcome("SECRET_LABEL", { kind: "invalidated", reason: "repository replay does not support tracked symbolic links: SECRET_PATH" });
+    diagnostics.recordResumeOutcome("find:1", { kind: "disabled", reason: "git unstaged diff capture failed (exit 128: fatal: SECRET_OUTPUT)" });
+    diagnostics.recordResumeOutcome("find:2", { kind: "replayed" });
+    diagnostics.recordUnpoliciedCall("SECRET_UNPOLICIED");
+    const health = diagnostics.snapshot();
+    assert.ok(health.resumeExamples !== undefined && health.unpolicied !== undefined, "the transcript has the reason text and labels");
+
+    const running = transitionWorkflowRun(queuedRecord(runId), { state: "running", progress: progress(runId), at: 2 });
+    const failed = transitionWorkflowRun(running, { state: "failed", progress: progress(runId, { doneAt: 3 }), usage: USAGE, error: new Error("boom"), health, at: 3 });
+    const store = new ProjectWorkflowRunStore(cwd);
+    await store.save(failed);
+
+    const path = workflowRunRecordPath(cwd, runId);
+    const saved = await readFile(path, "utf8");
+    assert.doesNotMatch(saved, /SECRET_/);
+    const expected = { replayed: 1, "invalidated:unsupported-repository": 1, "disabled:unverifiable": 1 };
+    assert.deepEqual((await store.load(runId))?.health?.resume, expected);
+
+    // A key a later version added is dropped as the record loads; the rest of the record still reads.
+    await writeFile(path, saved.replace('"replayed":1', '"replayed":1,"invalidated:from-a-later-version":2'));
+    const later = await store.load(runId);
+    assert.equal(later?.state, "failed");
+    assert.deepEqual(later?.health?.resume, expected);
+    // A record written before resume accounting existed has none.
+    await store.save({ ...failed, health: { counts: {}, warnings: {} } });
+    assert.equal((await store.load(runId))?.health?.resume, undefined);
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
 test("result capture is bounded and never executes accessors", () => {
   let accessed = false;
   const value = Object.defineProperty({ summary: "ok" }, "computed", {
@@ -624,6 +715,35 @@ test("the runs directory ignores its own files without replacing an existing ign
     await writeFile(ignorePath, "# kept by the user\n*\n");
     await new ProjectWorkflowRunStore(cwd).save(completedRecord("second-run"));
     assert.equal(await readFile(ignorePath, "utf8"), "# kept by the user\n*\n");
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test("a run's args persist beside its record only when present, and pruning the record removes them", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "pi-workflow-run-args-"));
+  try {
+    let metadata: WorkflowRunMetadata | undefined;
+    await runWorkflow(fakeContext(cwd), workflow("args-shape"), { files: ["a.ts"] }, {
+      runId: "args-run",
+      onRunMetadata(value) {
+        metadata = value;
+      },
+    });
+    await runWorkflow(fakeContext(cwd), workflow("args-shape"), "", { runId: "no-args-run" });
+    const store = new ProjectWorkflowRunStore(cwd);
+
+    const record = await store.load("args-run");
+    assert.equal(await readFile(workflowRunArgsPath(cwd, "args-run"), "utf8"), '{"files":["a.ts"]}');
+    assert.equal(metadata?.argsSealed, true);
+    assert.deepEqual(record && await readSealedWorkflowRunArgs(cwd, record), { kind: "sealed", input: { files: ["a.ts"] } });
+    const bare = await store.load("no-args-run");
+    assert.equal(bare?.argsDigest, undefined);
+    assert.equal(bare?.scriptSeal, undefined, "a run with neither a script nor args has nothing to seal");
+    await assert.rejects(() => stat(workflowRunArgsPath(cwd, "no-args-run")));
+
+    await store.prune(0);
+    await assert.rejects(() => stat(workflowRunArgsPath(cwd, "args-run")));
   } finally {
     await rm(cwd, { recursive: true, force: true });
   }

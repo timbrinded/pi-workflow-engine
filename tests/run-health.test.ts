@@ -238,17 +238,166 @@ test("the recovery hint gives the exact resume call for an inline or a named run
     ),
     [
       'Next: call workflow { scriptPath: ".pi/.workflow-runs/run-1.script.js", resumeFromRunId: "run-1", args: <the same args> } to resume this run.',
-      "Pass the same args again: no run keeps them, and a call whose prompt changes misses the journal.",
-      "Replay: 3 completed calls are journaled and will replay; 1 is not journaled and will run again.",
+      "Pass the same args again: this run did not keep them, and a call whose prompt changes misses the journal.",
     ],
   );
+  // A resume reuses the args a run sealed beside its record, so the call leaves them out.
+  assert.deepEqual(
+    formatRecoveryHint(
+      { runId: "run-1", name: "probe", inline: true, scriptPersisted: true, argumentsPresent: true, argumentsSealed: true },
+      { journaledCalls: 3, unjournaledCalls: 1 },
+    ),
+    [
+      'Next: call workflow { scriptPath: ".pi/.workflow-runs/run-1.script.js", resumeFromRunId: "run-1" } to resume this run.',
+      "Leave out args: the resume reuses the args this run kept.",
+    ],
+  );
+  // A record written before calls were counted does not say what a resume replays, so the call still resumes.
   assert.deepEqual(formatRecoveryHint({ runId: "run-2", name: "code-review", inline: false, scriptPersisted: false, argumentsPresent: false }), [
     'Next: call workflow { name: "code-review", resumeFromRunId: "run-2" } to resume this run.',
   ]);
-  assert.match(
-    formatRecoveryHint({ runId: "run-3", name: "probe", inline: true, scriptPersisted: false }, { journaledCalls: 0, unjournaledCalls: 0 }).join("\n"),
-    /^Next: the script was not persisted, so call workflow \{ script: <the same script>, resumeFromRunId: "run-3", args: <the same args, if any> \}.*\n.*\nReplay: no agent call completed/,
+});
+
+test("the recovery call names resumeFromRunId only when a resume would replay something", () => {
+  // Nothing journaled: a resume would replay nothing, so the call runs the workflow again.
+  assert.deepEqual(
+    formatRecoveryHint({ runId: "run-3", name: "probe", inline: true, scriptPersisted: false }, { journaledCalls: 0, unjournaledCalls: 2 }),
+    [
+      "Next: the script was not persisted, so call workflow { script: <the same script>, args: <the same args, if any> } to run it again; a resume would replay nothing.",
+      "Pass the same args again: this run did not keep them.",
+    ],
   );
+  // Only a resume reuses sealed args, so a call that runs the workflow again names them.
+  assert.deepEqual(
+    formatRecoveryHint({ runId: "run-3", name: "probe", inline: false, scriptPersisted: false, argumentsPresent: true, argumentsSealed: true }, { journaledCalls: 0 }),
+    [
+      'Next: call workflow { name: "probe", args: <the same args> } to run it again; a resume would replay nothing.',
+      "Pass the same args again: a call without resumeFromRunId does not reuse them.",
+    ],
+  );
+  const named = { runId: "run-5", name: "probe", inline: false, scriptPersisted: false, argumentsPresent: false };
+  assert.deepEqual(formatRecoveryHint(named, { journaledCalls: 0, unjournaledCalls: 2, refusedBudget: 1, refusedLimit: 1 }), [
+    "Before running it again: the output budget refused 1 call, and a rerun spends it again on every call; ask the user to raise it (a larger +N token in their message).",
+    "Before running it again: the agent limit refused 1 call; pass a higher maxAgents.",
+    'Next: call workflow { name: "probe", maxAgents: <higher than this run\'s> } to run it again; a resume would replay nothing.',
+  ]);
+  // Only unverified calls would replay, and only with resumeTrust, which the user must accept.
+  assert.deepEqual(formatRecoveryHint(named, { journaledCalls: 0, unjournaledCalls: 4, unverifiedCalls: 4 }), [
+    'Next: call workflow { name: "probe", resumeFromRunId: "run-5", resumeTrust: "unchanged-workspace" } to resume this run.',
+    "Set resumeTrust only if the user accepts reusing results the engine cannot verify; without it, leave out resumeFromRunId too, since nothing else would replay.",
+  ]);
+  // One journaled call is enough to resume without trust, but trust is still named: calls built from the
+  // unverified results rarely replay without it.
+  assert.deepEqual(formatRecoveryHint(named, { journaledCalls: 1, unjournaledCalls: 3, unverifiedCalls: 3 }), [
+    'Next: call workflow { name: "probe", resumeFromRunId: "run-5" } to resume this run.',
+    'Add resumeTrust: "unchanged-workspace" only if the user accepts reusing results the engine cannot verify: without it, 3 unverified calls run live, and calls whose prompts embed their results usually miss the journal too.',
+  ]);
+});
+
+test("declining resumeTrust keeps the args a run kept: only resumeTrust is left out", () => {
+  const sealed = { runId: "run-6", name: "probe", inline: true, scriptPersisted: true, argumentsPresent: true, argumentsSealed: true };
+  assert.deepEqual(formatRecoveryHint(sealed, { journaledCalls: 0, unjournaledCalls: 3, unverifiedCalls: 3 }), [
+    'Next: call workflow { scriptPath: ".pi/.workflow-runs/run-6.script.js", resumeFromRunId: "run-6", resumeTrust: "unchanged-workspace" } to resume this run.',
+    "Set resumeTrust only if the user accepts reusing results the engine cannot verify; without it, leave out only resumeTrust: nothing replays, but the call still reuses the args this run kept.",
+    "Leave out args: the resume reuses the args this run kept.",
+  ]);
+  // Args the run did not keep are named in the call either way, so dropping resumeFromRunId loses nothing.
+  const unsealed = { ...sealed, argumentsSealed: false };
+  assert.deepEqual(formatRecoveryHint(unsealed, { journaledCalls: 0, unjournaledCalls: 3, unverifiedCalls: 3 }).slice(1), [
+    "Set resumeTrust only if the user accepts reusing results the engine cannot verify; without it, leave out resumeFromRunId too, since nothing else would replay.",
+    "Pass the same args again: this run did not keep them, and a call whose prompt changes misses the journal.",
+  ]);
+});
+
+test("every run that completed an agent call reports what a resume would replay", () => {
+  const ran = snapshot({ Find: [row("find:1"), row("find:2"), row("synth")] });
+  const health = (counts: RunHealthDiagnostics["counts"], extra: Partial<RunHealthDiagnostics> = {}) =>
+    ({ counts, warnings: {}, ...extra }) satisfies RunHealthDiagnostics;
+
+  assert.deepEqual(formatRunHealth(ran, health({ journaledCalls: 2, unjournaledCalls: 1 }), { audience: "transcript" }), [
+    "Health: 3/3 agents ok",
+    "Replayable: 2 of 3 completed agent calls journaled",
+  ]);
+  assert.deepEqual(formatRunHealth(ran, health({ journaledCalls: 1, unjournaledCalls: 2, unverifiedCalls: 2 }), { audience: "record" }), [
+    "Health: 3/3 agents ok",
+    "Replayable: 1 of 3 completed agent calls journaled (2 more with resumeTrust)",
+  ]);
+
+  // Nothing journaled: the transcript names the calls that had no resume policy, and the fix.
+  const nothing = health(
+    { journaledCalls: 0, unjournaledCalls: 3, unverifiedCalls: 3 },
+    { unpolicied: { calls: 3, labels: ["find:#", "synth"], more: false } },
+  );
+  assert.deepEqual(formatRunHealth(ran, nothing, { audience: "transcript" }), [
+    "Health: 3/3 agents ok",
+    "Replayable: 0 of 3 completed agent calls journaled (3 more with resumeTrust)",
+    "- no resume policy on 3 calls (find:#, synth): give synthesis, judge and gap-analysis agents tools: [] so they replay automatically, and advisory agents whose inputs are Git-visible resume: \"read-only\"",
+  ]);
+  // Labels may quote a prompt, so the record audience never names them.
+  assert.deepEqual(formatRunHealth(ran, nothing, { audience: "record" }), [
+    "Health: 3/3 agents ok",
+    "Replayable: 0 of 3 completed agent calls journaled (3 more with resumeTrust)",
+  ]);
+  const many = { ...nothing, unpolicied: { calls: 9, labels: ["a", "b", "c", "d", "e"], more: true } };
+  assert.match(formatRunHealth(ran, many, { audience: "transcript" })[2] ?? "", /^- no resume policy on 9 calls \(a, b, c, d, e, …\): /);
+  // With a journaled call a resume saves work, so no fix is named.
+  assert.equal(formatRunHealth(ran, { ...nothing, counts: { journaledCalls: 1, unjournaledCalls: 2 } }, { audience: "transcript" }).length, 2);
+  // A run that completed no call has nothing to replay and no line.
+  assert.deepEqual(formatRunHealth(snapshot({}), health({ journaledCalls: 0, unjournaledCalls: 0 }), { audience: "transcript" }), ["Health: no agents ran"]);
+
+  // Without an end-of-run workspace fingerprint no resume can trust them, so they are not offered, and the
+  // transcript says why the fingerprint could not be taken.
+  const untrustable = health(
+    { journaledCalls: 1, unjournaledCalls: 2, unverifiedCalls: 0, untrustableCalls: 2 },
+    { untrustableReason: "repository replay does not support tracked symbolic links: CLAUDE.md" },
+  );
+  assert.deepEqual(formatRunHealth(ran, untrustable, { audience: "transcript" }), [
+    "Health: 3/3 agents ok",
+    "Replayable: 1 of 3 completed agent calls journaled",
+    "- resumeTrust cannot replay 2 unverified calls: the workspace could not be fingerprinted when the run ended (repository replay does not support tracked symbolic links: CLAUDE.md)",
+  ]);
+  assert.deepEqual(formatRunHealth(ran, untrustable, { audience: "record" }).slice(1), [
+    "Replayable: 1 of 3 completed agent calls journaled",
+    "- resumeTrust cannot replay 2 unverified calls: the workspace could not be fingerprinted when the run ended",
+  ]);
+});
+
+test("a resumed run says how its calls used the resumed journal, with reason text for the transcript only", () => {
+  const ran = snapshot({ Find: [row("find:1"), row("find:2"), row("find:3"), row("verify"), row("synth")] });
+  const diagnostics: RunHealthDiagnostics = {
+    counts: { journaledCalls: 5, unjournaledCalls: 0 },
+    warnings: {},
+    resume: { replayed: 2, "live-no-entry": 1, ambiguous: 1, "invalidated:unsupported-repository": 1 },
+    resumeExamples: {
+      ambiguous: "find:3: multiple cached entries match this agent call",
+      "invalidated:unsupported-repository": "verify: repository replay does not support tracked symbolic links: docs/private.md",
+    },
+  };
+  assert.deepEqual(formatRunHealth(ran, diagnostics, { audience: "transcript" }), [
+    "Health: 5/5 agents ok",
+    "Replayable: 5 of 5 completed agent calls journaled",
+    "Resume: 2 of 5 agent calls replayed; 3 ran live (live-no-entry ×1, ambiguous ×1, invalidated:unsupported-repository ×1)",
+    "- live-no-entry ×1: no journaled call had the same prompt and options: a prompt built from an upstream call that ran live usually changes, or the resumed run never completed it",
+    "- ambiguous ×1 (find:3: multiple cached entries match this agent call): several journaled calls match it; give repeated identical calls distinct cacheKey values",
+    "- invalidated:unsupported-repository ×1 (verify: repository replay does not support tracked symbolic links: docs/private.md)",
+  ]);
+  const record = formatRunHealth(ran, diagnostics, { audience: "record" });
+  assert.deepEqual(record.slice(2), [
+    "Resume: 2 of 5 agent calls replayed; 3 ran live (live-no-entry ×1, ambiguous ×1, invalidated:unsupported-repository ×1)",
+    "- live-no-entry ×1: no journaled call had the same prompt and options: a prompt built from an upstream call that ran live usually changes, or the resumed run never completed it",
+    "- ambiguous ×1: several journaled calls match it; give repeated identical calls distinct cacheKey values",
+  ]);
+  assert.doesNotMatch(record.join("\n"), /docs\/private|find:3/);
+  assert.deepEqual(formatRunHealth(ran, { ...diagnostics, resume: { replayed: 5 } }, { audience: "record" })[2], "Resume: 5 of 5 agent calls replayed");
+
+  // A run that asked for resumeTrust skips unverified calls only when it was not applied; telling it to set
+  // resumeTrust again would only repeat the call.
+  const skipped: RunHealthDiagnostics = { counts: {}, warnings: {}, resume: { "unverified-skipped": 3 } };
+  assert.match(formatRunHealth(ran, skipped, { audience: "record" })[2] ?? "", /^- unverified-skipped ×3: .*resumeTrust: "unchanged-workspace" replays them/);
+  assert.deepEqual(formatRunHealth(ran, { ...skipped, resumeTrust: "workspace-changed" }, { audience: "record" }).slice(2), [
+    "- unverified-skipped ×3: resumeTrust was requested but not applied; the Resume trust line says why",
+    "Resume trust not applied: the workspace changed since the resumed run ended, so its unverified calls run live.",
+  ]);
 });
 
 test("the recovery hint follows the cause: a script fix, a larger budget or agent limit, or the time a usage limit lifts", () => {

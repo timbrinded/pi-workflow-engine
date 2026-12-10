@@ -94,7 +94,7 @@ test("pause scheduling clamps reset delays and stops at the total-attempt bound"
     autoResumeOnUsageLimit: true,
     usageLimitMaxAttempts: 3,
     usageLimitMaxDelayMs: 30_000,
-  }, {}), true, NOW);
+  }, {}), undefined, NOW);
   assert.equal(first.pause.attempt, 1);
   assert.equal(first.pause.nextEligibleAt, NOW + 30_000);
   assert.equal(first.pause.autoResume, true);
@@ -108,7 +108,7 @@ test("pause scheduling clamps reset delays and stops at the total-attempt bound"
     autoResumeOnUsageLimit: true,
     usageLimitMaxAttempts: 3,
     usageLimitAttempt: 2,
-  }, {}), true, NOW);
+  }, {}), undefined, NOW);
   assert.equal(exhausted.pause.attempt, 3);
   assert.equal(exhausted.pause.autoResume, false);
   assert.equal(
@@ -116,10 +116,18 @@ test("pause scheduling clamps reset delays and stops at the total-attempt bound"
     `Provider usage limit paused this run at attempt 3/3; it can resume from ${new Date(exhausted.pause.nextEligibleAt).toISOString()}.`,
   );
 
+  // A refused opt-in says why, so the host does not wait for a resume that will not come.
   const unsafeReplay = createProviderUsageLimitPauseRecord(error, resolveWorkflowRunOptions({
     autoResumeOnUsageLimit: true,
-  }, {}), false, NOW);
+  }, {}), "its arguments were not retained", NOW);
   assert.equal(unsafeReplay.pause.autoResume, false);
+  assert.equal(
+    unsafeReplay.message,
+    `Provider usage limit paused this run at attempt 1/3; it can resume from ${new Date(unsafeReplay.pause.nextEligibleAt).toISOString()}. No automatic resume: its arguments were not retained.`,
+  );
+  // Without the opt-in nothing was refused, so the message names no reason.
+  const notAsked = createProviderUsageLimitPauseRecord(error, resolveWorkflowRunOptions({}, {}), "its arguments were not retained", NOW);
+  assert.doesNotMatch(notAsked.message, /No automatic resume/);
 });
 
 test("ordinary transport, billing, context, and unrelated numeric failures are not usage limits", () => {

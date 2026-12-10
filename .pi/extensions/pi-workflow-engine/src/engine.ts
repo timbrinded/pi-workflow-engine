@@ -7,7 +7,7 @@ import { defaultAgentRetryScheduler, type AgentRetryScheduler } from "./agent-re
 import { resolveWorkflowModelProfiles, type ResolvedWorkflowModelProfiles } from "./model-profiles.ts";
 import { abortReason, isFatalWorkflowError, isWorkflowPauseError, linkAbortSignal, throwIfAborted } from "./cancellation.ts";
 import { createBudget } from "./budget.ts";
-import { runAgent, type AgentExecutionOptions, type RunContext } from "./agent-runner.ts";
+import { runAgent, type AgentExecutionOptions, type CreateAgentSession, type RunContext } from "./agent-runner.ts";
 import { runClassifier } from "./classify.ts";
 import { ProgressTracker } from "./progress.ts";
 import { RUN_ID_LOG_PREFIX, RunDiagnostics, scriptName } from "./run-diagnostics.ts";
@@ -47,12 +47,14 @@ import {
   type WorkflowRunStore,
 } from "./workflow-run-store.ts";
 import { createWorkflowRunRecord } from "./workflow-run-record.ts";
-import { canRelaunchWorkflowRun } from "./workflow-run-history.ts";
+import { persistWorkflowRunArgs } from "./workflow-run-args.ts";
+import { workflowRunRelaunchBlocker } from "./workflow-run-history.ts";
 import { sealWorkflowRunScript } from "./workflow-run-seal.ts";
 import {
   createProviderUsageLimitPauseRecord,
   WorkflowProviderUsageLimitError,
 } from "./provider-usage-limit.ts";
+import { captureWorkspaceFingerprint, describeResumeTrust, resolveResumeTrust } from "./resume-trust.ts";
 
 /** The workflow-facing slice of the progress tracker (satisfied by `ProgressTracker`). */
 export interface WorkflowProgress {
@@ -90,6 +92,8 @@ export interface WorkflowEngineDependencies {
   readonly worktrees?: WorktreeRegistry;
   readonly retryScheduler?: AgentRetryScheduler;
   readonly modelProfiles?: ResolvedWorkflowModelProfiles;
+  /** Injected test sessions; see {@link RunContext}. Production sessions come from the host's model registry. */
+  readonly createSession?: CreateAgentSession;
 }
 
 /**
@@ -128,8 +132,8 @@ export async function runResolvedWorkflow(
   const resumePath = resolvedOptions.resumeFromRunId ? workflowJournalPath(ctx.cwd, resolvedOptions.resumeFromRunId) : undefined;
   const runStore = new ProjectWorkflowRunStore(ctx.cwd);
   const semaphore = new Semaphore(resolvedOptions.concurrency);
-  const diagnostics = new RunDiagnostics({ semaphore });
-  const script = await sealRunScript(ctx.cwd, runId, mod, diagnostics);
+  const diagnostics = new RunDiagnostics({ semaphore, resuming: resumePath !== undefined });
+  const script = await sealRunScript(ctx.cwd, runId, mod, input, diagnostics);
   const chainedFrom = resolvedOptions.fromRuns?.map((run) => run.runId) ?? [];
   let persistenceFailureReported = false;
   const initialRecord = createWorkflowRunRecord({
@@ -140,6 +144,7 @@ export async function runResolvedWorkflow(
     argumentsPresent: workflowInputPresent(input),
     scriptPersisted: script.path !== undefined,
     scriptSeal: script.seal,
+    argsDigest: script.argsDigest,
     chainedFrom,
   });
   const durableRun = new DurableWorkflowRun(
@@ -186,10 +191,19 @@ export async function runResolvedWorkflow(
         journalPath,
         recordPath: workflowRunRecordPath(ctx.cwd, runId),
         ...(script.path === undefined ? {} : { scriptPath: script.path }),
+        ...(script.argsDigest === undefined || script.seal === undefined ? {} : { argsSealed: true }),
         ...(chainedFrom.length === 0 ? {} : { chainedFrom }),
       }),
     );
     progress.log(resolvedOptions.resumeFromRunId ? `${RUN_ID_LOG_PREFIX}${runId} (resuming from ${resolvedOptions.resumeFromRunId})` : `${RUN_ID_LOG_PREFIX}${runId}`);
+    const replayUnverified = await resolveRunResumeTrust({
+      cwd: ctx.cwd,
+      options: resolvedOptions,
+      runStore,
+      diagnostics,
+      progress,
+      signal: runAbortController.signal,
+    });
     const modelProfiles = dependencies.modelProfiles ?? resolveWorkflowModelProfiles({
       cwd: ctx.cwd,
       modelRegistry: ctx.modelRegistry,
@@ -199,12 +213,14 @@ export async function runResolvedWorkflow(
       cwd: ctx.cwd,
       hostModel: ctx.model,
       modelRegistry: ctx.modelRegistry,
+      createSession: dependencies.createSession,
       semaphore,
       agentLimiter: new WorkflowAgentLimiter(resolvedOptions.maxAgents),
       agentTimeoutMs: resolvedOptions.agentTimeoutMs,
       agentRetries: resolvedOptions.agentRetries,
       pauseOnProviderUsageLimit: resolvedOptions.background !== undefined,
       resumeEditedWorkflow: resolvedOptions.resumeEditedWorkflow,
+      replayUnverified,
       retryScheduler: dependencies.retryScheduler ?? defaultAgentRetryScheduler,
       modelProfiles,
       progress,
@@ -232,6 +248,7 @@ export async function runResolvedWorkflow(
     );
   });
 
+  const workspaceFingerprintAtEnd = await captureEndOfRunFingerprint(ctx.cwd, diagnostics);
   const finalizationOutcome = await captureOutcome(() =>
     finalizeWorkflowRun({
       cwd: ctx.cwd,
@@ -262,13 +279,15 @@ export async function runResolvedWorkflow(
       usage: usage.snapshot(),
       result: outcome.value,
       health,
+      workspaceFingerprintAtEnd,
     });
   } else if (pauseError instanceof WorkflowProviderUsageLimitError) {
     durableRun.transition({
       state: "paused",
       progress: progress.snapshot(),
-      ...createProviderUsageLimitPauseRecord(pauseError, resolvedOptions, canRelaunchWorkflowRun(initialRecord)),
+      ...createProviderUsageLimitPauseRecord(pauseError, resolvedOptions, workflowRunRelaunchBlocker(initialRecord)),
       health,
+      workspaceFingerprintAtEnd,
     });
   } else if (pauseError) {
     durableRun.transition({
@@ -276,6 +295,7 @@ export async function runResolvedWorkflow(
       progress: progress.snapshot(),
       message: unknownErrorMessage(pauseError),
       health,
+      workspaceFingerprintAtEnd,
     });
   } else {
     durableRun.transition({
@@ -284,6 +304,7 @@ export async function runResolvedWorkflow(
       usage: usage.snapshot(),
       error: outcome.error,
       health,
+      workspaceFingerprintAtEnd,
     });
   }
   await durableRun.flush().catch(() => undefined);
@@ -293,20 +314,23 @@ export async function runResolvedWorkflow(
 }
 
 /**
- * Seal a run whose code came from a script for this install, so a repository cannot ship a run record
- * whose relaunch runs its own code. An inline run's script is also written beside its record; a saved
- * script resolves again by name, and the seal pins the content that ran. A failed write or seal only
- * costs the run its relaunch from `/workflow:runs`.
+ * Seal a run whose code came from a script, or that had args, for this install, so a repository cannot ship a
+ * run record whose relaunch runs its own code or steers prompts with its own args. An inline run's script and
+ * any run's args are also written beside its record; a saved script resolves again by name, and the seal pins
+ * the content that ran. A failed write or seal only costs the run its relaunch from `/workflow:runs`, and a
+ * resume its args.
  */
 async function sealRunScript(
   cwd: string,
   runId: string,
   mod: LoadedWorkflow,
+  input: unknown,
   diagnostics: RunDiagnostics,
-): Promise<{ readonly path?: string; readonly seal?: string }> {
+): Promise<{ readonly path?: string; readonly seal?: string; readonly argsDigest?: string }> {
   const { source } = mod;
+  // Nothing relaunches or resumes a workflow whose source is unverifiable, so it keeps nothing to seal.
+  if (source.kind === "unverifiable") return {};
   const savedScript = source.kind === "file" && source.selfContained === true;
-  if (!savedScript && (source.kind !== "fingerprint" || mod.inlineScript === undefined)) return {};
   let path: string | undefined;
   if (mod.inlineScript !== undefined && source.kind === "fingerprint") {
     try {
@@ -317,13 +341,61 @@ async function sealRunScript(
       return {};
     }
   }
+  let argsDigest: string | undefined;
+  if (workflowInputPresent(input)) {
+    try {
+      argsDigest = await persistWorkflowRunArgs(cwd, runId, input);
+    } catch (error) {
+      process.stderr.write(`[${mod.meta.name}] args persistence failed: ${unknownErrorMessage(error)}\n`);
+      diagnostics.warn("args_persist_failed");
+    }
+  }
+  if (path === undefined && !savedScript && argsDigest === undefined) return {};
   try {
-    return { path, seal: await sealWorkflowRunScript(runId, source.fingerprint) };
+    return { path, argsDigest, seal: await sealWorkflowRunScript({ runId, sourceFingerprint: source.fingerprint, argsDigest }) };
   } catch (error) {
     process.stderr.write(`[${mod.meta.name}] script seal failed, so /workflow:runs cannot relaunch this run: ${unknownErrorMessage(error)}\n`);
     diagnostics.warn("seal_failed");
-    return { path };
+    return { path, argsDigest };
   }
+}
+
+/**
+ * Unverified entries replay only against the workspace this run ended with, so the record keeps its hash once
+ * agents are done, before the finalizers report the Health block. When it cannot be taken, no resume can trust
+ * those entries, so the Health block stops offering resumeTrust for them and says why.
+ */
+async function captureEndOfRunFingerprint(cwd: string, diagnostics: RunDiagnostics): Promise<string | undefined> {
+  if (!diagnostics.hasUnverifiedCalls()) return undefined;
+  const capture = await captureWorkspaceFingerprint(cwd).catch((error: unknown) => ({
+    kind: "unverifiable" as const,
+    reason: unknownErrorMessage(error),
+  }));
+  if (capture.kind === "verified") return capture.fingerprint;
+  diagnostics.recordUntrustableCalls(capture.reason);
+  return undefined;
+}
+
+/**
+ * Whether the resumed run's unverified entries replay: only with `resumeTrust`, and only when the workspace
+ * hashes the same now as when that run ended. Checked once, before any agent runs; the Health block says why
+ * it did not apply.
+ */
+async function resolveRunResumeTrust(input: {
+  readonly cwd: string;
+  readonly options: ResolvedWorkflowRunOptions;
+  readonly runStore: WorkflowRunStore;
+  readonly diagnostics: RunDiagnostics;
+  readonly progress: ProgressTracker;
+  readonly signal: AbortSignal;
+}): Promise<boolean> {
+  const { resumeFromRunId, resumeTrust } = input.options;
+  if (resumeTrust === undefined || resumeFromRunId === undefined) return false;
+  const prior = await input.runStore.load(resumeFromRunId).catch(() => undefined);
+  const trust = await resolveResumeTrust(input.cwd, prior?.workspaceFingerprintAtEnd, input.signal);
+  input.diagnostics.recordResumeTrust(trust.outcome);
+  input.progress.log(`resume trust ${describeResumeTrust(trust.outcome)}${trust.detail === undefined ? "" : ` (${trust.detail})`}`);
+  return trust.outcome === "applied";
 }
 
 function backgroundPauseError(error: unknown, ...signals: Array<AbortSignal | undefined>): unknown {
