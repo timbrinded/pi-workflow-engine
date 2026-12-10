@@ -186,6 +186,9 @@ function diagnostics(): RunDiagnosticsSnapshot {
       undefinedSlots: 0,
       refusedBudget: 0,
       refusedLimit: 0,
+      refusedUsageLimit: 0,
+      refusedAllotment: 0,
+      stoppedAtBudget: 0,
       classifierFailures: 0,
       subWorkflowFailures: 0,
       journaledCalls: 0,
@@ -307,6 +310,27 @@ test("a live run's status digest shows health so far, phase, running agents with
   assert.match(text, /\nRunning agents: 1 \(1 queued\)\n- verify:b \[Verify\] 1m · read\n/);
   assert.match(text, /\nRecent log \(last 10\):\n {2}log line 3\n[\s\S]* {2}log line 12$/);
   assert.doesNotMatch(text, /unfinished|log line 2\n|Recent log \(last 8\)/);
+});
+
+test("a live digest names idle agents first and marks idle and waiting rows", async () => {
+  const run = liveRun({
+    snapshot: () => snapshot({
+      currentPhase: "Verify",
+      phases: [{
+        title: "Verify",
+        agents: [
+          { id: 1, label: "verify:auth.ts", status: "running", startedAt: NOW - 600_000, lastActivityAt: NOW - 400_000, idleAfterMs: 120_000, toolUses: 3, lastTool: "bash" },
+          { id: 2, label: "verify:db.ts", status: "running", startedAt: NOW - 500_000, lastActivityAt: NOW - 1_000, idleAfterMs: 120_000, toolUses: 9, lastTool: "read" },
+          { id: 3, label: "verify:ui.ts", status: "running", startedAt: NOW - 400_000, lastActivityAt: NOW - 300_000, idleAfterMs: 120_000, waitingFor: "codemode slot", toolUses: 1 },
+        ],
+      }],
+    }),
+  });
+
+  const text = toolText(await callRunsTool({ action: "status", runId: "live-run" }, [run]));
+
+  assert.match(text, /\nRunning agents: 3\nIdle agents: 1 \(verify:auth\.ts\); the user can skip one from the inspector, or stop the run\n/);
+  assert.match(text, /\n- verify:auth\.ts \[Verify\] 10m · idle 6m · bash\n- verify:db\.ts \[Verify\] 8m 20s · read\n- verify:ui\.ts \[Verify\] 6m 40s · waiting for codemode slot$/);
 });
 
 test("a script that names phases only through agent() reports, and waits on, the phase its agents are in", async () => {

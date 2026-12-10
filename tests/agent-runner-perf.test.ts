@@ -280,10 +280,12 @@ test("runAgent throws a serialisable typed error after bounded schema repair exh
   assert.ok(error instanceof WorkflowStructuredOutputError);
   assert.deepEqual(rc.diagnostics.snapshot().warnings, { schema_reprompt: 2, schema_exhausted: 1 });
   assert.equal(error.code, STRUCTURED_OUTPUT_ERROR_CODE);
+  // The agent's last text, so a settled-mode caller sees what it wrote instead of an answer.
   assert.deepEqual(error.details, {
     agentLabel: "structured",
     promptAttempts: MAX_SCHEMA_REPAIR_ATTEMPTS + 1,
     repairAttempts: MAX_SCHEMA_REPAIR_ATTEMPTS,
+    excerpt: "done",
   });
   assert.deepEqual(JSON.parse(JSON.stringify(error)), {
     name: "WorkflowStructuredOutputError",

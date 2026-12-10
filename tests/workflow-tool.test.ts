@@ -169,7 +169,7 @@ function createFakeApi(overrides: Partial<WorkflowApi> = {}): WorkflowApi {
     input: "",
     fromRuns: {},
     cwd: process.cwd(),
-    budget: { total: null, spent: () => 0, remaining: () => Infinity },
+    budget: { total: null, spent: () => 0, remaining: () => Infinity, reserve: () => 0, reserved: () => 0 },
     agents: { max: 64, remaining: () => 64 },
     signal: undefined,
     ...overrides,
@@ -717,6 +717,138 @@ export default async function run({ budget }) {
   assert.match(await budgetOf(), /budget 5000/);
   await emit("agent_settled", { type: "agent_settled", aborted: false });
   assert.match(await budgetOf(), /budget null/);
+});
+
+const TEST_CLASSIFIER = { type: "classifier", provider: "typesafe", id: "jev-latest", name: "Jev", api: "typesafe-classifier", input: ["text"], contextWindow: 8192 };
+
+/** A model registry whose one classifier spends `output` tokens a call, each call answering once `gate` opens. */
+function classifierRegistry(output: number, gate: Promise<void> = Promise.resolve()) {
+  return {
+    find: () => undefined,
+    getAvailableOfType: async () => [TEST_CLASSIFIER],
+    getModelOfType: () => TEST_CLASSIFIER,
+    async classify() {
+      await gate;
+      return {
+        api: "typesafe-classifier",
+        provider: "typesafe",
+        model: "jev-latest",
+        answers: { keep: { type: "bool", probability: 0.9 } },
+        usage: { input: 10, output, cacheRead: 0, cacheWrite: 0, totalTokens: 10 + output, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+        stopReason: "stop",
+        timestamp: 1,
+      };
+    },
+  };
+}
+
+/** A script that reports the budget its run got, then spends a classifier call's output tokens. */
+const POOL_PROBE_SCRIPT = `
+export const meta = { name: "pool-probe", description: "Spends output tokens and reports its budget" };
+export default async function run({ budget, classify }) {
+  const total = budget.total;
+  await classify({ state: { finding: "x" }, questions: { keep: { type: "bool", instructions: "Keep it?", criteria: { true: "yes", false: "no" } } } });
+  return { summary: \`budget \${total}\` };
+}
+`;
+
+/** The content the model sees for a workflow result: the extension's tool_result handlers applied as pi applies them. */
+async function workflowResultContent(extension: ReturnType<typeof captureWorkflowExtension>, result: unknown, ctx: ExtensionContext): Promise<unknown[]> {
+  let content: unknown[] = isRecord(result) && Array.isArray(result.content) ? [...result.content] : [];
+  for (const handler of extension.handlers.get("tool_result") ?? []) {
+    const patched = await handler({ type: "tool_result", toolName: "workflow", toolCallId: "call", input: {}, content, isError: false }, ctx);
+    if (isRecord(patched) && Array.isArray(patched.content)) content = [...patched.content];
+  }
+  return content;
+}
+
+async function turnBudgetLine(extension: ReturnType<typeof captureWorkflowExtension>, result: unknown, ctx: ExtensionContext): Promise<string | undefined> {
+  const last = (await workflowResultContent(extension, result, ctx)).at(-1);
+  return isRecord(last) && typeof last.text === "string" && last.text.startsWith("Turn budget:") ? last.text : undefined;
+}
+
+test("workflow calls in one message run one at a time, each budgeted from what the turn pool really has left", async () => {
+  const extension = captureWorkflowExtension();
+  // pi runs a message's calls in order when any of them is sequential, so none starts on a pool another is spending.
+  assert.equal(extension.tool.executionMode, "sequential");
+  const input = extension.handlers.get("input")?.[0];
+  if (!input) throw new Error("expected an input handler");
+  const ctx = { ...HEADLESS_CTX, sessionManager: createSessionManager("turn-pool-sequential"), modelRegistry: classifierRegistry(1_200) } as unknown as ExtensionContext;
+  const call = async () => {
+    const result = await extension.tool.execute("call-pool", { script: POOL_PROBE_SCRIPT }, undefined, () => {}, ctx);
+    return { text: toolResultText(result), line: await turnBudgetLine(extension, result, ctx) };
+  };
+
+  await input({ source: "interactive", text: "+5k run the probes" }, ctx);
+  const first = await call();
+  assert.match(first.text, /budget 5000/);
+  assert.equal(first.line, "Turn budget: 3.8k of 5k output tokens left");
+  const second = await call();
+  assert.match(second.text, /budget 3800/);
+  assert.equal(second.line, "Turn budget: 2.6k of 5k output tokens left");
+  // Another tool's result is left alone, and a turn without a pool adds no line.
+  const other = extension.handlers.get("tool_result")?.[0];
+  assert.equal(await other?.({ type: "tool_result", toolName: "read", toolCallId: "read", input: {}, content: [], isError: false }, ctx), undefined);
+  for (const handler of extension.handlers.get("agent_settled") ?? []) await handler({ type: "agent_settled", aborted: false }, ctx);
+  assert.equal((await call()).line, undefined);
+});
+
+test("a background run holds its allotment from the turn pool until it finishes, then returns what it did not spend", async () => {
+  const extension = captureWorkflowExtension();
+  const input = extension.handlers.get("input")?.[0];
+  if (!input) throw new Error("expected the Dynamax input handler");
+  const gate = Promise.withResolvers<void>();
+  const branch: unknown[] = [];
+  let idle = false;
+  const ctx = {
+    ...HEADLESS_CTX,
+    mode: "rpc",
+    isIdle: () => idle,
+    modelRegistry: classifierRegistry(12_000, gate.promise),
+    sessionManager: { ...createSessionManager("turn-pool-background"), getBranch: () => branch, getEntries: () => branch },
+  } as unknown as ExtensionContext;
+  const emitSettled = async () => {
+    for (const handler of extension.handlers.get("agent_settled") ?? []) await handler({ type: "agent_settled", aborted: false }, ctx);
+  };
+  const poolLine = () => turnBudgetLine(extension, { content: [] }, ctx);
+  const store = new ProjectWorkflowRunStore(WORKFLOW_TOOL_TEST_CWD);
+
+  await input({ source: "interactive", text: "dynamax +50k audit it in the background" }, ctx);
+  await extension.beforeAgentStart({ selectedTools: ["workflow"], sections: {} }, ctx, "user");
+  const started = await extension.tool.execute("call-background-pool", { script: POOL_PROBE_SCRIPT, background: true }, undefined, () => {}, ctx);
+  const runId = isRecord(started) && isRecord(started.details) ? started.details.runId : undefined;
+  if (typeof runId !== "string") throw new Error("expected background run id");
+  assert.equal((await store.load(runId))?.background?.origin.turnBudgetRemaining, 50_000);
+  assert.equal(
+    await turnBudgetLine(extension, started, ctx),
+    "Turn budget: 0 of 50k output tokens left; running background runs hold 50k and return what they do not spend",
+  );
+
+  // While it runs, a run beside it could spend the same tokens, so none starts.
+  const refused = await extension.tool.execute("call-refused", { script: POOL_PROBE_SCRIPT }, undefined, () => {}, ctx);
+  assert.ok(isRecord(refused));
+  assert.deepEqual(refused.details, { error: "turn_budget_spent", total: 50_000, reserved: 50_000 });
+  assert.match(toolResultText(refused), /held by running background workflow runs, which return what they do not spend when they finish/);
+
+  // It spends 12k and returns the other 38k, which the rest of the turn can spend.
+  gate.resolve();
+  await waitUntil(async () => (await poolLine()) === "Turn budget: 38k of 50k output tokens left", "background refund");
+  assert.match(toolResultText(await extension.tool.execute("call-after-refund", { script: POOL_PROBE_SCRIPT }, undefined, () => {}, ctx)), /budget 38000/);
+
+  // The turn ends and the session goes idle; the delivery then wakes a turn that continues the request on the
+  // same pool, so nothing is subtracted twice.
+  idle = true;
+  await emitSettled();
+  const delivered = () => extension.sentMessages.some((message) => JSON.stringify(message).includes(runId));
+  await waitUntil(async () => {
+    if (delivered()) return true;
+    await emitSettled();
+    return delivered();
+  }, "woken delivery");
+  assert.equal((await extension.beforeAgentStart({ selectedTools: ["workflow"], sections: {} }, ctx, "custom")).sections.dynamax, DYNAMAX_CONTINUATION_REMINDER);
+  assert.equal(await poolLine(), "Turn budget: 26k of 50k output tokens left");
+  assert.match(toolResultText(await extension.tool.execute("call-continued-pool", { script: POOL_PROBE_SCRIPT }, undefined, () => {}, ctx)), /budget 26000/);
+  await emitSettled();
 });
 
 test("validateOnly lints a script without running it: no record, agent or budget, every run option ignored", async () => {

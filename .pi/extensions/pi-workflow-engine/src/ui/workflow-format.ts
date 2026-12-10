@@ -28,6 +28,28 @@ export function formatElapsed(ms: number): string {
   return formatDuration(Math.floor(Math.max(0, ms) / 1_000) * 1_000);
 }
 
+/**
+ * How long a running agent's session has done nothing, once that reads as idle: past the row's `idleAfterMs` and
+ * waiting for nothing outside its session. Only a live row carries `idleAfterMs`, so a record's never reads as idle.
+ */
+export function agentIdleMs(agent: AgentRowSnapshot, now: number): number | undefined {
+  if (agent.status !== "running" || agent.idleAfterMs === undefined || agent.waitingFor !== undefined) return undefined;
+  const since = agent.lastActivityAt ?? agent.startedAt;
+  if (since === undefined) return undefined;
+  const idle = now - since;
+  return idle >= agent.idleAfterMs ? idle : undefined;
+}
+
+/** `idle 6m`: whole minutes once there is one, since a row reads as idle only after two. */
+export function formatIdle(ms: number): string {
+  return `idle ${ms < 60_000 ? formatElapsed(ms) : formatDuration(Math.floor(ms / 60_000) * 60_000)}`;
+}
+
+/** `waiting for codemode slot`, for a running agent that waits outside its session. */
+export function formatWaiting(agent: AgentRowSnapshot): string | undefined {
+  return agent.status === "running" && agent.waitingFor !== undefined ? `waiting for ${agent.waitingFor}` : undefined;
+}
+
 export function statusIcon(status: WorkflowDisplayStatus, theme: Theme): string {
   switch (status) {
     case "success":

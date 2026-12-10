@@ -25,6 +25,8 @@ import {
 import {
   applyDynamaxPromptSection,
   createDynamaxTurnBudget,
+  formatTurnBudgetLine,
+  holdTurnBudget,
   parseBudgetDirective,
   resolveTurnBudget,
   type DynamaxHandle,
@@ -593,6 +595,8 @@ test("sticky Dynamax is a standing default, distinct from the one-request opt-in
 test("only sticky Dynamax permits backgrounding an independent phase, in constant reminder text", () => {
   assert.match(DYNAMAX_STICKY_REMINDER, /independent long-running phase with background: true; its completion wakes you/);
   assert.match(DYNAMAX_STICKY_REMINDER, /share a wakeGroup wake you once, when the last of them settles/);
+  // A background run holds the whole turn pool, so concurrent work belongs in one run.
+  assert.match(DYNAMAX_STICKY_REMINDER, /background run holds all that is left of it until it settles, so no other run can start meanwhile: put work that should run at the same time in one run's api\.parallel/);
   // The one-request opt-in keeps the tool guideline's rule: background only when the user asks.
   assert.doesNotMatch(DYNAMAX_REMINDER, /background/);
   assert.doesNotMatch(DYNAMAX_CONTINUATION_REMINDER, /background: true/);
@@ -634,6 +638,15 @@ test("a background wake continues a one-shot Dynamax request in the custom-messa
   captured.handle.armContinuation(ctx, { requestedAt: 1 });
   assert.equal(await run("custom"), DYNAMAX_CONTINUATION_REMINDER);
   assert.equal(captured.handle.turnBudget(ctx), undefined);
+  await settle();
+
+  // While this process holds the request's own pool, the woken turn draws on it rather than on a copy, so what
+  // its runs spend and what running runs return stay in one account.
+  const pool = createDynamaxTurnBudget(500_000);
+  pool.reserve(500_000).settle(80_000);
+  captured.handle.armContinuation(ctx, { budgetRemaining: 420_000, pool, requestedAt: 1 });
+  assert.equal(await run("custom"), DYNAMAX_CONTINUATION_REMINDER);
+  assert.equal(captured.handle.turnBudget(ctx), pool);
   await settle();
 });
 
@@ -802,7 +815,52 @@ test("a turn budget pool caps every run until it is spent; without one it adds n
   assert.deepEqual(resolveTurnBudget(createDynamaxTurnBudget(5_000_000), range), { kind: "budget", budget: 1_000_000 });
   pool.spend(25_000);
   assert.equal(pool.remaining(), 0);
-  assert.deepEqual(resolveTurnBudget(pool, range), { kind: "spent", total: 50_000 });
+  assert.deepEqual(resolveTurnBudget(pool, range), { kind: "spent", total: 50_000, reserved: 0 });
+});
+
+test("a run holds its allotment from the turn pool and settles with what it spent, refunding the rest", () => {
+  const range = { min: 1, max: 1_000_000 };
+  const pool = createDynamaxTurnBudget(50_000);
+  const lease = pool.reserve(50_000);
+  // While the run holds the pool, a run beside it would overspend it, so none may start.
+  assert.equal(pool.remaining(), 0);
+  assert.equal(pool.reserved(), 50_000);
+  assert.deepEqual(resolveTurnBudget(pool, range), { kind: "spent", total: 50_000, reserved: 50_000 });
+  assert.equal(formatTurnBudgetLine(pool), "Turn budget: 0 of 50k output tokens left; running background runs hold 50k and return what they do not spend");
+
+  lease.settle(12_000);
+  lease.settle(40_000);
+  assert.equal(pool.reserved(), 0);
+  assert.equal(pool.remaining(), 38_000, "only the first settle counts; the unspent 38k returns to the pool");
+  assert.equal(formatTurnBudgetLine(pool), "Turn budget: 38k of 50k output tokens left");
+
+  // A hold never takes more than is left, and an overrun past it is still spent.
+  const next = pool.reserve(1_000_000);
+  assert.equal(pool.reserved(), 38_000);
+  next.settle(39_000);
+  assert.equal(pool.remaining(), 0);
+  assert.equal(pool.reserved(), 0);
+});
+
+test("a run's budget is what the pool holds for it, so one that started after it was resolved cannot overspend the pool", () => {
+  const range = { min: 1, max: 1_000_000 };
+  const pool = createDynamaxTurnBudget(50_000);
+  const resolved = resolveTurnBudget(pool, range);
+  assert.deepEqual(resolved, { kind: "budget", budget: 50_000 });
+  // A background relaunch takes 30k before the resolved run starts.
+  const relaunch = pool.reserve(30_000);
+
+  const hold = holdTurnBudget(pool, 50_000, range.min);
+  assert.equal(hold.kind, "held");
+  assert.equal(hold.kind === "held" ? hold.budget : undefined, 20_000);
+  assert.equal(pool.reserved(), 50_000, "together the runs hold the pool, never more");
+
+  // Nothing left: the run does not start, and holds nothing.
+  assert.deepEqual(holdTurnBudget(pool, 50_000, range.min), { kind: "spent", total: 50_000, reserved: 50_000 });
+  assert.equal(pool.reserved(), 50_000);
+  relaunch.settle(0);
+  if (hold.kind === "held") hold.lease.settle(0);
+  assert.equal(pool.remaining(), 50_000);
 });
 
 test("the input hook sets the turn pool from user prompts only, and the run's settling clears it", async () => {

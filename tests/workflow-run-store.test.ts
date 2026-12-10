@@ -28,6 +28,13 @@ import { WorkflowProviderUsageLimitError } from "../.pi/extensions/pi-workflow-e
 import { formatWorkflowRunDetails } from "../.pi/extensions/pi-workflow-engine/src/workflow-run-history.ts";
 import { Semaphore } from "../.pi/extensions/pi-workflow-engine/src/concurrency.ts";
 import { RunDiagnostics } from "../.pi/extensions/pi-workflow-engine/src/run-diagnostics.ts";
+import { createBudget } from "../.pi/extensions/pi-workflow-engine/src/budget.ts";
+import type { AgentSessionEventListener } from "@earendil-works/pi-coding-agent";
+import type { CreateAgentSession } from "../.pi/extensions/pi-workflow-engine/src/agent-runner.ts";
+import { ProviderCooldowns } from "../.pi/extensions/pi-workflow-engine/src/provider-cooldown.ts";
+import type { RunDiagnosticsSnapshot } from "../.pi/extensions/pi-workflow-engine/src/run-diagnostics.ts";
+import { workflowRunReport } from "../.pi/extensions/pi-workflow-engine/src/workflow-execution.ts";
+import { assistantTextMessage, createAgentRunnerSession } from "./agent-runner-fixtures.ts";
 
 const USAGE: WorkflowUsageSnapshot = {
   agents: [],
@@ -535,6 +542,44 @@ test("a run record keeps its end-of-run workspace fingerprint and resume trust o
   }
 });
 
+test("a run record names its salvaged patches by file name, refuses a path, and pruning it removes only its own patches", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "pi-workflow-run-patches-"));
+  try {
+    const runId = "patch-run";
+    const running = transitionWorkflowRun(queuedRecord(runId), { state: "running", progress: progress(runId), at: 2 });
+    const failed = transitionWorkflowRun(running, {
+      state: "failed",
+      progress: progress(runId, { doneAt: 3 }),
+      usage: USAGE,
+      error: new Error("boom"),
+      health: { counts: {}, warnings: {}, salvagedPatches: { count: 1, files: ["patch-run.fix-auth.patch"] } },
+      at: 3,
+    });
+    const store = new ProjectWorkflowRunStore(cwd);
+    await store.save(failed);
+    await store.save(completedRecord("patch-run.b", 4));
+    const dir = join(cwd, ".pi", ".workflow-runs");
+    for (const file of ["patch-run.fix-auth.patch", "patch-run.b.fix-db.patch", "patch-run.notes.txt"]) await writeFile(join(dir, file), "diff\n");
+
+    assert.deepEqual((await store.load(runId))?.health?.salvagedPatches, { count: 1, files: ["patch-run.fix-auth.patch"] });
+    const path = workflowRunRecordPath(cwd, runId);
+    const saved = await readFile(path, "utf8");
+    await writeFile(path, saved.replace('"patch-run.fix-auth.patch"', '"../../outside.patch"'));
+    assert.equal(await store.load(runId), undefined, "a record naming a path outside the runs directory does not load");
+    await writeFile(path, saved);
+
+    // Keep the newer record only: the older run's patch goes, the other run's patch and unrelated files stay.
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    await store.save(completedRecord("patch-run.b", 5));
+    await store.prune(1);
+    await assert.rejects(() => stat(join(dir, "patch-run.fix-auth.patch")));
+    await stat(join(dir, "patch-run.b.fix-db.patch"));
+    await stat(join(dir, "patch-run.notes.txt"));
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
 test("a resumed run's record keeps its resume accounting by fixed key only, dropping a key it does not know", async () => {
   const cwd = await mkdtemp(join(tmpdir(), "pi-workflow-run-resume-accounting-"));
   try {
@@ -566,6 +611,149 @@ test("a resumed run's record keeps its resume accounting by fixed key only, drop
     // A record written before resume accounting existed has none.
     await store.save({ ...failed, health: { counts: {}, warnings: {} } });
     assert.equal((await store.load(runId))?.health?.resume, undefined);
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test("a run record keeps what the script reserved of its budget, and still loads records written before it", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "pi-workflow-run-budget-reserve-"));
+  try {
+    const runId = "reserve-record";
+    const usage = createWorkflowUsageRecorder();
+    const budget = createBudget(100_000, usage);
+    const diagnostics = new RunDiagnostics({ semaphore: new Semaphore(1), budget });
+    assert.equal(diagnostics.snapshot().budget, undefined, "nothing reserved, nothing to show");
+    budget.reserve(20_000);
+    const health = diagnostics.snapshot();
+    assert.deepEqual(health.budget, { total: 100_000, reserved: 20_000 });
+
+    const running = transitionWorkflowRun(queuedRecord(runId), { state: "running", progress: progress(runId), at: 2 });
+    const failed = transitionWorkflowRun(running, { state: "failed", progress: progress(runId, { doneAt: 3 }), usage: USAGE, error: new Error("boom"), health, at: 3 });
+    const store = new ProjectWorkflowRunStore(cwd);
+    await store.save(failed);
+    assert.deepEqual((await store.load(runId))?.health?.budget, { total: 100_000, reserved: 20_000 });
+
+    await store.save({ ...failed, health: { counts: {}, warnings: {} } });
+    const older = await store.load(runId);
+    assert.equal(older?.state, "failed");
+    assert.equal(older?.health?.budget, undefined);
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test("a run record keeps the provider cooldowns and usage window its run met, bounded, and still loads records written before them", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "pi-workflow-run-provider-limits-"));
+  try {
+    const runId = "provider-limits-record";
+    const resetAt = Date.UTC(2026, 11, 10, 15);
+    const longProvider = "p".repeat(300);
+    const running = transitionWorkflowRun(queuedRecord(runId), { state: "running", progress: progress(runId), at: 2 });
+    const completed = transitionWorkflowRun(running, {
+      state: "completed",
+      progress: progress(runId, { doneAt: 3 }),
+      usage: USAGE,
+      result: null,
+      health: {
+        counts: { refusedUsageLimit: 2 },
+        warnings: {},
+        providerCooldowns: [
+          { provider: "anthropic", throttles: 2, waitMs: 45_000 },
+          { provider: longProvider, throttles: 1, waitMs: 0 },
+        ],
+        usageLimit: { provider: "anthropic", resetAt },
+      },
+      at: 3,
+    });
+    const store = new ProjectWorkflowRunStore(cwd);
+    await store.save(completed);
+    const loaded = (await store.load(runId))?.health;
+    assert.equal(loaded?.counts.refusedUsageLimit, 2);
+    assert.deepEqual(loaded?.usageLimit, { provider: "anthropic", resetAt });
+    assert.equal(loaded?.providerCooldowns?.length, 2);
+    assert.deepEqual(loaded?.providerCooldowns?.[0], { provider: "anthropic", throttles: 2, waitMs: 45_000 });
+    assert.ok((loaded?.providerCooldowns?.[1]?.provider.length ?? 0) <= 128);
+
+    await store.save({ ...completed, health: { counts: {}, warnings: {} } });
+    const older = await store.load(runId);
+    assert.equal(older?.state, "completed");
+    assert.equal(older?.health?.providerCooldowns, undefined);
+    assert.equal(older?.health?.usageLimit, undefined);
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test("a synchronous run that reaches a usage window completes unpaused, and its report times the resume call for the reset", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "pi-workflow-run-usage-window-"));
+  try {
+    const now = Date.UTC(2026, 11, 10, 12);
+    const message = {
+      ...assistantTextMessage(""),
+      provider: "anthropic",
+      stopReason: "error" as const,
+      errorMessage: "429 rate_limit_error: anthropic-ratelimit-unified-reset: 2026-12-10T15:00:00Z",
+    };
+    let sessions = 0;
+    const createSession: CreateAgentSession = async () => {
+      sessions++;
+      const listeners = new Set<AgentSessionEventListener>();
+      return {
+        session: createAgentRunnerSession({
+          messages: [message],
+          subscribe(listener) {
+            listeners.add(listener);
+            return () => listeners.delete(listener);
+          },
+          async prompt() {
+            for (const listener of listeners) listener({ type: "message_end", message });
+          },
+        }),
+      };
+    };
+    const mod: LoadedWorkflow = {
+      ...workflow("usage-window"),
+      default: async (api) => await api.parallel([
+        () => api.agent("first", { label: "limited" }),
+        () => api.agent("second", { label: "queued" }),
+      ]),
+    };
+    let diagnostics: RunDiagnosticsSnapshot | undefined;
+    let finalProgress: WorkflowProgressSnapshot | undefined;
+    let metadata: WorkflowRunMetadata | undefined;
+
+    const result = await runWorkflow(fakeContext(cwd), mod, "", {
+      runId: "usage-window-run",
+      concurrency: 1,
+      onDiagnosticsSnapshot(value) {
+        diagnostics = value;
+      },
+      onProgressSnapshot(value) {
+        finalProgress = value;
+      },
+      onRunMetadata(value) {
+        metadata = value;
+      },
+    }, {
+      createSession,
+      retryScheduler: { async sleep() {}, now: () => now },
+      providerCooldowns: new ProviderCooldowns(),
+    });
+    const record = await new ProjectWorkflowRunStore(cwd).load("usage-window-run");
+
+    assert.deepEqual(result, [null, null]);
+    assert.equal(sessions, 1, "the queued agent was refused without a session");
+    // Completed, not paused: a synchronous run is never resumed in the background.
+    assert.equal(record?.state, "completed");
+    assert.equal(record?.health?.counts.refusedUsageLimit, 2);
+    assert.deepEqual(record?.health?.usageLimit, { provider: "anthropic", resetAt: Date.UTC(2026, 11, 10, 15) });
+
+    const report = workflowRunReport({ name: "usage-window", mod, args: "", progress: finalProgress, diagnostics, run: metadata });
+    assert.ok(report.health?.includes(
+      "Provider usage limit: anthropic reached a usage window, so the run started no new agents after it (resets 2026-12-10T15:00:00.000Z)",
+    ));
+    assert.match(report.recovery?.at(-1) ?? "", /^Next: after 2026-12-10T15:00:00\.000Z, when the provider usage limit lifts, call workflow \{ name: "usage-window"/);
   } finally {
     await rm(cwd, { recursive: true, force: true });
   }

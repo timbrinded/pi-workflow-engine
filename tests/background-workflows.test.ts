@@ -859,6 +859,24 @@ test("a delivery's resume call waits for a usage limit to lift, and an unverifia
       "Leave out args: the resume reuses the args this run kept.",
     ]);
 
+    // A synchronous run a usage window stopped failed rather than paused; its record still knows the reset, so the
+    // call /workflow:runs shows waits for it as the run's own result did, instead of saying the reset is unknown.
+    const resetAt = Date.UTC(2026, 11, 10, 15);
+    const windowed = transitionWorkflowRun(
+      transitionWorkflowRun(createWorkflowRunRecord({ runId: "window-run", workflow: workflow("window-run", async () => undefined), options, progress: progress("window-run") }), { state: "running", progress: progress("window-run"), at: 2 }),
+      {
+        state: "failed",
+        progress: progress("window-run"),
+        usage,
+        error: new Error("usage window"),
+        health: { counts: { refusedUsageLimit: 2 }, warnings: {}, usageLimit: { provider: "anthropic", resetAt } },
+        at: 3,
+      },
+    );
+    assert.deepEqual(retainedRunRecoveryLines(windowed), [
+      'Next: after 2026-12-10T15:00:00.000Z, when the provider usage limit lifts, the script was not persisted, so call workflow { script: <the same script>, resumeFromRunId: "window-run" } to resume this run, with resumeEditedWorkflow: true if you edit it.',
+    ]);
+
     const internal: LoadedWorkflow = { ...workflow("internal-run", async () => undefined), source: { kind: "unverifiable", reason: "internal follow-up" } };
     const failed = transitionWorkflowRun(
       transitionWorkflowRun(createWorkflowRunRecord({ runId: "internal-run", workflow: internal, options, progress: progress("internal-run") }), { state: "running", progress: progress("internal-run"), at: 2 }),
@@ -1268,13 +1286,17 @@ test("a waking delivery of a run started under Dynamax arms its continuation wit
     assert.equal(armedBefore("silent-run"), undefined);
     assert.equal(log.events.filter((event) => event.startsWith("arm")).length, 3);
 
-    // A resumed run's remainder already counts the run it resumed; runs started in one turn share its pool.
+    // A resumed run's remainder already counts the run it resumed.
     const records = await store.list();
     const continued = records.find((record) => record.runId === "continued-run");
     if (!continued) throw new Error("expected the continued run");
+    const withRemainder = (record: WorkflowRunRecord, turnBudgetRemaining: number): WorkflowRunRecord =>
+      ({ ...record, background: { ...record.background!, origin: { ...record.background!.origin, turnBudgetRemaining } } });
     const resumed = { ...continued, runId: "continued-resume", options: { ...continued.options, resumeFromRunId: "continued-run" } };
-    assert.equal(remainingTurnBudget([continued, { ...resumed, background: { ...resumed.background!, origin: { ...resumed.background!.origin, turnBudgetRemaining: 38_000 } } }]), 26_000);
-    assert.equal(remainingTurnBudget([continued, { ...continued, runId: "sibling" }]), 26_000);
+    assert.equal(remainingTurnBudget([continued, withRemainder(resumed, 38_000)]), 26_000);
+    // A run held the pool's whole remainder while it ran, so a later run of the pool started from what the earlier
+    // one left; subtracting the earlier one's output again would count it twice.
+    assert.equal(remainingTurnBudget([continued, withRemainder({ ...continued, runId: "later" }, 38_000)]), 26_000);
     assert.equal(remainingTurnBudget(records.filter((record) => record.runId === "unpooled-run")), undefined);
   } finally {
     await rm(cwd, { recursive: true, force: true });

@@ -6,7 +6,7 @@ import { AUTHORING_WARNING_LOG_PREFIX, RUN_ID_LOG_PREFIX } from "./run-diagnosti
 import { formatRunHealth, resumeReplay } from "./run-health.ts";
 import { sessionWorkflowRunIds } from "./session-workflow-runs.ts";
 import { truncateText } from "./text.ts";
-import { countAgents, formatDuration } from "./ui/workflow-format.ts";
+import { agentIdleMs, countAgents, formatDuration, formatIdle, formatWaiting } from "./ui/workflow-format.ts";
 import { unknownErrorMessage } from "./unknown-error.ts";
 import { formatWorkflowUsageLine } from "./usage.ts";
 import { workflowResultSummary, type WorkflowRunReport } from "./workflow-execution.ts";
@@ -362,7 +362,10 @@ function formatLiveRunStatus(run: ActiveWorkflowInspection, now: number): string
   ];
 }
 
-/** Longest-running first, so a stuck agent heads the list. */
+/**
+ * Longest-running first, so a stuck agent heads the list; agents whose sessions have done nothing for a while are
+ * named first of all, since only the user can skip one (the inspector's `s`) and stopping the run ends them all.
+ */
 function runningAgentLines(snapshot: WorkflowProgressSnapshot, now: number): string[] {
   const running = snapshot.phases
     .flatMap((phase) => phase.agents.filter((row) => row.status === "running").map((row) => ({ row, phase: phase.title })))
@@ -370,9 +373,18 @@ function runningAgentLines(snapshot: WorkflowProgressSnapshot, now: number): str
   const queued = countAgents(snapshot.phases).queued;
   if (running.length === 0 && queued === 0) return [];
   const lines = [`Running agents: ${running.length}${queued > 0 ? ` (${queued} queued)` : ""}`];
+  const idle = running.filter(({ row }) => agentIdleMs(row, now) !== undefined).map(({ row }) => row.label);
+  if (idle.length > 0) {
+    const named = idle.slice(0, RUNNING_AGENT_LINE_LIMIT).join(", ");
+    const more = idle.length > RUNNING_AGENT_LINE_LIMIT ? `, … ${idle.length - RUNNING_AGENT_LINE_LIMIT} more` : "";
+    lines.push(`Idle agents: ${idle.length} (${named}${more}); the user can skip one from the inspector, or stop the run`);
+  }
   for (const { row, phase } of running.slice(0, RUNNING_AGENT_LINE_LIMIT)) {
     const elapsed = formatDuration(now - (row.startedAt ?? now));
-    lines.push(`- ${row.label} [${phase}] ${elapsed}${row.lastTool === undefined ? "" : ` · ${row.lastTool}`}`);
+    const idleMs = agentIdleMs(row, now);
+    const state = formatWaiting(row) ?? (idleMs === undefined ? undefined : formatIdle(idleMs));
+    const parts = [state, row.lastTool].filter((part): part is string => part !== undefined);
+    lines.push(`- ${row.label} [${phase}] ${elapsed}${parts.map((part) => ` · ${part}`).join("")}`);
   }
   if (running.length > RUNNING_AGENT_LINE_LIMIT) lines.push(`- … ${running.length - RUNNING_AGENT_LINE_LIMIT} more running`);
   return lines;

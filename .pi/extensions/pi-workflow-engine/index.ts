@@ -24,7 +24,14 @@ import { showWorkflowInspector } from "./src/ui/workflow-inspector.ts";
 import { WorkflowPicker } from "./src/ui/workflow-picker.ts";
 import type { PerfSink } from "./src/perf.ts";
 import type { DiscoverWorkflowsOptions } from "./src/discovery.ts";
-import { registerDynamax, resolveTurnBudget, type DynamaxHandle } from "./src/dynamax.ts";
+import {
+  formatTurnBudgetLine,
+  holdTurnBudget,
+  registerDynamax,
+  resolveTurnBudget,
+  turnBudgetSpentMessage,
+  type DynamaxHandle,
+} from "./src/dynamax.ts";
 import { resolveDynamaxShortcuts, type DynamaxShortcuts } from "./src/dynamax-shortcuts.ts";
 import { ReviewSessionCoordinator } from "./src/review/review-session-coordinator.ts";
 import { isWorkflowResult, renderWorkflowResult, type WorkflowResultHints } from "./src/ui/workflow-result-renderer.ts";
@@ -47,6 +54,7 @@ import {
   WORKFLOW_USAGE_LIMIT_DELAY_MIN_MS,
 } from "./src/options.ts";
 import { executeWorkflowInvocation, type WorkflowResultEnvelope, type WorkflowRunReport } from "./src/workflow-execution.ts";
+import { SUBAGENT_TURN_RETRIES } from "./src/agent-session.ts";
 import { formatWorkflowFailureForContext, formatWorkflowResultForContext } from "./src/workflow-result-context.ts";
 import { registerWorkflowModelProfileCommand } from "./src/model-profile-command.ts";
 import { BackgroundWorkflowCoordinator } from "./src/background-workflows.ts";
@@ -314,6 +322,17 @@ type WorkflowToolErrorDetails =
 
 function workflowToolError<TDetails>(text: string, details: TDetails): WorkflowToolErrorResult<TDetails> {
   return { content: [{ type: "text", text }], details, isError: true };
+}
+
+/** The user's turn pool has less than a run's minimum left; `reserved` of it is held by running background runs. */
+function turnBudgetSpentResult(
+  total: number,
+  reserved: number,
+): WorkflowToolErrorResult<{ readonly error: "turn_budget_spent"; readonly total: number; readonly reserved?: number }> {
+  return workflowToolError(
+    turnBudgetSpentMessage(total, reserved),
+    reserved > 0 ? { error: "turn_budget_spent", total, reserved } : { error: "turn_budget_spent", total },
+  );
 }
 
 export function invalidWorkflowInvocationResult(): WorkflowToolErrorResult {
@@ -700,6 +719,10 @@ function registerWorkflowTool(
     // run would lose its tool row, hit the script's output cap, and parallel runs would each get their own
     // concurrency cap. It also stays declared under `codemode.mode: "only"`, which hides direct tools.
     exposure: "model-only",
+    // A message's workflow calls run one after another, so each one's budget is what the turn pool really has
+    // left after the runs before it, and each run alone holds its concurrency cap; `parallel` inside one script
+    // and background runs stay the ways to run work at once.
+    executionMode: "sequential",
     reachesTools: workflowToolReach,
     promptGuidelines: [
       "Use workflow only when the user opted into workflow orchestration via `dynamax`, sticky `/workflow:dynamax`, an explicit request to run/author a workflow, or a command/skill instruction.",
@@ -753,7 +776,7 @@ function registerWorkflowTool(
       ),
       agentRetries: Type.Optional(
         Type.Integer({
-          description: `Whole-agent restarts after a transient provider failure that pi's in-session turn retry (the user's pi retry settings) could not recover; clamped to ${WORKFLOW_AGENT_RETRIES_MIN}-${WORKFLOW_AGENT_RETRIES_MAX}`,
+          description: `Whole-agent restarts, after a jittered backoff, for a transient provider failure that pi's in-session turn retry (the user's pi retry settings, raised to ${SUBAGENT_TURN_RETRIES} retries for subagents unless retry is off) could not recover; clamped to ${WORKFLOW_AGENT_RETRIES_MIN}-${WORKFLOW_AGENT_RETRIES_MAX}`,
         }),
       ),
       autoResumeOnUsageLimit: Type.Optional(
@@ -847,12 +870,7 @@ function registerWorkflowTool(
       }
       const turnBudget = dynamax.turnBudget(ctx);
       const budget = resolveTurnBudget(turnBudget, { min: WORKFLOW_BUDGET_MIN, max: WORKFLOW_BUDGET_MAX });
-      if (budget.kind === "spent") {
-        return workflowToolError(
-          `The user's +${budget.total} output-token budget for this turn is spent by its earlier workflow runs. Do not start another workflow this turn unless the user raises the budget.`,
-          { error: "turn_budget_spent", total: budget.total },
-        );
-      }
+      if (budget.kind === "spent") return turnBudgetSpentResult(budget.total, budget.reserved);
       let fromRuns: readonly WorkflowRunInput[] | undefined;
       if (params.inputFromRun !== undefined) {
         // Only runs this session received a result for: a run id read from elsewhere may name a planted record.
@@ -932,6 +950,8 @@ function registerWorkflowTool(
             dynamaxContinuation: orchestrating,
             turnBudgetRemaining: orchestrating ? turnBudget?.remaining() : undefined,
           },
+          // The run holds its budget from the pool until it finishes, then returns what it did not spend.
+          turnPool: turnBudget,
           argsReusedFromRunId,
           async execute(backgroundCtx, backgroundOptions, remember) {
             const envelope = await executeResolvedWorkflow(
@@ -966,6 +986,12 @@ function registerWorkflowTool(
       // A failed run still reports its Health block and the call that resumes it.
       let report: WorkflowRunReport = {};
       let envelope: WorkflowResultEnvelope;
+      const hold = turnBudget === undefined || budget.budget === undefined
+        ? undefined
+        : holdTurnBudget(turnBudget, budget.budget, WORKFLOW_BUDGET_MIN);
+      if (hold?.kind === "spent") return turnBudgetSpentResult(hold.total, hold.reserved);
+      const lease = hold?.lease;
+      const heldRunOptions = hold === undefined ? runOptions : { ...runOptions, budget: hold.budget };
       try {
         const settled = await executeResolvedWorkflow(
           pi,
@@ -973,7 +999,7 @@ function registerWorkflowTool(
           resultName,
           mod,
           resultArgs,
-          { ...runOptions, hostTools, onUsageSnapshot, onRunMetadata },
+          { ...heldRunOptions, hostTools, onUsageSnapshot, onRunMetadata },
           { perfRecorder, onSettled: (settledReport) => { report = settledReport; } },
         );
         envelope = argsReusedFromRunId === undefined ? settled : { ...settled, argsReusedFromRunId };
@@ -995,8 +1021,7 @@ function registerWorkflowTool(
           usage: workflowUsageForPi(spent),
         };
       } finally {
-        // Only synchronous runs draw the turn pool down; a background run's spend lands after the turn.
-        turnBudget?.spend(spent?.totals.output ?? 0);
+        lease?.settle(spent?.totals.output ?? 0);
       }
       reviewSessions.remember(ctx, envelope, runOptions);
       return {
@@ -1006,6 +1031,14 @@ function registerWorkflowTool(
         usage: workflowUsageForPi(envelope.usage),
       };
     },
+  });
+  // Every workflow result, refusals included, ends with what the user's turn pool has left, so the host sizes
+  // its next run from the pool rather than from the run budgets it saw.
+  pi.on("tool_result", (event, ctx) => {
+    if (event.toolName !== WORKFLOW_TOOL_NAME) return undefined;
+    const pool = dynamax.turnBudget(ctx);
+    if (pool === undefined) return undefined;
+    return { content: [...event.content, { type: "text", text: formatTurnBudgetLine(pool) }] };
   });
 }
 

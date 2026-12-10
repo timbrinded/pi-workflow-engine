@@ -8,7 +8,7 @@ import type { AutocompleteItem } from "@earendil-works/pi-tui";
 import { BackgroundWorkflowCoordinator, remainingTurnBudget, type BackgroundRunTranscript } from "./background-workflows.ts";
 import { backgroundUnavailableResult, startBackgroundWorkflowTool } from "./background-workflow-tool.ts";
 import { validateWorkflowRunId, workflowJournalPath, WORKFLOW_RUNS_DIR } from "./journal.ts";
-import { resolveWorkflowRunOptions, type ResolvedWorkflowRunOptions } from "./options.ts";
+import { resolveWorkflowRunOptions, WORKFLOW_BUDGET_MAX, WORKFLOW_BUDGET_MIN, type ResolvedWorkflowRunOptions } from "./options.ts";
 import type { LoadedWorkflow } from "./types.ts";
 import {
   availableWorkflowRunActions,
@@ -265,6 +265,17 @@ export class WorkflowRunController {
     const args = await readSealedWorkflowRunArgs(ctx.cwd, record);
     if (args.kind === "unverified") throw new Error(`run ${record.runId}'s args cannot be passed again: ${args.reason}`);
     const input = args.kind === "sealed" ? args.input : "";
+    const origin = record.background?.origin;
+    // An automatic resume continues the original request, so its wake continues the original's Dynamax request
+    // with what the original left of the turn's pool, as of that request. A relaunch the user starts is their own
+    // request: it continues none.
+    const continues = automatic && origin?.dynamaxContinuation === true;
+    // It draws on that request's pool itself while this process holds it, else on what the records say is left.
+    const turnPool = continues ? this.background.turnPool(record.runId) : undefined;
+    const turnBudgetRemaining = turnPool?.remaining() ?? (continues ? remainingTurnBudget([record]) : undefined);
+    if (turnBudgetRemaining !== undefined && Math.floor(turnBudgetRemaining) < WORKFLOW_BUDGET_MIN) {
+      throw new Error(`the output-token budget of the request run ${record.runId} continues is spent`);
+    }
     const options = resolveWorkflowRunOptions({
       perf: record.options.perf,
       concurrency: record.options.concurrency,
@@ -279,14 +290,9 @@ export class WorkflowRunController {
       usageLimitAttempt: action === "resume" && record.state === "paused"
         ? record.pause?.attempt ?? record.options.usageLimitAttempt
         : 0,
-      budget: record.options.budget ?? undefined,
+      budget: continuedBudget(record.options.budget ?? undefined, turnBudgetRemaining),
       resumeFromRunId: action === "resume" ? record.runId : undefined,
     });
-    const origin = record.background?.origin;
-    // An automatic resume continues the original request, so its wake continues the original's Dynamax request
-    // with what the original left of the turn's pool, as of that request. A relaunch the user starts is their own
-    // request: it continues none.
-    const continues = automatic && origin?.dynamaxContinuation === true;
     const result = await startBackgroundWorkflowTool({
       coordinator: this.background,
       ctx,
@@ -298,8 +304,9 @@ export class WorkflowRunController {
       delivery: {
         wakeGroup: origin?.wakeGroup,
         dynamaxContinuation: continues,
-        turnBudgetRemaining: continues ? remainingTurnBudget([record]) : undefined,
+        turnBudgetRemaining,
       },
+      turnPool,
       execute: (backgroundCtx, backgroundOptions, remember) =>
         this.dependencies.execute(backgroundCtx, workflow.meta.name, workflow, input, backgroundOptions, remember),
     });
@@ -453,6 +460,12 @@ function unsealedRunMessage(record: WorkflowRunRecord): string {
     ? `rerun it with the workflow tool's scriptPath (${WORKFLOW_RUNS_DIR}/${workflowRunScriptFile(record.runId)})`
     : `run ${record.workflow.name} again by name`;
   return `${isInlineWorkflowRun(record) ? "inline run" : "run"} ${record.runId} was not recorded by this pi install, or its script changed since; ${rerun}`;
+}
+
+/** A resume continuing a Dynamax request may spend only what the request's pool has left, however large its original's budget. */
+function continuedBudget(budget: number | undefined, poolRemaining: number | undefined): number | undefined {
+  if (poolRemaining === undefined) return budget;
+  return Math.min(budget ?? WORKFLOW_BUDGET_MAX, Math.floor(poolRemaining));
 }
 
 /**

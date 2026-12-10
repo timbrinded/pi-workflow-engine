@@ -10,15 +10,19 @@ import {
   describeScriptErrorSite,
   RUN_WARNING_KINDS,
   scriptName,
+  type ProviderCooldownTally,
+  type RunBudgetReservation,
   type RunDiagnosticCounts,
+  type RunSalvagedPatches,
   type RunTimingSnapshot,
   type RunWarningKind,
   type ScriptErrorExample,
   type ScriptErrorSite,
   type ScriptLineQuoter,
+  type RunUsageLimit,
   type UnpoliciedCalls,
 } from "./run-diagnostics.ts";
-import { truncateText } from "./text.ts";
+import { formatCount, truncateText } from "./text.ts";
 import { formatDuration } from "./ui/workflow-format.ts";
 import { workflowRunScriptFile } from "./workflow-run-record.ts";
 
@@ -52,6 +56,14 @@ export interface RunHealthDiagnostics {
   readonly unpolicied?: UnpoliciedCalls;
   /** Transcript only: why the end-of-run workspace fingerprint could not be taken. */
   readonly untrustableReason?: string;
+  /** What the script reserved of the run's output budget for `reserve: true` agents. */
+  readonly budget?: RunBudgetReservation;
+  /** Providers whose throttles the run met. */
+  readonly providerCooldowns?: readonly ProviderCooldownTally[];
+  /** The usage window that stopped a synchronous run admitting agents. */
+  readonly usageLimit?: RunUsageLimit;
+  /** Failed isolated agents' worktree changes kept beside the run's record. */
+  readonly salvagedPatches?: RunSalvagedPatches;
 }
 
 export interface RunHealthOptions {
@@ -96,6 +108,8 @@ interface RowTally {
   readonly failed: readonly FailedRow[];
   readonly refusedBudget: number;
   readonly refusedLimit: number;
+  /** Rows a provider usage window stopped, as an agent that hit it or one the run then refused. */
+  readonly refusedUsageLimit: number;
 }
 
 /**
@@ -119,6 +133,10 @@ export function formatRunHealth(
   ));
   lines.push(...resumeLines(diagnostics?.resume ?? {}, transcript ? diagnostics?.resumeExamples ?? {} : {}, diagnostics?.resumeTrust));
   if (diagnostics?.resumeTrust !== undefined) lines.push(`Resume trust ${describeResumeTrust(diagnostics.resumeTrust)}.`);
+  if (diagnostics?.budget !== undefined) lines.push(budgetLine(diagnostics.budget));
+  if (diagnostics?.usageLimit !== undefined) lines.push(usageLimitLine(diagnostics.usageLimit));
+  if ((diagnostics?.providerCooldowns ?? []).length > 0) lines.push(cooldownLine(diagnostics?.providerCooldowns ?? []));
+  if (diagnostics?.salvagedPatches !== undefined) lines.push(salvagedPatchLine(diagnostics.salvagedPatches));
   const warnings = warningLine(diagnostics?.warnings ?? {});
   if (warnings !== undefined) lines.push(warnings);
   lines.push(...authoringLines(diagnostics?.authoring ?? {}, transcript ? diagnostics?.authoringExamples ?? {} : {}));
@@ -139,10 +157,14 @@ export function isRunHealthDegraded(snapshot: WorkflowProgressSnapshot, diagnost
 }
 
 function isDegraded(tally: RowTally, counts: Readonly<Partial<RunDiagnosticCounts>>): boolean {
-  return tally.failed.length + tally.skipped + tally.stopped + tally.unfinished + tally.refusedBudget + tally.refusedLimit > 0
+  return tally.failed.length + tally.skipped + tally.stopped + tally.unfinished + tally.refusedBudget + tally.refusedLimit
+    + tally.refusedUsageLimit > 0
     || [
       counts.refusedBudget,
       counts.refusedLimit,
+      counts.refusedUsageLimit,
+      counts.refusedAllotment,
+      counts.stoppedAtBudget,
       counts.scriptErrors,
       counts.nullSlots,
       counts.classifierFailures,
@@ -162,6 +184,7 @@ function tallyRows(snapshot: WorkflowProgressSnapshot): RowTally {
   let unfinished = 0;
   let refusedBudget = 0;
   let refusedLimit = 0;
+  let refusedUsageLimit = 0;
   const failed: FailedRow[] = [];
   for (const phase of snapshot.phases) {
     for (const row of phase.agents) {
@@ -172,27 +195,32 @@ function tallyRows(snapshot: WorkflowProgressSnapshot): RowTally {
       else if (row.errorCode === "stopped") stopped++;
       else if (row.errorCode === "WORKFLOW_BUDGET_EXCEEDED") refusedBudget++;
       else if (row.errorCode === "WORKFLOW_AGENT_LIMIT_EXCEEDED") refusedLimit++;
+      else if (row.errorCode === "WORKFLOW_PROVIDER_USAGE_LIMIT") refusedUsageLimit++;
       // A row from a record written before rows kept codes still failed, for an unknown reason.
       else failed.push({ row, phase: phase.title, code: row.errorCode ?? "error" });
     }
   }
-  return { total, done, skipped, stopped, unfinished, failed, refusedBudget, refusedLimit };
+  return { total, done, skipped, stopped, unfinished, failed, refusedBudget, refusedLimit, refusedUsageLimit };
 }
 
 /**
- * The `Health:` line's parts, zero parts left out. Refusals before an agent was queued have no row, so the
- * diagnostics count wins over the rows that carry a refusal code.
+ * The `Health:` line's parts, zero parts left out. The diagnostics count every refusal, those before an agent was
+ * queued (which have no row) included, and tell a refusal from an allotment's or from a running agent the budget
+ * stopped, which share its row code; a record written before a count was kept falls back to the rows.
  */
 function healthParts(tally: RowTally, counts: Readonly<Partial<RunDiagnosticCounts>>, live: boolean): string[] {
   const parts = [tally.total === 0 ? (live ? "no agents yet" : "no agents ran") : `${tally.done}/${tally.total} agents ok`];
   if (tally.failed.length > 0) parts.push(`${tally.failed.length} failed (${formatCodeCounts(tally.failed)})`);
   if (tally.skipped > 0) parts.push(`${tally.skipped} skipped`);
   if (tally.stopped > 0) parts.push(`${tally.stopped} stopped`);
+  if ((counts.stoppedAtBudget ?? 0) > 0) parts.push(`${counts.stoppedAtBudget} stopped at budget`);
   if (tally.unfinished > 0) parts.push(`${tally.unfinished} ${live ? "in progress" : "unfinished"}`);
-  const refused = formatRefusals(
-    Math.max(tally.refusedBudget, counts.refusedBudget ?? 0),
-    Math.max(tally.refusedLimit, counts.refusedLimit ?? 0),
-  );
+  const refused = formatRefusals([
+    [counts.refusedBudget ?? tally.refusedBudget, "budget"],
+    [counts.refusedLimit ?? tally.refusedLimit, "limit"],
+    [counts.refusedUsageLimit ?? tally.refusedUsageLimit, "usage limit"],
+    [counts.refusedAllotment ?? 0, "allotment"],
+  ]);
   if (refused !== undefined) parts.push(refused);
   parts.push(
     ...[
@@ -216,11 +244,12 @@ function formatCodeCounts(failed: readonly FailedRow[]): string {
     .join(", ");
 }
 
-function formatRefusals(budget: number, limit: number): string | undefined {
-  if (budget > 0 && limit > 0) return `${budget + limit} refused (${budget} budget, ${limit} limit)`;
-  if (budget > 0) return `${budget} refused (budget)`;
-  if (limit > 0) return `${limit} refused (limit)`;
-  return undefined;
+function formatRefusals(causes: readonly (readonly [number, string])[]): string | undefined {
+  const present = causes.filter(([count]) => count > 0);
+  if (present.length === 0) return undefined;
+  const total = present.reduce((sum, [count]) => sum + count, 0);
+  if (present.length === 1) return `${total} refused (${present[0][1]})`;
+  return `${total} refused (${present.map(([count, cause]) => `${count} ${cause}`).join(", ")})`;
 }
 
 /** `- verify:db [Verify] WORKFLOW_AGENT_TIMEOUT: message`; the record audience stops at the code. */
@@ -337,6 +366,43 @@ function resumeLines(
   ];
 }
 
+/** `Budget: 20k of 100k output tokens reserved for reserve: true agents`. */
+function budgetLine(budget: RunBudgetReservation): string {
+  return `Budget: ${formatCount(budget.reserved)} of ${formatCount(budget.total)} output tokens reserved for reserve: true agents`;
+}
+
+/**
+ * `Provider usage limit: anthropic reached a usage window, so the run started no new agents after it (resets
+ * 2026-07-17T15:00:00.000Z)`. The resume call, timed for the reset, follows the Health block.
+ */
+function usageLimitLine(limit: RunUsageLimit): string {
+  const provider = limit.provider ?? "a provider";
+  const reset = limit.resetAt === undefined ? "reset time unknown" : `resets ${new Date(limit.resetAt).toISOString()}`;
+  return `Provider usage limit: ${provider} reached a usage window, so the run started no new agents after it (${reset})`;
+}
+
+/** `Provider cooldown: anthropic throttled 2× (new agents waited 45s)`, providers joined by `; `. */
+function cooldownLine(tallies: readonly ProviderCooldownTally[]): string {
+  return `Provider cooldown: ${tallies.map((tally) => {
+    const parts = [
+      ...(tally.throttles > 0 ? [`throttled ${tally.throttles}×`] : []),
+      ...(tally.waitMs > 0 ? [`new agents waited ${formatDuration(tally.waitMs)}`] : []),
+    ];
+    return `${tally.provider} ${parts.join(", ")}`;
+  }).join("; ")}`;
+}
+
+/**
+ * `Salvaged patches: 2 failed isolated agents' worktree changes were kept (.pi/.workflow-runs/<file>, ...); review
+ * one and git apply it to keep its work`. The files go when the run's record is pruned.
+ */
+function salvagedPatchLine(patches: RunSalvagedPatches): string {
+  const agents = patches.count === 1 ? "1 failed isolated agent's" : `${patches.count} failed isolated agents'`;
+  const more = patches.count > patches.files.length ? `, … ${patches.count - patches.files.length} more` : "";
+  const files = patches.files.map((file) => join(WORKFLOW_RUNS_DIR, file)).join(", ");
+  return `Salvaged patches: ${agents} worktree changes were kept (${files}${more}); review one and git apply it to keep its work`;
+}
+
 function warningLine(warnings: Readonly<Partial<Record<RunWarningKind, number>>>): string | undefined {
   const parts = RUN_WARNING_KINDS.flatMap((kind) => {
     const count = warnings[kind] ?? 0;
@@ -429,24 +495,32 @@ export function resumeReplay(counts: Readonly<Partial<RunDiagnosticCounts>> | un
 
 /**
  * The exact call that recovers a failed or degraded run, and what it must get past first: script errors need a
- * fix, refusals a larger budget or agent limit, and a usage-limit pause the time it lifts. The call resumes the
- * run only when that replays something, with `resumeTrust` when only unverified calls would; otherwise it runs
- * the workflow again. Unverified calls beside journaled ones get their own line, since trust needs the user's
- * consent. A resume reuses the args a run sealed; any other call names them as the ones to pass again.
+ * fix, calls the script left running an await and a sub-workflow allotment's refusals a larger allotment (both
+ * script edits), the run's own refusals a larger budget or agent limit, and a usage-limit pause the time it lifts.
+ * The call resumes the run only when that replays something, with `resumeTrust` when only unverified calls would;
+ * otherwise it runs the workflow again. Unverified calls beside journaled ones get their own line, since trust needs
+ * the user's consent. A resume reuses the args a run sealed; any other call names them as the ones to pass again.
  */
 export function formatRecoveryHint(
   target: WorkflowRecoveryTarget,
   counts?: Readonly<Partial<RunDiagnosticCounts>>,
   pause?: { readonly nextEligibleAt: number },
+  warnings?: Readonly<Partial<Record<RunWarningKind, number>>>,
 ): string[] {
   const replay = resumeReplay(counts);
   const resuming = replay !== "none";
   const unverified = counts?.unverifiedCalls ?? 0;
   const chainedFrom = target.chainedFrom ?? [];
   const refusedBudget = counts?.refusedBudget ?? 0;
+  const stoppedAtBudget = counts?.stoppedAtBudget ?? 0;
   const refusedLimit = counts?.refusedLimit ?? 0;
+  const refusedUsageLimit = counts?.refusedUsageLimit ?? 0;
+  const refusedAllotment = counts?.refusedAllotment ?? 0;
+  const orphaned = warnings?.orphaned_call ?? 0;
   const scriptPath = join(WORKFLOW_RUNS_DIR, workflowRunScriptFile(target.runId));
   const fix = (counts?.scriptErrors ?? 0) > 0;
+  // Script edits the lines before the call ask for; rerunning the script unchanged would repeat what they report.
+  const edit = orphaned > 0 || refusedAllotment > 0;
   const reusesArgs = resuming && target.argumentsSealed === true && target.argumentsPresent !== false;
   const passArgs = target.argumentsPresent !== false && !reusesArgs;
   const call = (source: string, edited = false): string => `call workflow { ${[
@@ -461,21 +535,38 @@ export function formatRecoveryHint(
   ].join(", ")} }`;
   const purpose = resuming ? "to resume this run" : "to run it again; a resume would replay nothing";
   const when = pause === undefined ? "" : `after ${new Date(pause.nextEligibleAt).toISOString()}, when the provider usage limit lifts, `;
+  const persistedEdits = fix
+    ? `fix the script errors in ${scriptPath} (or the sub-workflow script they name)${edit ? " and make the edits above" : ""}, then `
+    : edit ? `make the edits above in ${scriptPath}, then ` : "";
   const next = !target.inline
     ? `Next: ${when}${call(`name: ${JSON.stringify(target.name)}`)} ${purpose}.`
     : target.scriptPersisted
-      ? `Next: ${when}${fix ? `fix the script errors in ${scriptPath} (or the sub-workflow script they name), then ` : ""}${call(`scriptPath: ${JSON.stringify(scriptPath)}`)} ${purpose}.`
-      : fix
-        ? `Next: ${when}the script was not persisted, so fix its script errors, then ${call("script: <the fixed script>", true)} ${purpose}.`
+      ? `Next: ${when}${persistedEdits}${call(`scriptPath: ${JSON.stringify(scriptPath)}`)} ${purpose}.`
+      : fix || edit
+        ? `Next: ${when}the script was not persisted, so ${fix ? `fix its script errors${edit ? " and make the edits above" : ""}` : "make the edits above"}, then ${call(`script: <the ${fix ? "fixed" : "edited"} script>`, true)} ${purpose}.`
         : `Next: ${when}the script was not persisted, so ${call("script: <the same script>")} ${purpose}${resuming ? ", with resumeEditedWorkflow: true if you edit it" : ""}.`;
   const before = resuming ? "Before resuming" : "Before running it again";
   const lines: string[] = [];
-  if (refusedBudget > 0) {
+  if (orphaned > 0) {
+    const calls = orphaned === 1 ? "1 agent call was" : `${orphaned} agent calls were`;
+    lines.push(`${before}: ${calls} still running when the script returned, so ${orphaned === 1 ? "it" : "they"} stopped without a result; await every call in the script (api.parallel or api.pipeline, not forEach(async ...)).`);
+  }
+  if (refusedAllotment > 0) {
+    lines.push(`${before}: sub-workflow allotments refused ${plural(refusedAllotment, "call")}; raise the budget or maxAgents the script passes to api.workflow(ref, args, { budget, maxAgents }), since the run's own budget and maxAgents did not refuse them.`);
+  }
+  if (refusedBudget + stoppedAtBudget > 0) {
     const spends = resuming ? "a resume spends it again on every call that does not replay" : "a rerun spends it again on every call";
-    lines.push(`${before}: the output budget refused ${plural(refusedBudget, "call")}, and ${spends}; ask the user to raise it (a larger +N token in their message).`);
+    const hit = [
+      ...(refusedBudget > 0 ? [`refused ${plural(refusedBudget, "call")}`] : []),
+      ...(stoppedAtBudget > 0 ? [`stopped ${plural(stoppedAtBudget, "running agent")}`] : []),
+    ].join(" and ");
+    lines.push(`${before}: the output budget ${hit}, and ${spends}; ask the user to raise it (a larger +N token in their message).`);
   }
   if (refusedLimit > 0) {
     lines.push(`${before}: the agent limit refused ${plural(refusedLimit, "call")}; pass a higher maxAgents${resuming ? " (replayed calls do not count against it)" : ""}.`);
+  }
+  if (refusedUsageLimit > 0 && pause === undefined) {
+    lines.push(`${before}: a provider usage limit stopped ${plural(refusedUsageLimit, "call")} and its reset time is unknown; wait until it lifts.`);
   }
   lines.push(next);
   if (replay === "trusted") {

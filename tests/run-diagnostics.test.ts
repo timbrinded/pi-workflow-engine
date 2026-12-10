@@ -87,6 +87,9 @@ test("engine-reported failures are null slots but not script errors; a thrown pr
     undefinedSlots: 0,
     refusedBudget: 0,
     refusedLimit: 0,
+    refusedUsageLimit: 0,
+    refusedAllotment: 0,
+    stoppedAtBudget: 0,
     classifierFailures: 0,
     subWorkflowFailures: 0,
     journaledCalls: 0,
@@ -197,6 +200,25 @@ test("refusals are counted every time but logged once per run", () => {
   assert.equal(diagnostics.snapshot().counts.refusedLimit, 2);
 });
 
+test("a sub-workflow allotment's refusals and agents the budget stopped count apart from the run's refusals", () => {
+  const diagnostics = diagnosticsFor();
+  const out = capture();
+
+  assert.equal(diagnostics.recordRefusal(new WorkflowBudgetExceededError(1_000, 700, { reserved: 300, stopped: true }), out), true);
+  assert.equal(diagnostics.recordRefusal(new WorkflowBudgetExceededError(1_000, 720, { reserved: 300 }), out), true);
+  assert.equal(diagnostics.recordRefusal(new WorkflowBudgetExceededError(50, 60, { scope: "sub-workflow" }), out), true);
+  assert.equal(diagnostics.recordRefusal(new WorkflowAgentLimitError(2, true), out), true);
+  assert.equal(diagnostics.recordRefusal(new WorkflowBudgetExceededError(100, 120, { scope: "agent" }), out), false);
+
+  // The run's budget line says what reserve: true agents still hold, so "spent 700 of 1000" does not read as room.
+  assert.equal(out.logs[0], "budget exhausted (spent 700 of 1000, 300 reserved for reserve: true agents); refusing further agents");
+  const counts = diagnostics.snapshot().counts;
+  assert.deepEqual(
+    [counts.stoppedAtBudget, counts.refusedBudget, counts.refusedAllotment, counts.refusedLimit],
+    [1, 1, 2, 0],
+  );
+});
+
 test("only warning kinds that occurred appear in the snapshot", () => {
   const diagnostics = diagnosticsFor();
   assert.deepEqual(diagnostics.snapshot().warnings, {});
@@ -278,7 +300,7 @@ test("an agent cut off by its run stopping gets the stopped code; a provider usa
 
 test("budget refusals before queueing get no rows, are counted, and log once per run", async () => {
   const progress = tracker();
-  const exhausted: WorkflowBudget = { total: 100, spent: () => 250, remaining: () => 0 };
+  const exhausted: WorkflowBudget = { total: 100, spent: () => 250, remaining: () => 0, reserve: () => 0, reserved: () => 0 };
   const rc = createRunContext({ createSession: TEXT_SESSION, progress, budget: exhausted });
   const mod = workflowModule("refused", async (api) =>
     await api.parallel([1, 2, 3].map((index) => () => api.agent("work", { label: `work:${index}` }))),
@@ -301,7 +323,13 @@ test("a budget refusal after queueing fails its row with the budget code and log
   const progress = tracker();
   let checks = 0;
   // Passes the pre-queue check, then refuses inside the concurrency slot.
-  const budget: WorkflowBudget = { total: 10, spent: () => 10, remaining: () => (checks++ === 0 ? 1 : 0) };
+  const budget: WorkflowBudget = {
+    total: 10,
+    spent: () => 10,
+    remaining: () => (checks++ === 0 ? 1 : 0),
+    reserve: () => 0,
+    reserved: () => 0,
+  };
   const rc = createRunContext({ createSession: TEXT_SESSION, progress, budget });
 
   await assert.rejects(runAgent(rc, "work", { label: "late" }), WorkflowBudgetExceededError);

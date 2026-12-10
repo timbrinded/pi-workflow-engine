@@ -1,5 +1,6 @@
 import { SessionManager, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { WorkflowAbortError, WorkflowPauseError } from "./cancellation.ts";
+import type { DynamaxTurnBudget } from "./dynamax.ts";
 import { isRecord } from "./guards.ts";
 import { inlineScriptFingerprint } from "./inline-workflow.ts";
 import type { ScriptLineQuoter } from "./run-diagnostics.ts";
@@ -36,6 +37,8 @@ export interface BackgroundWorkflowStartInput {
   readonly runId: string;
   readonly name: string;
   readonly run: (signal: AbortSignal, onStarted: () => void) => Promise<void>;
+  /** The Dynamax turn pool the run holds its budget from; its waking delivery continues on this pool. */
+  readonly turnPool?: DynamaxTurnBudget;
 }
 
 export interface BackgroundWorkflowResultDetails {
@@ -60,6 +63,8 @@ export interface BackgroundWorkflowResultDetails {
 export interface DynamaxContinuation {
   /** Absent when the request's turn set no pool. */
   readonly budgetRemaining?: number;
+  /** The request's pool itself, when this process started the run: exact, so the woken turn draws on it. */
+  readonly pool?: DynamaxTurnBudget;
   /** When the request was made: the newest continuing run's `origin.requestedAt`. */
   readonly requestedAt: number;
 }
@@ -104,6 +109,8 @@ type DynamaxContinuationListener = (ctx: ExtensionContext, continuation: Dynamax
 /** Owns background runs for one extension instance and routes their durable completion delivery. */
 export class BackgroundWorkflowCoordinator {
   private readonly active = new Map<string, ActiveBackgroundRun>();
+  /** The turn pool each run started in this process held its budget from, by run, until its session shuts down. */
+  private readonly turnPools = new Map<string, { readonly sessionId: string; readonly pool: DynamaxTurnBudget }>();
   private settledListener: BackgroundWorkflowSettledListener | undefined;
   private continuationListener: DynamaxContinuationListener | undefined;
   private readonly pendingDelivery = new Map<string, Set<string>>();
@@ -175,6 +182,7 @@ export class BackgroundWorkflowCoordinator {
       settled: settledPromise,
       isSettled: () => settled,
     });
+    if (input.turnPool) this.turnPools.set(input.runId, { sessionId, pool: input.turnPool });
 
     await started.promise;
     const record = await this.storeForCwd(input.ctx.cwd).load(input.runId);
@@ -199,6 +207,11 @@ export class BackgroundWorkflowCoordinator {
   /** Keep a settled run's transcript text until its delivery is sent. */
   rememberTranscript(runId: string, transcript: BackgroundRunTranscript): void {
     this.transcripts.set(runId, transcript);
+  }
+
+  /** The turn pool a run this process started held its budget from, so a resume of it draws on the same pool. */
+  turnPool(runId: string): DynamaxTurnBudget | undefined {
+    return this.turnPools.get(runId)?.pool;
   }
 
   onRunSettled(listener: BackgroundWorkflowSettledListener): void {
@@ -325,6 +338,7 @@ export class BackgroundWorkflowCoordinator {
     this.heldTranscripts.delete(sessionId);
     this.carriedRuns.delete(sessionId);
     this.observedRuns.delete(sessionId);
+    for (const [runId, held] of this.turnPools) if (held.sessionId === sessionId) this.turnPools.delete(runId);
     const runs = [...this.active.entries()].filter(([, run]) => run.sessionId === sessionId);
     for (const [, run] of runs) {
       run.controller.abort(new WorkflowPauseError());
@@ -426,8 +440,17 @@ export class BackgroundWorkflowCoordinator {
       ...(observed ? { woken: false } : {}),
       stillRunning: wake ? this.stillRunningLines(ctx, new Set([record.runId])) : [],
     });
-    this.send(ctx, content, backgroundResultDetails(record), wake, wake ? dynamaxContinuation([record]) : undefined);
+    this.send(ctx, content, backgroundResultDetails(record), wake, wake ? this.continuation([record]) : undefined);
     this.observedRuns.get(ctx.sessionManager.getSessionId())?.delete(record.runId);
+  }
+
+  /** The Dynamax request these runs' waking delivery continues, on the request's own pool when this process holds it. */
+  private continuation(records: readonly WorkflowRunRecord[]): DynamaxContinuation | undefined {
+    const continuation = dynamaxContinuation(records);
+    if (continuation === undefined) return undefined;
+    const newestFirst = [...records].sort((left, right) => right.createdAt - left.createdAt);
+    const pool = newestFirst.map((record) => this.turnPools.get(record.runId)?.pool).find((held) => held !== undefined);
+    return pool === undefined ? continuation : { ...continuation, pool };
   }
 
   private observed(ctx: ExtensionContext, runId: string): boolean {
@@ -486,7 +509,7 @@ export class BackgroundWorkflowCoordinator {
       formatWakeGroupDelivery(group, parts, stillRunning),
       { ...backgroundResultDetails(record), wakeGroup: { name: group, runIds } },
       wake,
-      wake ? dynamaxContinuation(ordered) : undefined,
+      wake ? this.continuation(ordered) : undefined,
     );
     const sessionCarried = this.carriedRuns.get(sessionId) ?? new Set<string>();
     const held = this.heldTranscripts.get(sessionId);
@@ -566,16 +589,19 @@ export function backgroundOrigin(
 }
 
 /**
- * What the Dynamax turn pool these runs started from has left once their own output is counted, since a
- * background run's spend is never drawn from the pool; undefined when that turn set none. A resumed run's
- * remainder already counts the run it resumed, so only the newest run of a resume chain counts.
+ * What the Dynamax turn pool these runs started from has left once their own output is counted, read from their
+ * records for when this process no longer holds the pool; undefined when that turn set none. Each run's
+ * remainder was read as it started, so it already counts every run of the pool that settled before it, and a
+ * run holds the pool's whole remainder while it runs, so none ran beside it: the smallest remainder less its
+ * own run's output is what is left. Only the newest run of a resume chain counts.
  */
 export function remainingTurnBudget(records: readonly WorkflowRunRecord[]): number | undefined {
   const newest = records.filter((record) => !records.some((other) => other.options.resumeFromRunId === record.runId));
-  const pools = newest.flatMap((record) => record.background?.origin.turnBudgetRemaining ?? []);
-  if (pools.length === 0) return undefined;
-  const spent = newest.reduce((total, record) => total + ((record.usage ?? record.progress.usage)?.totals.output ?? 0), 0);
-  return Math.max(0, Math.min(...pools) - spent);
+  const left = newest.flatMap((record) => {
+    const pool = record.background?.origin.turnBudgetRemaining;
+    return pool === undefined ? [] : [pool - ((record.usage ?? record.progress.usage)?.totals.output ?? 0)];
+  });
+  return left.length === 0 ? undefined : Math.max(0, Math.min(...left));
 }
 
 /** The Dynamax request a waking delivery of these runs continues; undefined when none started under Dynamax. */
@@ -711,8 +737,19 @@ export function retainedRunRecoveryLines(record: WorkflowRunRecord): string[] {
       chainedFrom: record.chainedFrom,
     },
     record.health?.counts,
-    record.state === "paused" ? record.pause : undefined,
+    recoveryPause(record),
+    record.health?.warnings,
   );
+}
+
+/**
+ * When the call can be made: a paused run's next eligible time, or the reset of the usage window that stopped a
+ * synchronous run, as its own result said.
+ */
+function recoveryPause(record: WorkflowRunRecord): { readonly nextEligibleAt: number } | undefined {
+  if (record.state === "paused") return record.pause;
+  const resetAt = record.health?.usageLimit?.resetAt;
+  return resetAt === undefined ? undefined : { nextEligibleAt: resetAt };
 }
 
 /** Whether a record names a line of the run's own script that a delivery could quote. */

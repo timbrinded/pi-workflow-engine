@@ -122,8 +122,12 @@ export function isReplayEnabled(
   return replay.kind === "shared" || replay.kind === "isolated";
 }
 
-/** Whether a call may return a journaled result in this run, so its budget is checked only before it runs live. */
-export function mayReplay(replay: AgentReplayPlan, rc: Pick<RunContext, "replayUnverified">): boolean {
+/**
+ * Whether a call may return a journaled result in this run, so its budget is checked only before it runs live. Only
+ * a resumed run has a journal to replay from; in any other run a call with a replay policy still runs live.
+ */
+export function mayReplay(replay: AgentReplayPlan, rc: Pick<RunContext, "resuming" | "replayUnverified">): boolean {
+  if (rc.resuming !== true) return false;
   return isReplayEnabled(replay) || (replay.kind === "unverified" && rc.replayUnverified === true);
 }
 

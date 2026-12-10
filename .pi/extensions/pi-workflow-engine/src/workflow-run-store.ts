@@ -5,6 +5,7 @@ import { ensureWorkflowRunsDir, validateWorkflowRunId, WORKFLOW_RUNS_DIR } from 
 import type { WorkflowProgressSnapshot } from "./progress-types.ts";
 import {
   dropUnknownRunRecordVocabulary,
+  isWorkflowRunPatchFile,
   isWorkflowRunRecord,
   transitionWorkflowRun,
   updateWorkflowRunProgress,
@@ -74,23 +75,31 @@ export class ProjectWorkflowRunStore implements WorkflowRunStore {
       .filter((entry): entry is { readonly path: string; readonly mtimeMs: number } => entry !== undefined)
       .sort((left, right) => right.mtimeMs - left.mtimeMs)
       .slice(Math.max(0, keep));
-    // A pruned record takes its persisted script and args with it: they are only ever reached through their record.
+    // A pruned record takes its persisted script, args and salvaged patches with it: they are only ever reached
+    // through their record.
+    const files = stale.length === 0 ? [] : await this.runFiles();
     const paths = stale.flatMap((entry) => {
       const base = entry.path.slice(0, -WORKFLOW_RUN_RECORD_SUFFIX.length);
-      return [entry.path, `${base}${WORKFLOW_RUN_SCRIPT_SUFFIX}`, `${base}${WORKFLOW_RUN_ARGS_SUFFIX}`];
+      const runId = basename(base);
+      const patches = files.filter((file) => isWorkflowRunPatchFile(runId, file)).map((file) => join(dirname(base), file));
+      return [entry.path, `${base}${WORKFLOW_RUN_SCRIPT_SUFFIX}`, `${base}${WORKFLOW_RUN_ARGS_SUFFIX}`, ...patches];
     });
     await Promise.all(paths.map((path) => rm(path, { force: true }).catch(() => undefined)));
+  }
+
+  /** File names in the runs directory; empty when it cannot be read. */
+  private async runFiles(): Promise<string[]> {
+    try {
+      return await readdir(join(this.cwd, WORKFLOW_RUNS_DIR));
+    } catch {
+      return [];
+    }
   }
 
   /** Record file paths in the runs directory; empty when the directory cannot be read. */
   private async recordPaths(): Promise<string[]> {
     const dir = join(this.cwd, WORKFLOW_RUNS_DIR);
-    try {
-      const files = await readdir(dir);
-      return files.filter((file) => file.endsWith(WORKFLOW_RUN_RECORD_SUFFIX)).map((file) => join(dir, file));
-    } catch {
-      return [];
-    }
+    return (await this.runFiles()).filter((file) => file.endsWith(WORKFLOW_RUN_RECORD_SUFFIX)).map((file) => join(dir, file));
   }
 }
 

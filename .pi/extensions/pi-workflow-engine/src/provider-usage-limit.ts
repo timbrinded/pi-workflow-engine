@@ -1,3 +1,4 @@
+import { isRetryableAssistantError, type AssistantMessage } from "@earendil-works/pi-ai";
 import { WorkflowPauseError } from "./cancellation.ts";
 import { isRecord } from "./guards.ts";
 import {
@@ -9,6 +10,11 @@ import type { WorkflowProviderUsageLimitPause } from "./workflow-run-record.ts";
 
 export const WORKFLOW_PROVIDER_USAGE_LIMIT_CODE = "WORKFLOW_PROVIDER_USAGE_LIMIT";
 export const WORKFLOW_USAGE_LIMIT_FALLBACK_DELAY_MS = 60_000;
+/**
+ * A rate limit that resets further off than this is a usage window, not a throttle: retries and cooldowns cannot
+ * ride it out, so a background run pauses and a synchronous one stops admitting agents.
+ */
+export const USAGE_WINDOW_MIN_RESET_MS = 5 * 60_000;
 const MAX_RESET_HINT_LENGTH = 512;
 
 export interface ProviderUsageLimitDetails {
@@ -45,6 +51,71 @@ export class WorkflowProviderUsageLimitError extends WorkflowPauseError {
   }
 }
 
+/**
+ * A synchronous run reached a provider usage window. The agent that hit it rejects with this (`refused: false`), and
+ * so does every later live agent the run no longer admits (`refused: true`). Recoverable: running agents finish,
+ * `parallel` turns the rejected slots into `null`, and the Health block names the reset time and the resume call.
+ */
+export class WorkflowUsageLimitReachedError extends Error {
+  override readonly name = "WorkflowUsageLimitReachedError";
+  readonly code = WORKFLOW_PROVIDER_USAGE_LIMIT_CODE;
+
+  constructor(
+    readonly details: ProviderUsageLimitDetails,
+    readonly refused: boolean,
+  ) {
+    super(refused ? usageLimitRefusalMessage(details) : details.providerMessage);
+  }
+
+  toJSON(): {
+    readonly name: string;
+    readonly message: string;
+    readonly code: string;
+    readonly details: ProviderUsageLimitDetails;
+    readonly refused: boolean;
+  } {
+    return { name: this.name, message: this.message, code: this.code, details: this.details, refused: this.refused };
+  }
+}
+
+function usageLimitRefusalMessage(details: ProviderUsageLimitDetails): string {
+  const provider = details.provider === undefined ? "A provider" : `The ${details.provider}`;
+  const reset = details.resetAt === undefined ? "" : ` (resets ${new Date(details.resetAt).toISOString()})`;
+  return `${provider} usage limit was reached${reset}, so this run starts no new agents; resume it once the limit lifts.`;
+}
+
+/**
+ * Stops a synchronous run admitting live agents once one reaches a provider usage window, so the rest of a fan-out
+ * fails fast instead of each starting a session that hits the same limit. Running agents carry on. It never pauses
+ * the run: a synchronous run is not resumed in the background, where the host's MCP tools are out of reach.
+ */
+export class UsageLimitBreaker {
+  private reachedLimit: ProviderUsageLimitDetails | undefined;
+
+  /** Record the usage window an agent reached; true the first time, when the run stops admitting agents. */
+  trip(details: ProviderUsageLimitDetails): boolean {
+    if (this.reachedLimit !== undefined) return false;
+    this.reachedLimit = details;
+    return true;
+  }
+
+  reached(): ProviderUsageLimitDetails | undefined {
+    return this.reachedLimit;
+  }
+
+  /** Throws the typed refusal once the run reached a usage window. */
+  assertClosed(): void {
+    if (this.reachedLimit !== undefined) throw new WorkflowUsageLimitReachedError(this.reachedLimit, true);
+  }
+}
+
+/** A provider rate or usage limit, as one failed message reads. */
+export interface ProviderLimit {
+  /** `usage-window`: a quota or a reset too far off to wait out. `throttle`: a transient rate limit retries ride out. */
+  readonly kind: "usage-window" | "throttle";
+  readonly details: ProviderUsageLimitDetails;
+}
+
 /** The last assistant message when it ended its turn with a provider error, its error text ("" if absent), and its non-empty provider metadata. */
 export function lastAssistantError(messages: readonly unknown[]) {
   const message = messages.findLast(isAssistantMessage);
@@ -59,20 +130,44 @@ export function lastAssistantError(messages: readonly unknown[]) {
   };
 }
 
+/** The usage window the last assistant message failed on, as the error that pauses a background run. */
 export function providerUsageLimitFromMessages(
   messages: readonly unknown[],
   now = Date.now(),
 ): WorkflowProviderUsageLimitError | undefined {
+  const limit = providerLimitFromMessages(messages, now);
+  return limit?.kind === "usage-window" ? new WorkflowProviderUsageLimitError(limit.details) : undefined;
+}
+
+/** The provider limit the last assistant message failed on; undefined when it did not fail on one. */
+export function providerLimitFromMessages(messages: readonly unknown[], now = Date.now()): ProviderLimit | undefined {
   const failure = lastAssistantError(messages);
-  if (!failure) return undefined;
+  return failure === undefined ? undefined : classifyProviderLimit(failure, now);
+}
+
+/**
+ * A rate or usage limit message is a usage window when pi-ai would not retry it (quota or billing), when it reads
+ * as a quota or usage window, or when it resets more than {@link USAGE_WINDOW_MIN_RESET_MS} from now: subscription
+ * windows also arrive as retryable 429 `rate_limit_error`s. Any other limit is a throttle.
+ */
+export function classifyProviderLimit(
+  failure: NonNullable<ReturnType<typeof lastAssistantError>>,
+  now = Date.now(),
+): ProviderLimit | undefined {
   const providerMessage = failure.errorMessage.trim();
-  if (!providerMessage || !isUsageLimitMessage(providerMessage)) return undefined;
-  return new WorkflowProviderUsageLimitError({
-    stopReason: "error",
-    providerMessage,
-    ...failure.details,
-    ...parseProviderResetHint(providerMessage, now),
-  });
+  if (!providerMessage || !isProviderLimitMessage(providerMessage)) return undefined;
+  const reset = parseProviderResetHint(providerMessage, now);
+  const details: ProviderUsageLimitDetails = { stopReason: "error", providerMessage, ...failure.details, ...reset };
+  const window = !isRetryableProviderError(providerMessage)
+    || isUsageWindowMessage(providerMessage)
+    || (reset.resetAt !== undefined && reset.resetAt - now > USAGE_WINDOW_MIN_RESET_MS);
+  return { kind: window ? "usage-window" : "throttle", details };
+}
+
+/** pi-ai's classification of a failed provider call's error text: true for a transient failure worth retrying. */
+export function isRetryableProviderError(errorMessage: string): boolean {
+  const failed: Pick<AssistantMessage, "role" | "stopReason" | "errorMessage"> = { role: "assistant", stopReason: "error", errorMessage };
+  return isRetryableAssistantError(failed as AssistantMessage);
 }
 
 /** `relaunchBlocker`: why `/workflow:runs` could not relaunch the run, which rules out its automatic resume. */
@@ -155,7 +250,8 @@ export function parseProviderResetHint(
   return {};
 }
 
-function isUsageLimitMessage(message: string): boolean {
+/** A rate limit, a 429, or a quota or usage window: wording a throttle and a usage window share. */
+function isProviderLimitMessage(message: string): boolean {
   return /(?:GoUsageLimitError|FreeUsageLimitError|insufficient_quota|rate_limit_error|ResourceExhausted)/i.test(message)
     || /\btoo many requests\b/i.test(message)
     || /\b(?:http|status(?: code)?|error)\s*[:=]?\s*429\b/i.test(message)
@@ -164,6 +260,14 @@ function isUsageLimitMessage(message: string): boolean {
     || /\bquota\s+(?:has\s+been\s+)?exceeded\b/i.test(message)
     || /\bexceeded\b[^\n]*\bquota\b/i.test(message)
     || /\b(?:usage|rate)\s+limit\s+(?:(?:has\s+been|was)\s+)?(?:reached|exceeded)\b/i.test(message);
+}
+
+/** Quota or usage-window wording, which no short wait lifts. */
+function isUsageWindowMessage(message: string): boolean {
+  return /(?:GoUsageLimitError|FreeUsageLimitError|insufficient_quota)/i.test(message)
+    || /\b(?:usage|quota|monthly|weekly|daily)\s+(?:window\s+)?limit\b/i.test(message)
+    || /\bquota\s+(?:has\s+been\s+)?exceeded\b/i.test(message)
+    || /\bexceeded\b[^\n]*\bquota\b/i.test(message);
 }
 
 /** Sum a duration already captured by parseProviderResetHint's labelled grammar. */

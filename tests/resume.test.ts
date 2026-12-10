@@ -13,6 +13,7 @@ import {
   type WorkflowEngineDependencies,
   type WorkflowProgress,
 } from "../.pi/extensions/pi-workflow-engine/src/engine.ts";
+import { WorkflowAgentLimitError } from "../.pi/extensions/pi-workflow-engine/src/agent-limits.ts";
 import type { AgentProgress, CreateAgentSession } from "../.pi/extensions/pi-workflow-engine/src/agent-runner.ts";
 import { Semaphore } from "../.pi/extensions/pi-workflow-engine/src/concurrency.ts";
 import {
@@ -62,6 +63,8 @@ function createProgress(): CaptureProgress {
     },
     agentStart() {},
     agentTool() {},
+    agentActivity() {},
+    agentWaiting() {},
     agentDone() {},
     agentFailed() {},
     agentSkipped() {},
@@ -353,6 +356,28 @@ test("a tool-free agent replays on resume without a resume policy, and resume: o
     livePrompts.length = 0;
     assert.deepEqual(await run("second-run", "first-run"), ["live:synthesize", "live:judge"]);
     assert.deepEqual(livePrompts, ["judge"]);
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test("only a resumed run lets a call that may replay pass a spent agent limit to its journal lookup", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "pi-workflow-resume-admission-"));
+  const live: string[] = [];
+  const mod = workflowModule("admission", async (api) => [
+    await api.agent("first", { tools: [], resume: "off" }),
+    await api.agent("cached", { tools: [] }),
+  ]);
+  const createSession = createToolFreeTextSession((prompt) => live.push(prompt));
+  try {
+    await runEngine({ cwd, mod, runId: "first-run", live, createSession });
+    // The live call takes the only agent; the cached one still replays.
+    const resumed = await runEngine({ cwd, mod, runId: "resumed-run", live, createSession, options: { resumeFromRunId: "first-run", maxAgents: 1 } });
+    assert.deepEqual(resumed.live, ["first"]);
+    assert.equal(resumed.record.state, "completed");
+    // Without a resume nothing can replay, so the same call is refused before it queues.
+    await assert.rejects(runEngine({ cwd, mod, runId: "fresh-run", live, createSession, options: { maxAgents: 1 } }), WorkflowAgentLimitError);
+    assert.deepEqual(live, ["first"]);
   } finally {
     await rm(cwd, { recursive: true, force: true });
   }

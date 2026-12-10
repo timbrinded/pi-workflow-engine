@@ -1,7 +1,7 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { TUI } from "@earendil-works/pi-tui";
 import type { WorkflowProgressEvent } from "./types.ts";
-import type { AgentRowStatus, WorkflowLaneItemStatus, WorkflowProgressSnapshot } from "./progress-types.ts";
+import type { AgentRowStatus, AgentWaitReason, WorkflowLaneItemStatus, WorkflowProgressSnapshot } from "./progress-types.ts";
 import type { WorkflowUsageSnapshot } from "./usage.ts";
 import { unknownErrorMessage } from "./unknown-error.ts";
 import { agentErrorCode, type AgentErrorCode } from "./error-codes.ts";
@@ -23,6 +23,9 @@ interface AgentRow {
   lastTool?: string;
   error?: string;
   errorCode?: AgentErrorCode;
+  lastActivityAt?: number;
+  idleAfterMs?: number;
+  waitingFor?: AgentWaitReason;
 }
 
 interface Phase {
@@ -80,6 +83,8 @@ export class ProgressTracker {
   private currentPhase = "Workflow";
   private nextAgentId = 1;
   private lastStatusText: string | undefined;
+  /** An agent's activity changed since the last snapshot the widget drew; its refresh takes a new one. */
+  private activityChanged = false;
   private usageSnapshot: WorkflowUsageSnapshot | undefined;
   private widgetRefreshInterval: ReturnType<typeof setInterval> | undefined;
   private readonly surfaceKey: string;
@@ -172,11 +177,13 @@ export class ProgressTracker {
     return id;
   }
 
-  agentStart(id: number, skip?: () => void): void {
+  agentStart(id: number, skip?: () => void, idleAfterMs?: number): void {
     const row = this.rowsById.get(id);
     if (row) {
       this.transitionAgentStatus(row, "running");
       row.startedAt = Date.now();
+      row.lastActivityAt = row.startedAt;
+      row.idleAfterMs = idleAfterMs;
       row.error = undefined;
       row.errorCode = undefined;
       if (skip) this.skipHandlers.set(id, skip);
@@ -189,7 +196,24 @@ export class ProgressTracker {
     if (row) {
       row.lastTool = tool;
       row.toolUses += 1;
+      row.lastActivityAt = Date.now();
     }
+    this.publish();
+  }
+
+  /** Every session event lands here, so it publishes nothing: the widget's refresh and the next update carry it. */
+  agentActivity(id: number): void {
+    const row = this.rowsById.get(id);
+    if (!row) return;
+    row.lastActivityAt = Date.now();
+    this.activityChanged = true;
+  }
+
+  agentWaiting(id: number, waitingFor: AgentWaitReason | undefined): void {
+    const row = this.rowsById.get(id);
+    if (!row || row.waitingFor === waitingFor) return;
+    row.waitingFor = waitingFor;
+    row.lastActivityAt = Date.now();
     this.publish();
   }
 
@@ -275,6 +299,7 @@ export class ProgressTracker {
   }
 
   private transitionAgentStatus(row: AgentRow, nextStatus: AgentRowStatus): void {
+    if (nextStatus !== "running") row.waitingFor = undefined;
     if (row.status === nextStatus) return;
     this.agentCounts[row.status]--;
     row.status = nextStatus;
@@ -289,6 +314,7 @@ export class ProgressTracker {
   }
 
   private publish(): void {
+    this.activityChanged = false;
     const snapshot = this.snapshot();
     this.onSnapshot?.(snapshot);
     // Agents that outlive a fatal drain still report after done(); record them without reviving live surfaces.
@@ -327,11 +353,18 @@ export class ProgressTracker {
     return this.display === "background" ? renderBackgroundWorkflowLine(snapshot, width, theme) : renderWorkflowWidget(snapshot, width, theme);
   }
 
-  /** Elapsed time ticks even when no agent reports, so redraw the widget and status once a second. */
+  /**
+   * Elapsed and idle time tick even when no agent reports, so redraw the widget and status once a second, from a
+   * new snapshot when an agent's activity changed since the last.
+   */
   private startWidgetRefresh(): void {
     if (this.widgetRefreshInterval !== undefined) return;
     this.widgetRefreshInterval = setInterval(() => {
       if (!this.latest) return;
+      if (this.activityChanged) {
+        this.activityChanged = false;
+        this.latest = this.snapshot();
+      }
       this.publishWidget(this.latest);
       this.publishStatus(this.latest);
     }, WIDGET_REFRESH_INTERVAL_MS);

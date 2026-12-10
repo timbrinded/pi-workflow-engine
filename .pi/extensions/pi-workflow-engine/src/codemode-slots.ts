@@ -15,9 +15,14 @@ const processSlots = new Semaphore(CODEMODE_WORKER_SLOTS);
  * call waits for a running script instead of failing. pi frees its own slot only once the worker has
  * exited, which can lag the result on Bun, so a call can still meet pi's limit now and then. The host's
  * own codemode calls are not queued. A session using it must run its tool calls one at a time
- * ({@link runToolCallsSequentially}).
+ * ({@link runToolCallsSequentially}). `onWait` hears when a call starts waiting for a slot (`true`) and when
+ * it stops (`false`), so the agent's row can say why it is quiet; a call that finds a slot free never waits.
  */
-export function createCodemodeSlotExtension(toolName: string, slots: Semaphore = processSlots): ExtensionFactory {
+export function createCodemodeSlotExtension(
+  toolName: string,
+  slots: Semaphore = processSlots,
+  onWait?: (waiting: boolean) => void,
+): ExtensionFactory {
   return (pi) => {
     const held = new Map<string, () => void>();
     const release = (toolCallId: string): void => {
@@ -33,18 +38,31 @@ export function createCodemodeSlotExtension(toolName: string, slots: Semaphore =
       // A script's nested calls run inside the slot its own call holds.
       if (event.toolName !== toolName || event.parentToolCallId !== undefined) return undefined;
       // Rejects while queued once the agent is aborted; pi then blocks the call.
-      await new Promise<void>((acquired, failed) => {
+      let waiting = true;
+      const slot = new Promise<void>((acquired, failed) => {
         slots
           .run(
             () =>
               new Promise<void>((done) => {
                 held.set(event.toolCallId, done);
+                waiting = false;
                 acquired();
               }),
             { signal: ctx.signal },
           )
           .catch(failed);
       });
+      // A free slot is taken synchronously, so only a call still waiting here queued behind another script.
+      if (!waiting || onWait === undefined) {
+        await slot;
+        return undefined;
+      }
+      onWait(true);
+      try {
+        await slot;
+      } finally {
+        onWait(false);
+      }
       return undefined;
     });
     pi.on("tool_execution_end", (event) => release(event.toolCallId));

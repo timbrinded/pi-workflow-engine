@@ -6,14 +6,16 @@ import { agentAuthoringWarnings } from "./authoring-warnings.ts";
 import { defaultAgentRetryScheduler, type AgentRetryScheduler } from "./agent-retry.ts";
 import { resolveWorkflowModelProfiles, type ResolvedWorkflowModelProfiles } from "./model-profiles.ts";
 import { abortReason, isFatalWorkflowError, isWorkflowPauseError, linkAbortSignal, throwIfAborted } from "./cancellation.ts";
-import { createBudget } from "./budget.ts";
+import { createBudget, createChildBudget } from "./budget.ts";
 import { runAgent, type AgentExecutionOptions, type CreateAgentSession, type RunContext } from "./agent-runner.ts";
 import { runClassifier } from "./classify.ts";
 import { ProgressTracker } from "./progress.ts";
 import { RUN_ID_LOG_PREFIX, RunDiagnostics, scriptName } from "./run-diagnostics.ts";
 import { workflowErrorLocation } from "./script-error-location.ts";
 import { createPerfRecorder, formatPerfSummary, type PerfSink } from "./perf.ts";
-import { createWorkflowUsageRecorder, type WorkflowUsageSink } from "./usage.ts";
+import { createChildUsageSink, createWorkflowUsageRecorder, type WorkflowUsageSink } from "./usage.ts";
+import { globalConcurrencyCap, processAgentSlots } from "./global-concurrency.ts";
+import { WorkflowCallScope } from "./workflow-call-scope.ts";
 import {
   resolveWorkflowRunOptions,
   type ResolvedWorkflowRunOptions,
@@ -22,6 +24,7 @@ import type {
   AgentOptions,
   IsolatedAgentResult,
   LoadedWorkflow,
+  SubWorkflowOptions,
   WorkflowApi,
   WorkflowMeta,
   WorkflowProgressEvent,
@@ -52,8 +55,10 @@ import { workflowRunRelaunchBlocker } from "./workflow-run-history.ts";
 import { sealWorkflowRunScript } from "./workflow-run-seal.ts";
 import {
   createProviderUsageLimitPauseRecord,
+  UsageLimitBreaker,
   WorkflowProviderUsageLimitError,
 } from "./provider-usage-limit.ts";
+import { processProviderCooldowns, type ProviderCooldowns } from "./provider-cooldown.ts";
 import { captureWorkspaceFingerprint, describeResumeTrust, resolveResumeTrust } from "./resume-trust.ts";
 
 /** The workflow-facing slice of the progress tracker (satisfied by `ProgressTracker`). */
@@ -70,7 +75,7 @@ export type WorkflowRunContext = RunContext;
 export interface WorkflowContextOptions {
   /** Controller whose `.signal` equals `rc.signal`; aborts in-flight `parallel` siblings on failure. */
   abortController: AbortController;
-  /** Eager-submission cap for `parallel`. */
+  /** Eager-submission cap for `parallel`, and the item chains `pipeline` keeps in flight. */
   submissionLimit: number;
   /** Resolve a sub-workflow reference for `api.workflow()`. Omit to disable composition. */
   resolveWorkflow?: (ref: WorkflowRef) => Promise<LoadedWorkflow>;
@@ -94,6 +99,8 @@ export interface WorkflowEngineDependencies {
   readonly modelProfiles?: ResolvedWorkflowModelProfiles;
   /** Injected test sessions; see {@link RunContext}. Production sessions come from the host's model registry. */
   readonly createSession?: CreateAgentSession;
+  /** Provider cooldowns to share; production runs share the process's. */
+  readonly providerCooldowns?: ProviderCooldowns;
 }
 
 /**
@@ -132,7 +139,7 @@ export async function runResolvedWorkflow(
   const resumePath = resolvedOptions.resumeFromRunId ? workflowJournalPath(ctx.cwd, resolvedOptions.resumeFromRunId) : undefined;
   const runStore = new ProjectWorkflowRunStore(ctx.cwd);
   const semaphore = new Semaphore(resolvedOptions.concurrency);
-  const diagnostics = new RunDiagnostics({ semaphore, resuming: resumePath !== undefined });
+  const diagnostics = new RunDiagnostics({ semaphore, resuming: resumePath !== undefined, budget });
   const script = await sealRunScript(ctx.cwd, runId, mod, input, diagnostics);
   const chainedFrom = resolvedOptions.fromRuns?.map((run) => run.runId) ?? [];
   let persistenceFailureReported = false;
@@ -211,15 +218,22 @@ export async function runResolvedWorkflow(
     });
     const rc: WorkflowRunContext = {
       cwd: ctx.cwd,
+      runId,
       hostModel: ctx.model,
       modelRegistry: ctx.modelRegistry,
       createSession: dependencies.createSession,
       semaphore,
+      globalSlots: { slots: processAgentSlots, capacity: globalConcurrencyCap(resolvedOptions.concurrency) },
       agentLimiter: new WorkflowAgentLimiter(resolvedOptions.maxAgents),
       agentTimeoutMs: resolvedOptions.agentTimeoutMs,
       agentRetries: resolvedOptions.agentRetries,
+      // A background run pauses on a usage window and can resume itself; a synchronous one stops admitting agents
+      // and reports it, since a resume in the background would lose the host's MCP tools.
       pauseOnProviderUsageLimit: resolvedOptions.background !== undefined,
+      usageLimitBreaker: resolvedOptions.background === undefined ? new UsageLimitBreaker() : undefined,
+      providerCooldowns: dependencies.providerCooldowns ?? processProviderCooldowns,
       resumeEditedWorkflow: resolvedOptions.resumeEditedWorkflow,
+      resuming: resumePath !== undefined,
       replayUnverified,
       retryScheduler: dependencies.retryScheduler ?? defaultAgentRetryScheduler,
       modelProfiles,
@@ -493,6 +507,7 @@ function createWorkflowAgent(
   scope: WorkflowScope,
   mod: LoadedWorkflow,
   resumeContext: AgentResumeBaseContext,
+  calls: WorkflowCallScope,
 ): WorkflowApi["agent"] {
   function agent<S extends TSchema>(
     prompt: string,
@@ -511,7 +526,7 @@ function createWorkflowAgent(
       scopedOptions.isolation === "worktree" && mod.isolatedWorktreeBaseline !== undefined
         ? { ...scopedOptions, worktreeBaseline: mod.isolatedWorktreeBaseline }
         : scopedOptions;
-    return runAgent(rc, prompt, executionOptions, resumeContext);
+    return calls.track(() => runAgent(rc, prompt, executionOptions, resumeContext));
   }
   return agent;
 }
@@ -553,57 +568,62 @@ export async function runWorkflowWithContext(
   for (const warning of mod.lintWarnings ?? []) {
     rc.diagnostics.recordAuthoringWarning(warning.kind, `${scriptName(scriptOwner)} line ${warning.line}`, progress, { distinct: true });
   }
-  const agent = createWorkflowAgent(rc, scope, mod, resumeContext);
+  throwIfAborted(rc.signal);
+  // The script's agent(), classify() and workflow() calls run under this scope's signal, so the ones it leaves
+  // running when it returns stop without stopping the run (or, for a sub-workflow, its parent).
+  const calls = new WorkflowCallScope(rc.signal);
+  const scopeRc: WorkflowRunContext = { ...rc, signal: calls.signal };
+  const agent = createWorkflowAgent(scopeRc, scope, mod, resumeContext, calls);
 
-  const workflow: WorkflowApi["workflow"] =
-    depth >= 1
-      ? async () => {
-          throw new Error("workflow() can only nest one level deep");
-        }
-      : async (ref, childArgs) => {
-          const resolveWorkflow = opts.resolveWorkflow;
-          if (!resolveWorkflow) throw new Error("sub-workflows are not enabled in this context");
-          let childMod: LoadedWorkflow | undefined;
-          try {
-            childMod = await resolveWorkflow(ref);
-            // A child controller isolates the child's failures from the parent (so the parent can
-            // try/catch a failed sub-workflow), while still cancelling the child when the run aborts.
-            const childController = new AbortController();
-            const unlink = linkAbortSignal(rc.signal, childController);
-            try {
-              const childInput = childArgs === undefined ? "" : childArgs;
-              return await runWorkflowWithContext({ ...rc, signal: childController.signal }, progress, childMod, childInput, {
-                abortController: childController,
-                submissionLimit: opts.submissionLimit,
-                resolveWorkflow,
-                depth: depth + 1,
-                progressPrefix: `${childMod.meta.name} ▸ `,
-                progressNamespace: childMod.meta.name,
-              });
-            } finally {
-              unlink();
-              scope.restorePhase();
-            }
-          } catch (error) {
-            if (isFatalWorkflowError(error, rc.signal)) throw error;
-            // Attributed to the sub-workflow, so a fan-out over children does not count it as this script's error.
-            rc.diagnostics.recordSubWorkflowFailure(error, workflowRefLabel(ref), {
-              log: scope.log,
-              locate: childMod?.locateScriptError,
-              workflow: childMod?.meta.name,
-            });
-            // A thrown primitive cannot be marked, so it reaches the parent as an Error that can.
-            const failure = isObjectLike(error) ? error : new Error(unknownErrorMessage(error), { cause: error });
-            rc.diagnostics.markReported(failure);
-            throw failure;
-          }
-        };
+  const runChild = async (ref: WorkflowRef, childArgs: unknown, options: SubWorkflowOptions | undefined): Promise<unknown> => {
+    if (depth >= 1) throw new Error("workflow() can only nest one level deep");
+    const resolveWorkflow = opts.resolveWorkflow;
+    if (!resolveWorkflow) throw new Error("sub-workflows are not enabled in this context");
+    // A malformed allotment is the script's own bug, not the child's failure.
+    const allotment = subWorkflowAllotment(options);
+    let childMod: LoadedWorkflow | undefined;
+    try {
+      childMod = await resolveWorkflow(ref);
+      // A child controller isolates the child's failures from the parent (so the parent can
+      // try/catch a failed sub-workflow), while still cancelling the child when the run aborts.
+      const childController = new AbortController();
+      const unlink = linkAbortSignal(scopeRc.signal, childController);
+      try {
+        const childInput = childArgs === undefined ? "" : childArgs;
+        return await runWorkflowWithContext(childRunContext(scopeRc, childController.signal, allotment), progress, childMod, childInput, {
+          abortController: childController,
+          submissionLimit: opts.submissionLimit,
+          resolveWorkflow,
+          depth: depth + 1,
+          progressPrefix: `${childMod.meta.name} ▸ `,
+          progressNamespace: childMod.meta.name,
+        });
+      } finally {
+        unlink();
+        scope.restorePhase();
+      }
+    } catch (error) {
+      if (isFatalWorkflowError(error, scopeRc.signal)) throw error;
+      // Attributed to the sub-workflow, so a fan-out over children does not count it as this script's error.
+      rc.diagnostics.recordSubWorkflowFailure(error, workflowRefLabel(ref), {
+        log: scope.log,
+        locate: childMod?.locateScriptError,
+        workflow: childMod?.meta.name,
+      });
+      // A thrown primitive cannot be marked, so it reaches the parent as an Error that can.
+      const failure = isObjectLike(error) ? error : new Error(unknownErrorMessage(error), { cause: error });
+      rc.diagnostics.markReported(failure);
+      throw failure;
+    }
+  };
+  const workflow: WorkflowApi["workflow"] = (ref, childArgs, options) => calls.track(() => runChild(ref, childArgs, options));
 
   const reportFanOut: FanOutReporterFactory = (call) =>
     rc.diagnostics.openFanOut(call, { log: scope.log, locate: mod.locateScriptError, quote: mod.quoteScriptLine, workflow: scriptOwner });
   const api: WorkflowApi = {
     agent,
-    classify: (context, classifyOpts) => runClassifier(rc, context, { ...classifyOpts, phase: scope.agentOptions({ phase: classifyOpts?.phase }).phase }),
+    classify: (context, classifyOpts) =>
+      calls.track(() => runClassifier(scopeRc, context, { ...classifyOpts, phase: scope.agentOptions({ phase: classifyOpts?.phase }).phase })),
     workflow,
     parallel: bindParallel({
       signal: rc.signal,
@@ -611,7 +631,7 @@ export async function runWorkflowWithContext(
       limit: opts.submissionLimit,
       reportFanOut,
     }),
-    pipeline: bindPipeline({ signal: rc.signal, abortController: opts.abortController, reportFanOut }),
+    pipeline: bindPipeline({ signal: rc.signal, abortController: opts.abortController, limit: opts.submissionLimit, reportFanOut }),
     phase: scope.phase,
     log: scope.log,
     progress: scope.event,
@@ -625,19 +645,55 @@ export async function runWorkflowWithContext(
     signal: rc.signal,
   };
 
-  throwIfAborted(rc.signal);
   let result: unknown;
   try {
     result = await mod.default(api);
+    throwIfAborted(rc.signal);
   } catch (error) {
     // A child's failure is attributed where its parent called it, as a sub-workflow failure.
     if (depth === 0 && !isFatalWorkflowError(error, rc.signal)) {
       rc.diagnostics.recordRunFailure(error, workflowErrorLocation(mod, error));
     }
+    // Nothing reads the calls a failed script left running either.
+    await calls.close();
     throw error;
   }
-  throwIfAborted(rc.signal);
+  // The result is captured, so stopping the calls the script left running cannot change it.
+  rc.diagnostics.recordOrphanedCalls(await calls.close(), scope);
   return result;
+}
+
+/**
+ * `api.workflow()`'s allotment, checked before the child resolves: a malformed one is the calling script's bug.
+ */
+function subWorkflowAllotment(options: SubWorkflowOptions | undefined): SubWorkflowOptions {
+  if (options === undefined) return {};
+  if (typeof options !== "object" || options === null) {
+    throw new TypeError(`workflow() options must be an object such as { maxAgents: 4, budget: 50000 }; received ${String(options)}`);
+  }
+  const { maxAgents, budget } = options;
+  for (const [key, value] of [["maxAgents", maxAgents], ["budget", budget]] as const) {
+    if (value !== undefined && !(Number.isSafeInteger(value) && value >= 1)) {
+      throw new TypeError(`workflow() ${key} must be a positive integer; received ${String(value)}`);
+    }
+  }
+  return { maxAgents, budget };
+}
+
+/**
+ * A sub-workflow's run context: the parent's, under the child's own signal, with its own slice of the parent's
+ * live-agent limit and output budget when `api.workflow()` gave it an allotment. A budget slice counts the child's
+ * spend through its own usage view, which still records everything into the run's.
+ */
+function childRunContext(rc: WorkflowRunContext, signal: AbortSignal, allotment: SubWorkflowOptions): WorkflowRunContext {
+  const child: WorkflowRunContext = { ...rc, signal };
+  if (allotment.maxAgents !== undefined) child.agentLimiter = new WorkflowAgentLimiter(allotment.maxAgents, rc.agentLimiter);
+  if (allotment.budget !== undefined) {
+    const usage = createChildUsageSink(rc.usage);
+    child.usage = usage;
+    child.budget = createChildBudget(rc.budget, allotment.budget, usage);
+  }
+  return child;
 }
 
 function isObjectLike(value: unknown): value is object {

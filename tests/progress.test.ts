@@ -6,6 +6,8 @@ import { WorkflowAgentTimeoutError } from "../.pi/extensions/pi-workflow-engine/
 import { DEFAULT_LANE_ITEM_LIMIT, ProgressTracker } from "../.pi/extensions/pi-workflow-engine/src/progress.ts";
 import type { WorkflowProgressSnapshot } from "../.pi/extensions/pi-workflow-engine/src/progress-types.ts";
 import { createWorkflowUsageRecorder } from "../.pi/extensions/pi-workflow-engine/src/usage.ts";
+import { resolveWorkflowRunOptions } from "../.pi/extensions/pi-workflow-engine/src/options.ts";
+import { createWorkflowRunRecord } from "../.pi/extensions/pi-workflow-engine/src/workflow-run-record.ts";
 import { createTestTheme, plain } from "./fixtures/theme.ts";
 
 function headlessContext(): ExtensionContext {
@@ -282,4 +284,57 @@ test("ProgressTracker keeps a failed row's engine code, never a thrown value's o
     ["scripted", "script"],
     ["retried", undefined],
   ]);
+});
+
+test("agent activity is noted without a publish, drawn at the next refresh, and never reaches the run record", () => {
+  let now = Date.parse("2026-01-01T00:00:00Z");
+  const originalDateNow = Date.now;
+  const originalSetInterval = globalThis.setInterval;
+  const originalClearInterval = globalThis.clearInterval;
+  let tick: (() => void) | undefined;
+  Date.now = () => now;
+  globalThis.setInterval = ((callback: () => void) => {
+    tick = callback;
+    return 1 as unknown as ReturnType<typeof setInterval>;
+  }) as typeof setInterval;
+  globalThis.clearInterval = (() => {}) as typeof clearInterval;
+  const ui = uiContext("tui");
+  const published: WorkflowProgressSnapshot[] = [];
+  const tracker = new ProgressTracker(ui.ctx, "activity-test", "activity-run", (snapshot) => published.push(snapshot));
+  const row = (snapshot: WorkflowProgressSnapshot) => snapshot.phases.flatMap((phase) => phase.agents)[0];
+
+  try {
+    const id = tracker.agentQueued("Find", "find:auth");
+    tracker.agentStart(id, undefined, 120_000);
+    const component = ui.mount("workflow:activity-run");
+    const publishes = published.length;
+
+    now += 300_000;
+    assert.match(plain(component.render(120).join("\n")), /idle 5m/);
+    tracker.agentActivity(id);
+    assert.equal(published.length, publishes, "activity publishes nothing");
+    assert.match(plain(component.render(120).join("\n")), /idle 5m/, "the widget draws its last snapshot until the refresh");
+    tick?.();
+    assert.doesNotMatch(plain(component.render(120).join("\n")), /idle/);
+    assert.equal(row(tracker.snapshot())?.lastActivityAt, now);
+
+    tracker.agentWaiting(id, "codemode slot");
+    const last = published.at(-1);
+    assert.equal(last && row(last)?.waitingFor, "codemode slot");
+    tracker.agentDone(id);
+    assert.equal(row(tracker.snapshot())?.waitingFor, undefined, "a finished row waits for nothing");
+
+    const record = createWorkflowRunRecord({
+      runId: "activity-run",
+      workflow: { meta: { name: "activity-test", description: "" }, default: async () => undefined, source: { kind: "fingerprint", fingerprint: "f" } },
+      options: resolveWorkflowRunOptions({}),
+      progress: tracker.snapshot(),
+    });
+    assert.deepEqual(Object.keys(row(record.progress) ?? {}).filter((key) => /activity|idle|waiting/i.test(key)), []);
+  } finally {
+    tracker.done();
+    Date.now = originalDateNow;
+    globalThis.setInterval = originalSetInterval;
+    globalThis.clearInterval = originalClearInterval;
+  }
 });

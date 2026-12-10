@@ -811,8 +811,9 @@ test("provider-limit timers resume from the journal and manual stop cancels pend
     assert.equal(successor?.background?.origin.wakeOnComplete, true);
     assert.equal(successor?.background?.origin.wakeGroup, "limits");
     assert.equal(successor?.background?.origin.dynamaxContinuation, true);
-    // The source spent no output tokens, so the successor continues with the whole remainder.
+    // The source spent no output tokens, so the successor continues with the whole remainder, and may spend no more.
     assert.equal(successor?.background?.origin.turnBudgetRemaining, 40_000);
+    assert.equal(successor?.options.budget, 40_000);
     // The agent woken by the successor sees which of its runs this continues.
     const deliveredContent = () => branch.map((entry) => JSON.stringify(entry)).find((text) => text.includes(`Run ID: ${successor?.runId}`));
     await waitFor(() => deliveredContent() !== undefined);
@@ -902,6 +903,52 @@ test("an automatic resume that cannot start releases its wake group and offers t
     assert.match(final, /Run ID: gone-source\\nState: paused/);
     assert.match(final, /Gone done\./);
     await waitFor(() => logs.some((line) => line.includes("registered workflow registered-history is unavailable")));
+  } finally {
+    controller.sessionShutdown(ctx);
+    await background.sessionShutdown(ctx);
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test("an automatic resume does not start once the Dynamax request it continues has spent its pool", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "pi-workflow-runs-auto-resume-spent-pool-"));
+  const notifications: Notification[] = [];
+  const ctx = context(cwd, notifications, "rpc", []);
+  const clock = new ManualClock();
+  const background = new BackgroundWorkflowCoordinator({ sendMessage() {} } as Pick<ExtensionAPI, "sendMessage">);
+  const resumable = registeredWorkflow();
+  const logs: string[] = [];
+  const controller = new WorkflowRunController(background, {
+    schedulerClock: clock,
+    resolveWorkflow: async () => resumable,
+    execute: async () => {
+      throw new Error("no relaunch expected");
+    },
+    log: (line) => logs.push(line),
+  });
+  const store = new ProjectWorkflowRunStore(cwd);
+  try {
+    await assert.rejects(runWorkflow(ctx as ExtensionContext, {
+      ...resumable,
+      default: async () => {
+        throw new WorkflowProviderUsageLimitError({ stopReason: "error", providerMessage: "HTTP 429", provider: "openai", resetAt: Date.now() + 60_000 });
+      },
+    }, "", {
+      runId: "spent-source",
+      background: backgroundOrigin(ctx, 1, true, { dynamaxContinuation: true, turnBudgetRemaining: 0 }),
+      autoResumeOnUsageLimit: true,
+      usageLimitMaxAttempts: 3,
+    }), WorkflowProviderUsageLimitError);
+    const paused = await store.load("spent-source");
+    if (paused?.state !== "paused" || !paused.pause) throw new Error("Expected provider-limit pause.");
+    clock.setNow(paused.pause.nextEligibleAt - 1_000);
+    await controller.sessionStarted(ctx);
+    clock.advance(1_000);
+
+    await waitFor(() => logs.some((line) => line.includes("the output-token budget of the request run spent-source continues is spent")));
+    const abandoned = await store.load("spent-source");
+    assert.equal(abandoned?.state === "paused" ? abandoned.pause?.autoResume : undefined, false, "the manual resume is offered instead");
+    assert.equal((await store.list()).some((record) => record.options.resumeFromRunId === "spent-source"), false);
   } finally {
     controller.sessionShutdown(ctx);
     await background.sessionShutdown(ctx);

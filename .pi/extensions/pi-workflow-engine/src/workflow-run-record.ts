@@ -13,8 +13,12 @@ import type { WorkflowProgressSnapshot } from "./progress-types.ts";
 import {
   RUN_WARNING_KINDS,
   type AgentTiming,
+  type ProviderCooldownTally,
+  type RunBudgetReservation,
   type RunDiagnosticCounts,
+  type RunSalvagedPatches,
   type RunTimingSnapshot,
+  type RunUsageLimit,
   type RunWarningKind,
   type ScriptErrorSite,
 } from "./run-diagnostics.ts";
@@ -35,6 +39,9 @@ import { isWorkflowRunScriptSeal } from "./workflow-run-seal.ts";
 export const WORKFLOW_RUN_RECORD_VERSION = 1;
 export const WORKFLOW_RUN_SCRIPT_SUFFIX = ".script.js";
 export const WORKFLOW_RUN_ARGS_SUFFIX = ".args.json";
+export const WORKFLOW_RUN_PATCH_SUFFIX = ".patch";
+/** A salvaged patch's file name: `<runId>.<label>.patch`, the label reduced to letters, digits, `_` and `-`. */
+const SALVAGED_PATCH_FILE = /^[A-Za-z0-9_.-]+\.patch$/;
 
 const MAX_RESULT_BYTES = 1 << 20;
 const MAX_RESULT_DEPTH = 64;
@@ -49,6 +56,10 @@ const MAX_PERSISTED_TEXT = 2_048;
 const MAX_PERSISTED_USAGE_AGENTS = 1_000;
 const MAX_PERSISTED_SLOWEST_AGENTS = 3;
 const MAX_PERSISTED_SCRIPT_ERRORS = 3;
+const MAX_PERSISTED_COOLDOWN_PROVIDERS = 5;
+const MAX_PERSISTED_PATCH_FILES = 5;
+/** A provider id is configuration, not prompt text; bounded all the same. */
+const MAX_PERSISTED_PROVIDER_LENGTH = 128;
 const MAX_PERSISTED_SITE_INDEXES = 3;
 const REDACTED = "[redacted]";
 
@@ -118,6 +129,9 @@ const RUN_DIAGNOSTIC_COUNT_KEYS = [
   "undefinedSlots",
   "refusedBudget",
   "refusedLimit",
+  "refusedUsageLimit",
+  "refusedAllotment",
+  "stoppedAtBudget",
   "classifierFailures",
   "subWorkflowFailures",
   "journaledCalls",
@@ -145,6 +159,14 @@ export interface WorkflowRunHealthRecord {
   readonly resumeTrust?: ResumeTrustOutcome;
   /** How a resumed run's agent calls used the journal it resumed, by fixed outcome key, never the reason text. */
   readonly resume?: Readonly<Partial<Record<ResumeOutcomeKey, number>>>;
+  /** What the script reserved of the run's output budget for `reserve: true` agents. */
+  readonly budget?: RunBudgetReservation;
+  /** Providers whose throttles the run met, by provider id and counts. */
+  readonly providerCooldowns?: readonly ProviderCooldownTally[];
+  /** The usage window that stopped a synchronous run admitting agents, by provider id and reset time. */
+  readonly usageLimit?: RunUsageLimit;
+  /** Failed isolated agents' worktree changes kept beside the record, by file name only. */
+  readonly salvagedPatches?: RunSalvagedPatches;
 }
 
 interface WorkflowRunRecordBase {
@@ -242,6 +264,21 @@ export function workflowRunScriptFile(runId: string): string {
 /** The persisted args' file name in the runs directory. */
 export function workflowRunArgsFile(runId: string): string {
   return `${runId}${WORKFLOW_RUN_ARGS_SUFFIX}`;
+}
+
+/** A failed isolated agent's salvaged patch file name in the runs directory; `label` is already file-safe. */
+export function workflowRunPatchFile(runId: string, label: string): string {
+  return `${validateWorkflowRunId(runId)}.${label}${WORKFLOW_RUN_PATCH_SUFFIX}`;
+}
+
+/**
+ * Whether `file` is one of `runId`'s salvaged patches: `<runId>.<label>.patch` with a dot-free label, so a run
+ * whose id extends another's (`a` and `a.b`) never claims the other's patches.
+ */
+export function isWorkflowRunPatchFile(runId: string, file: string): boolean {
+  const prefix = `${runId}.`;
+  if (!file.startsWith(prefix) || !file.endsWith(WORKFLOW_RUN_PATCH_SUFFIX)) return false;
+  return /^[A-Za-z0-9_-]+$/.test(file.slice(prefix.length, -WORKFLOW_RUN_PATCH_SUFFIX.length));
 }
 
 export function updateWorkflowRunProgress(
@@ -473,6 +510,10 @@ function compactRunHealth(health: RunHealthDiagnostics): WorkflowRunHealthRecord
   }
   const { timing } = health;
   const scriptErrors = (health.scriptErrors ?? []).slice(0, MAX_PERSISTED_SCRIPT_ERRORS).map(compactScriptErrorSite);
+  const providerCooldowns = (health.providerCooldowns ?? [])
+    .filter(isProviderCooldownTally)
+    .slice(0, MAX_PERSISTED_COOLDOWN_PROVIDERS)
+    .map((tally) => ({ provider: truncateText(tally.provider, MAX_PERSISTED_PROVIDER_LENGTH), throttles: tally.throttles, waitMs: tally.waitMs }));
   return {
     counts,
     warnings,
@@ -481,6 +522,12 @@ function compactRunHealth(health: RunHealthDiagnostics): WorkflowRunHealthRecord
     ...(isFiniteNumber(health.failureLine) ? { failureLine: health.failureLine } : {}),
     ...(isResumeTrustOutcome(health.resumeTrust) ? { resumeTrust: health.resumeTrust } : {}),
     ...(Object.keys(resume).length > 0 ? { resume } : {}),
+    ...(isRunBudgetReservation(health.budget) ? { budget: { total: health.budget.total, reserved: health.budget.reserved } } : {}),
+    ...(providerCooldowns.length > 0 ? { providerCooldowns } : {}),
+    ...(isRunUsageLimit(health.usageLimit) ? { usageLimit: compactRunUsageLimit(health.usageLimit) } : {}),
+    ...(isRunSalvagedPatches(health.salvagedPatches)
+      ? { salvagedPatches: { count: health.salvagedPatches.count, files: health.salvagedPatches.files.slice(0, MAX_PERSISTED_PATCH_FILES) } }
+      : {}),
     timing: timing === undefined ? undefined : {
       wallMs: timing.wallMs,
       agentMs: timing.agentMs,
@@ -767,7 +814,38 @@ function isWorkflowRunHealthRecord(value: unknown): value is WorkflowRunHealthRe
   if (value.failureLine !== undefined && !isFiniteNumber(value.failureLine)) return false;
   if (value.resumeTrust !== undefined && !isResumeTrustOutcome(value.resumeTrust)) return false;
   if (value.resume !== undefined && !isNumberRecord(value.resume)) return false;
+  if (value.budget !== undefined && !isRunBudgetReservation(value.budget)) return false;
+  if (value.providerCooldowns !== undefined && !(Array.isArray(value.providerCooldowns) && value.providerCooldowns.every(isProviderCooldownTally))) return false;
+  if (value.usageLimit !== undefined && !isRunUsageLimit(value.usageLimit)) return false;
+  if (value.salvagedPatches !== undefined && !isRunSalvagedPatches(value.salvagedPatches)) return false;
   return value.timing === undefined || isRunTimingSnapshot(value.timing);
+}
+
+/** A count and file names that can only name a patch in the runs directory, never a path elsewhere. */
+function isRunSalvagedPatches(value: unknown): value is RunSalvagedPatches {
+  return isRecord(value) && isFiniteNumber(value.count) && Array.isArray(value.files) &&
+    value.files.every((file) => typeof file === "string" && SALVAGED_PATCH_FILE.test(file));
+}
+
+function isProviderCooldownTally(value: unknown): value is ProviderCooldownTally {
+  return isRecord(value) && typeof value.provider === "string" && isFiniteNumber(value.throttles) && isFiniteNumber(value.waitMs);
+}
+
+function isRunUsageLimit(value: unknown): value is RunUsageLimit {
+  if (!isRecord(value)) return false;
+  if (value.provider !== undefined && typeof value.provider !== "string") return false;
+  return value.resetAt === undefined || isFiniteNumber(value.resetAt);
+}
+
+function compactRunUsageLimit(limit: RunUsageLimit): RunUsageLimit {
+  return {
+    ...(limit.provider === undefined ? {} : { provider: truncateText(limit.provider, MAX_PERSISTED_PROVIDER_LENGTH) }),
+    ...(limit.resetAt === undefined ? {} : { resetAt: limit.resetAt }),
+  };
+}
+
+function isRunBudgetReservation(value: unknown): value is RunBudgetReservation {
+  return isRecord(value) && isFiniteNumber(value.total) && isFiniteNumber(value.reserved);
 }
 
 /** A SHA-256 hex digest, the form an end-of-run workspace fingerprint and an args digest take. */

@@ -2,6 +2,11 @@ import type { AgentErrorCode } from "./error-codes.ts";
 import type { WorkflowUsageSnapshot } from "./usage.ts";
 
 export type AgentRowStatus = "queued" | "running" | "done" | "failed" | "skipped";
+/**
+ * What a running agent waits for outside its session: a codemode slot for its script, or, between a retry's passes,
+ * its provider's cooldown, its retry backoff, or a concurrency slot to run again in.
+ */
+export type AgentWaitReason = "codemode slot" | "provider cooldown" | "retry backoff" | "agent slot";
 export type WorkflowLaneItemStatus = "pending" | "running" | "success" | "warning" | "error";
 
 export interface AgentRowSnapshot {
@@ -15,6 +20,12 @@ export interface AgentRowSnapshot {
   readonly error?: string;
   /** A failed row's cause without its message: safe to persist where `error` is not. */
   readonly errorCode?: AgentErrorCode;
+  /** Live only, never persisted: when the agent's session last did something. */
+  readonly lastActivityAt?: number;
+  /** Live only: how long the running agent may show no activity before it reads as idle. */
+  readonly idleAfterMs?: number;
+  /** Live only: what the running agent waits for outside its session. */
+  readonly waitingFor?: AgentWaitReason;
 }
 
 export interface PhaseSnapshot {

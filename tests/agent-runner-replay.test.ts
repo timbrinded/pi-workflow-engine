@@ -121,9 +121,9 @@ test("runAgent resolves replay identity before returning a cached result without
       return { ok: true };
     },
   };
-  const exhausted: WorkflowBudget = { total: 100, spent: () => 250, remaining: () => 0 };
+  const exhausted: WorkflowBudget = { total: 100, spent: () => 250, remaining: () => 0, reserve: () => 0, reserved: () => 0 };
 
-  const result = await runAgent(createRunContext({ createSession, progress, usage, journal, budget: exhausted }), "hello", {
+  const result = await runAgent(createRunContext({ createSession, progress, usage, journal, budget: exhausted, resuming: true }), "hello", {
     label: "cached",
     resume: "read-only",
     resumeInputs: [],
@@ -411,8 +411,8 @@ test("a trusted run replays an unverified entry without prompting or spending bu
     },
   };
   const progress = createProgress();
-  const exhausted: WorkflowBudget = { total: 100, spent: () => 250, remaining: () => 0 };
-  const rc = createRunContext({ createSession: async () => createTextSession(), journal, progress, budget: exhausted, replayUnverified: true });
+  const exhausted: WorkflowBudget = { total: 100, spent: () => 250, remaining: () => 0, reserve: () => 0, reserved: () => 0 };
+  const rc = createRunContext({ createSession: async () => createTextSession(), journal, progress, budget: exhausted, resuming: true, replayUnverified: true });
 
   assert.equal(await runAgent(rc, "hello", { label: "trusted" }), "earlier");
   assert.equal(lookups.length, 1);

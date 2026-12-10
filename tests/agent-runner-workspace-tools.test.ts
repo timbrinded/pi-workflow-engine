@@ -312,6 +312,8 @@ test("runAgent re-checks budget after waiting for a concurrency slot", async () 
     total: 100,
     spent: () => spent,
     remaining: () => Math.max(0, 100 - spent),
+    reserve: () => 0,
+    reserved: () => 0,
   };
   const progress = createProgress();
   let createSessionCalls = 0;

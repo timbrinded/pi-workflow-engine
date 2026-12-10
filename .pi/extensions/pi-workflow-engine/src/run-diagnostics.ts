@@ -1,12 +1,16 @@
+import { basename } from "node:path";
 import { WorkflowAgentLimitError } from "./agent-limits.ts";
 import { AUTHORING_WARNING_FIXES, AUTHORING_WARNING_KINDS, labelPattern, type AuthoringWarningKind } from "./authoring-warnings.ts";
-import { WorkflowBudgetExceededError } from "./budget.ts";
+import { WorkflowBudgetExceededError, type WorkflowBudget } from "./budget.ts";
 import { safeInstanceOf } from "./cancellation.ts";
 import type { FanOutCall, FanOutKind, FanOutReporter, SemaphoreStats } from "./concurrency.ts";
 import { agentErrorCode, workflowErrorCode } from "./error-codes.ts";
 import { percentile } from "./perf.ts";
+import type { ProviderCooldown } from "./provider-cooldown.ts";
+import { WorkflowUsageLimitReachedError, type ProviderUsageLimitDetails } from "./provider-usage-limit.ts";
 import { RESUME_OUTCOME_KEYS, resumeOutcomeKey, type ResumeCallOutcome, type ResumeOutcomeKey } from "./resume-accounting.ts";
 import type { ResumeTrustOutcome } from "./resume-trust.ts";
+import { formatDuration } from "./ui/workflow-format.ts";
 import { unknownErrorMessage } from "./unknown-error.ts";
 
 /**
@@ -22,6 +26,26 @@ export const RUN_WARNING_KINDS = [
   "turn_retry",
   /** The engine restarted a whole agent after a transient provider failure (`agentRetries`). */
   "provider_retry",
+  /** A `classify()` call was asked again after a transient provider failure. */
+  "classify_retry",
+  /** A running agent was asked to finish now because the output budget or its `maxOutputTokens` ran out. */
+  "output_wrap_up",
+  /**
+   * A running agent was asked to finish now because it neared its time limit, took its `maxTurns`, or called the
+   * same tool with the same arguments three times in a row.
+   */
+  "agent_wrap_up",
+  /** A schema agent never called `final_answer`, but its text held a schema-valid answer, which was used. */
+  "structured_salvaged",
+  /** A text agent's final message was empty even after it was asked again, so it returned "". */
+  "empty_result",
+  /**
+   * An `agent()`, `classify()` or `workflow()` call was still running when its workflow's script returned (a missing
+   * await, e.g. `forEach(async ...)`), so it was stopped; one per call.
+   */
+  "orphaned_call",
+  /** An agent waited for a process-wide agent slot, all of which agents of this or other runs held. */
+  "global_slot_wait",
   /** pi auto-retry is disabled in the user's settings, so subagent turns are never retried. */
   "auto_retry_disabled",
   /**
@@ -57,12 +81,28 @@ export interface RunDiagnosticCounts {
   /** Fan-out thunks or pipeline items that resolved to `undefined`, usually a missing `return`. */
   readonly undefinedSlots: number;
   /**
-   * `agent()` and `classify()` calls the output budget refused, with or without a progress row: a call
+   * `agent()` and `classify()` calls the run's output budget refused, with or without a progress row: a call
    * refused after it was queued also has a failed row with code `WORKFLOW_BUDGET_EXCEEDED`.
    */
   readonly refusedBudget: number;
-  /** Agents the live-agent limit refused; each also has a failed row with code `WORKFLOW_AGENT_LIMIT_EXCEEDED`. */
+  /** Agents the run's live-agent limit refused; each also has a failed row with code `WORKFLOW_AGENT_LIMIT_EXCEEDED`. */
   readonly refusedLimit: number;
+  /**
+   * Agents of a synchronous run that a provider usage window stopped: those that hit it, and the later ones the run
+   * no longer admitted. Those that were queued also have a failed row with code `WORKFLOW_PROVIDER_USAGE_LIMIT`.
+   */
+  readonly refusedUsageLimit: number;
+  /**
+   * Calls a sub-workflow's `budget` or `maxAgents` allotment refused, or whose running agent its budget allotment
+   * stopped: the script's own cap, not the run's. Their rows carry the budget or agent-limit code. Absent on records
+   * written before allotments were counted apart, which count them as `refusedBudget` or `refusedLimit`.
+   */
+  readonly refusedAllotment: number;
+  /**
+   * Agents that had started and were stopped for calling tools after the run's output budget ran out and they were
+   * asked to finish; each also has a failed row with code `WORKFLOW_BUDGET_EXCEEDED`.
+   */
+  readonly stoppedAtBudget: number;
   /** `classify()` calls that failed for a reason other than the budget, an abort, or no classifier being configured. */
   readonly classifierFailures: number;
   /** `api.workflow()` calls that rejected for a reason other than an abort. */
@@ -204,11 +244,49 @@ export interface RunDiagnosticsSnapshot {
   readonly unpolicied?: UnpoliciedCalls;
   /** Transcript only: why the end-of-run workspace fingerprint behind `untrustableCalls` could not be taken. */
   readonly untrustableReason?: string;
+  /** The run's output budget when the script reserved part of it; absent otherwise. */
+  readonly budget?: RunBudgetReservation;
+  /** Providers whose throttles this run met, by provider id; absent when none was throttled. */
+  readonly providerCooldowns?: readonly ProviderCooldownTally[];
+  /** The usage window that stopped a synchronous run admitting agents; absent when none did. */
+  readonly usageLimit?: RunUsageLimit;
+  /** Failed isolated agents whose worktree changes were written beside the run's record; absent when none. */
+  readonly salvagedPatches?: RunSalvagedPatches;
   readonly timing: RunTimingSnapshot;
+}
+
+/** Failed isolated agents' worktree changes, kept as patch files in the runs directory. */
+export interface RunSalvagedPatches {
+  readonly count: number;
+  /** The first few patches' file names in the runs directory, never their contents. */
+  readonly files: readonly string[];
+}
+
+/** One provider's throttles as a run met them: cooldowns its agents started, and how long its new agents waited. */
+export interface ProviderCooldownTally {
+  readonly provider: string;
+  /** Cooldowns a throttle on one of this run's agents started. */
+  readonly throttles: number;
+  /** Summed time this run's new agents waited for a cooldown, this run's own or another's. */
+  readonly waitMs: number;
+}
+
+/** The provider usage window a synchronous run reached, by provider id and reset time only. */
+export interface RunUsageLimit {
+  readonly provider?: string;
+  readonly resetAt?: number;
+}
+
+/** What `budget.reserve()` carved out of a run's output budget for `reserve: true` agents. */
+export interface RunBudgetReservation {
+  readonly total: number;
+  readonly reserved: number;
 }
 
 export interface RunDiagnosticsOptions {
   readonly semaphore: { stats(): SemaphoreStats };
+  /** The run's budget, read as the snapshot is taken so the Health block can show what the script reserved. */
+  readonly budget?: Pick<WorkflowBudget, "total" | "reserved">;
   /** Wall clock for run duration; defaults to `Date.now`. */
   readonly now?: () => number;
   /** The run resumes another run's journal, so it accounts how each agent call used it. */
@@ -228,6 +306,10 @@ const MAX_SITE_INDEXES = 3;
 const MAX_SLOWEST_AGENTS = 3;
 const MAX_AUTHORING_EXAMPLES = 3;
 const MAX_UNPOLICIED_LABELS = 5;
+/** Providers a run's cooldown tally keeps; a run rarely routes to more. */
+const MAX_COOLDOWN_PROVIDERS = 5;
+/** Salvaged patch files a run names; the count covers the rest. */
+export const MAX_SALVAGED_PATCH_FILES = 5;
 
 type MutableCounts = { -readonly [Key in keyof RunDiagnosticCounts]: RunDiagnosticCounts[Key] };
 
@@ -266,6 +348,9 @@ export class RunDiagnostics {
     undefinedSlots: 0,
     refusedBudget: 0,
     refusedLimit: 0,
+    refusedUsageLimit: 0,
+    refusedAllotment: 0,
+    stoppedAtBudget: 0,
     classifierFailures: 0,
     subWorkflowFailures: 0,
     journaledCalls: 0,
@@ -284,6 +369,10 @@ export class RunDiagnostics {
   private readonly unpoliciedLabels: string[] = [];
   private unpoliciedMore = false;
   private untrustableReason: string | undefined;
+  private readonly cooldowns = new Map<string, { throttles: number; waitMs: number }>();
+  private usageLimit: RunUsageLimit | undefined;
+  private salvagedPatchCount = 0;
+  private readonly salvagedPatchFiles: string[] = [];
   private readonly loggedOnce = new Set<string>();
   private slowestAgents: AgentTiming[] = [];
   private agentMs = 0;
@@ -304,8 +393,73 @@ export class RunDiagnostics {
     return isObjectLike(error) && this.reported.has(error);
   }
 
-  warn(kind: RunWarningKind): void {
-    this.warnings.set(kind, (this.warnings.get(kind) ?? 0) + 1);
+  warn(kind: RunWarningKind, count = 1): void {
+    this.warnings.set(kind, (this.warnings.get(kind) ?? 0) + count);
+  }
+
+  /** A failed isolated agent's worktree changes were written to `path`, relative to the workflow cwd. */
+  recordSalvagedPatch(path: string, label: string, out: DiagnosticsLog): void {
+    this.salvagedPatchCount++;
+    if (this.salvagedPatchFiles.length < MAX_SALVAGED_PATCH_FILES) this.salvagedPatchFiles.push(basename(path));
+    out.log(`${label}: its worktree changes were salvaged to ${path}`);
+  }
+
+  /**
+   * The calls a workflow scope left running when its script returned were stopped: count them, and log it once per
+   * scope return, after their own stopped lines.
+   */
+  recordOrphanedCalls(count: number, out: DiagnosticsLog): void {
+    if (count <= 0) return;
+    this.warn("orphaned_call", count);
+    const calls = count === 1 ? "1 agent call was" : `${count} agent calls were`;
+    out.log(`${calls} still running when the workflow returned (missing await, e.g. forEach(async ...)?)`);
+  }
+
+  /** An agent waited for a process-wide agent slot; the run's first wait is logged. */
+  recordGlobalSlotWait(capacity: number, out: DiagnosticsLog): void {
+    this.warn("global_slot_wait");
+    this.logOnce(
+      out,
+      "global-slot-wait",
+      `waiting for a process-wide agent slot: all ${capacity} are held across workflow runs (PI_WORKFLOW_GLOBAL_CONCURRENCY)`,
+    );
+  }
+
+  /** A throttle on one of this run's agents started `provider`'s cooldown; logged as the transition it is. */
+  recordProviderThrottle(provider: string, cooldown: ProviderCooldown, now: number, out: DiagnosticsLog): void {
+    const tally = this.cooldownTally(provider);
+    if (tally !== undefined) tally.throttles++;
+    this.logOnce(out, cooldownLogKey(provider, cooldown), `${provider} throttled: cooldown ${formatDuration(cooldown.until - now)}`);
+  }
+
+  /** A new agent waits for `provider`'s cooldown; the run's first wait in each cooldown is logged, unless it started it. */
+  recordProviderCooldownWait(provider: string, cooldown: ProviderCooldown, now: number, out: DiagnosticsLog): void {
+    this.logOnce(
+      out,
+      cooldownLogKey(provider, cooldown),
+      `${provider} is cooling down after a rate limit: new agents wait ${formatDuration(cooldown.until - now)} before starting`,
+    );
+  }
+
+  /** How long a new agent waited for `provider`'s cooldowns before it started. */
+  recordProviderCooldownWaited(provider: string, waitMs: number): void {
+    if (!Number.isFinite(waitMs) || waitMs <= 0) return;
+    const tally = this.cooldownTally(provider);
+    if (tally !== undefined) tally.waitMs += waitMs;
+  }
+
+  /**
+   * A live agent of a synchronous run reached a provider usage window, so the run admits no new agents; logged once.
+   * The first window reached is the one the Health block names.
+   */
+  recordUsageLimit(details: ProviderUsageLimitDetails, out: DiagnosticsLog): void {
+    this.usageLimit ??= {
+      ...(details.provider === undefined ? {} : { provider: details.provider }),
+      ...(details.resetAt === undefined ? {} : { resetAt: details.resetAt }),
+    };
+    const provider = details.provider === undefined ? "provider" : details.provider;
+    const reset = details.resetAt === undefined ? "reset time unknown" : `resets ${new Date(details.resetAt).toISOString()}`;
+    this.logOnce(out, "refused:usage-limit", `${provider} usage limit reached (${reset}); starting no new agents, running ones finish`);
   }
 
   /**
@@ -336,19 +490,37 @@ export class RunDiagnostics {
   }
 
   /**
-   * Count a call the output budget or live-agent limit refused and log the refusal once per run: once the
-   * budget is spent it refuses every later call, so a line per call would flush the log ring. False when
-   * the error is not a refusal.
+   * Count a call the output budget or live-agent limit refused, or a running agent the budget stopped, and log the
+   * refusal once per run: once the budget is spent it refuses every later call, so a line per call would flush the
+   * log ring. A sub-workflow's allotment is counted apart, since only the script can raise it. False when the
+   * error is not a refusal, an agent stopped at its own `maxOutputTokens` included.
    */
   recordRefusal(error: unknown, out: DiagnosticsLog): boolean {
-    if (safeInstanceOf(error, WorkflowBudgetExceededError)) {
-      this.counts.refusedBudget++;
-      this.logOnce(out, "refused:budget", `budget exhausted (spent ${error.spent} of ${error.total}); refusing further agents`);
+    if (safeInstanceOf(error, WorkflowBudgetExceededError) && error.scope === "run") {
+      if (error.stopped) this.counts.stoppedAtBudget++;
+      else this.counts.refusedBudget++;
+      const held = error.reserved > 0 ? `, ${error.reserved} reserved for reserve: true agents` : "";
+      this.logOnce(out, "refused:budget", `budget exhausted (spent ${error.spent} of ${error.total}${held}); refusing further agents`);
+      return true;
+    }
+    if (safeInstanceOf(error, WorkflowBudgetExceededError) && error.scope === "sub-workflow") {
+      this.counts.refusedAllotment++;
+      this.logOnce(out, "refused:budget-allotment", `sub-workflow budget allotment exhausted (spent ${error.spent} of ${error.total}); refusing its further agents`);
+      return true;
+    }
+    if (safeInstanceOf(error, WorkflowUsageLimitReachedError)) {
+      this.counts.refusedUsageLimit++;
+      this.recordUsageLimit(error.details, out);
       return true;
     }
     if (safeInstanceOf(error, WorkflowAgentLimitError)) {
-      this.counts.refusedLimit++;
-      this.logOnce(out, "refused:limit", `agent limit of ${error.maxAgents} reached; refusing further agents`);
+      if (error.allotment) {
+        this.counts.refusedAllotment++;
+        this.logOnce(out, "refused:allotment", `sub-workflow agent allotment of ${error.maxAgents} reached; refusing its further agents`);
+      } else {
+        this.counts.refusedLimit++;
+        this.logOnce(out, "refused:limit", `agent limit of ${error.maxAgents} reached; refusing further agents`);
+      }
       return true;
     }
     return false;
@@ -502,6 +674,7 @@ export class RunDiagnostics {
       const example = this.resumeExamples.get(key);
       if (example !== undefined) resumeExamples[key] = example;
     }
+    const reservation = budgetReservation(this.options.budget);
     return {
       counts: { ...this.counts },
       warnings,
@@ -516,6 +689,14 @@ export class RunDiagnostics {
         ? {}
         : { unpolicied: { calls: this.unpoliciedCalls, labels: [...this.unpoliciedLabels], more: this.unpoliciedMore } }),
       ...(this.untrustableReason === undefined ? {} : { untrustableReason: this.untrustableReason }),
+      ...(reservation === undefined ? {} : { budget: reservation }),
+      ...(this.cooldowns.size === 0
+        ? {}
+        : { providerCooldowns: [...this.cooldowns].map(([provider, tally]) => ({ provider, ...tally })) }),
+      ...(this.usageLimit === undefined ? {} : { usageLimit: { ...this.usageLimit } }),
+      ...(this.salvagedPatchCount === 0
+        ? {}
+        : { salvagedPatches: { count: this.salvagedPatchCount, files: [...this.salvagedPatchFiles] } }),
       timing: {
         wallMs: Math.max(0, this.now() - this.startedAt),
         agentMs: this.agentMs,
@@ -557,11 +738,31 @@ export class RunDiagnostics {
     });
   }
 
+  private cooldownTally(provider: string): { throttles: number; waitMs: number } | undefined {
+    let tally = this.cooldowns.get(provider);
+    if (tally === undefined && this.cooldowns.size < MAX_COOLDOWN_PROVIDERS) {
+      tally = { throttles: 0, waitMs: 0 };
+      this.cooldowns.set(provider, tally);
+    }
+    return tally;
+  }
+
   private logOnce(out: DiagnosticsLog, key: string, message: string): void {
     if (this.loggedOnce.has(key)) return;
     this.loggedOnce.add(key);
     out.log(message);
   }
+}
+
+/** One log line per cooldown and run, however many of its agents hit or wait on it. */
+function cooldownLogKey(provider: string, cooldown: ProviderCooldown): string {
+  return `cooldown:${provider}:${cooldown.since}`;
+}
+
+function budgetReservation(budget: Pick<WorkflowBudget, "total" | "reserved"> | undefined): RunBudgetReservation | undefined {
+  if (budget === undefined || budget.total === null) return undefined;
+  const reserved = budget.reserved();
+  return reserved > 0 ? { total: budget.total, reserved } : undefined;
 }
 
 function isObjectLike(value: unknown): value is object {
