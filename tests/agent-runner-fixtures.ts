@@ -33,6 +33,7 @@ import {
 import { PerfRecorder, type PerfSink } from "../.pi/extensions/pi-workflow-engine/src/perf.ts";
 import { createWorkflowUsageRecorder } from "../.pi/extensions/pi-workflow-engine/src/usage.ts";
 import { createBudget, type WorkflowBudget } from "../.pi/extensions/pi-workflow-engine/src/budget.ts";
+import { RunDiagnostics } from "../.pi/extensions/pi-workflow-engine/src/run-diagnostics.ts";
 import {
   createMemoryBackedJournal,
   type WorkflowJournal,
@@ -176,14 +177,16 @@ export function createRunContext(input: {
   readonly retryScheduler?: AgentRetryScheduler;
   readonly modelProfiles?: ResolvedWorkflowModelProfiles;
   readonly signal?: AbortSignal;
+  readonly diagnostics?: RunDiagnostics;
 }): RunContext {
   const usage = input.usage ?? createWorkflowUsageRecorder();
   const cwd = input.cwd ?? TEST_CWD;
+  const semaphore = input.semaphore ?? new Semaphore(1);
   return {
     cwd,
     hostModel: input.hostModel,
     modelRegistry: input.modelRegistry ?? createRegistry([]),
-    semaphore: input.semaphore ?? new Semaphore(1),
+    semaphore,
     agentLimiter: input.agentLimiter ?? new WorkflowAgentLimiter(DEFAULT_WORKFLOW_MAX_AGENTS),
     agentTimeoutMs: input.agentTimeoutMs ?? DEFAULT_WORKFLOW_AGENT_TIMEOUT_MS,
     agentRetries: input.agentRetries ?? DEFAULT_WORKFLOW_AGENT_RETRIES,
@@ -198,6 +201,7 @@ export function createRunContext(input: {
     budget: input.budget ?? createBudget(null, usage),
     journal: input.journal ?? createMemoryBackedJournal(),
     worktrees: input.worktrees ?? new WorktreeRegistry(cwd),
+    diagnostics: input.diagnostics ?? new RunDiagnostics({ semaphore }),
     createSession: input.createSession,
   };
 }

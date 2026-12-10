@@ -18,6 +18,7 @@ import { compileInlineWorkflow, InlineWorkflowCompileError } from "../.pi/extens
 import { parallel, pipeline } from "../.pi/extensions/pi-workflow-engine/src/concurrency.ts";
 import type { AgentOptions, WorkflowApi } from "../.pi/extensions/pi-workflow-engine/src/types.ts";
 import { ProjectWorkflowRunStore } from "../.pi/extensions/pi-workflow-engine/src/workflow-run-store.ts";
+import { WORKFLOW_DIAGNOSIS_GUIDANCE } from "../.pi/extensions/pi-workflow-engine/src/workflow-result-context.ts";
 import { MAX_WORKFLOW_SCRIPT_FILE_BYTES } from "../.pi/extensions/pi-workflow-engine/src/workflow-script-file.ts";
 import { WORKFLOW_INSPECTOR_OVERLAY_OPTIONS } from "../.pi/extensions/pi-workflow-engine/src/ui/workflow-inspector.ts";
 import { captureWorkflowExtension, captureWorkflowTool } from "./workflow-extension-fixtures.ts";
@@ -269,7 +270,7 @@ test("the authoring skill and usage guide teach adaptive follow-up; the tool and
   }
 });
 
-test("every authoring-skill example compiles as inline workflow code", () => {
+test("every authoring-skill example compiles as inline workflow code and is lint-clean", () => {
   const skill = readFileSync(authoringSkillPath(), "utf8");
   const examples = [...skill.matchAll(/```js\n([\s\S]*?)\n```/g)].map((match) => match[1] ?? "");
   assert.ok(examples.length >= 4, `expected several skill examples, found ${examples.length}`);
@@ -278,7 +279,12 @@ test("every authoring-skill example compiles as inline workflow code", () => {
     const script = example.startsWith("export const meta")
       ? example
       : `export const meta = { name: "skill-example" };\nexport default async function run(api) {\n${example}\n}`;
-    assert.doesNotThrow(() => compileInlineWorkflow(script), `skill example did not compile:\n${example}`);
+    // The compiler rejects lint errors, so compiling proves those absent; warnings must be absent too.
+    let compiled: ReturnType<typeof compileInlineWorkflow> | undefined;
+    assert.doesNotThrow(() => {
+      compiled = compileInlineWorkflow(script);
+    }, `skill example did not compile:\n${example}`);
+    assert.deepEqual(compiled?.lintWarnings, [], `skill example has lint warnings:\n${example}`);
   }
 });
 
@@ -355,10 +361,13 @@ export default async function run() { return { summary: "${value}" }; }`;
   if (typeof runId !== "string") throw new Error("expected a run id");
   const scriptPath = `.pi/.workflow-runs/${runId}.script.js`;
   const text = toolResultText(first);
+  // The Health block opens the result, so a degraded run never reads as a clean one.
+  assert.match(text, /^## Workflow: iterate-probe\n\nHealth: no agents ran\nTime: \S+ wall\n\n/);
   assert.match(text, new RegExp(`Record: \\.pi/\\.workflow-runs/${runId}\\.run\\.json`));
   assert.match(text, new RegExp(`Script: ${scriptPath.replaceAll(".", "\\.")}`));
   assert.match(text, new RegExp(`Journal: \\.pi/\\.workflow-runs/${runId}\\.jsonl`));
-  assert.match(text, /If the result is empty or unexpected, read the journal before diagnosing\./);
+  assert.ok(text.includes(WORKFLOW_DIAGNOSIS_GUIDANCE));
+  assert.doesNotMatch(text, /Next: /, "a clean run needs no resume call");
   assert.equal(readFileSync(join(WORKFLOW_TOOL_TEST_CWD, scriptPath), "utf8"), script("first pass"));
   assert.equal(readFileSync(join(WORKFLOW_TOOL_TEST_CWD, ".pi/.workflow-runs/.gitignore"), "utf8"), "*\n");
 
@@ -421,13 +430,59 @@ test("a scriptPath must name a bounded regular file, so a FIFO or a huge file is
   }
 });
 
-test("a failed inline run names its record, script and journal for the next attempt", async () => {
+test("a failed inline run quotes its failing line, reports its health and gives the exact resume call", async () => {
   const script = `export const meta = { name: "failing-iterate", description: "Failing iterate probe" };
 export default async function run() { throw new Error("broken step"); }`;
-  const failed = await captureWorkflowTool().execute("call-failing-iterate", { script }, undefined, () => {}, HEADLESS_CTX);
+  const failed = await captureWorkflowTool().execute("call-failing-iterate", { script, args: { files: ["a.ts"] } }, undefined, () => {}, HEADLESS_CTX);
 
   const text = toolResultText(failed);
-  assert.match(text, /Workflow failing-iterate failed: broken step\n\nRun: \S+\nRecord: \.pi\/\.workflow-runs\/\S+\.run\.json\nScript: \.pi\/\.workflow-runs\/\S+\.script\.js\nJournal: /);
+  const runId = /^Run: (\S+)$/m.exec(text)?.[1];
+  if (runId === undefined) throw new Error(`expected a run line in:\n${text}`);
+  const scriptPath = `.pi/.workflow-runs/${runId}.script.js`;
+  assert.ok(
+    text.startsWith(`Workflow failing-iterate failed: broken step
+at script line 2: export default async function run() { throw new Error("broken step"); }
+
+Health: no agents ran · 1 script error
+`),
+    text,
+  );
+  assert.match(text, /\nRecent log \(last 1\):\n  run id: /);
+  assert.ok(
+    text.includes(`Run: ${runId}
+Record: .pi/.workflow-runs/${runId}.run.json
+Script: ${scriptPath}
+Journal: .pi/.workflow-runs/${runId}.jsonl
+${WORKFLOW_DIAGNOSIS_GUIDANCE}
+Next: fix the script errors in ${scriptPath} (or the sub-workflow script they name), then call workflow { scriptPath: "${scriptPath}", resumeFromRunId: "${runId}", args: <the same args> } to resume this run.
+Pass the same args again: no run keeps them, and a call whose prompt changes misses the journal.
+Replay: no agent call completed, so a resume runs every call.`),
+    text,
+  );
+});
+
+test("a run that completes with a dropped fan-out slot reports it as degraded and gives the resume call", async () => {
+  const script = `export const meta = { name: "degraded-probe", description: "Degraded probe" };
+export default async function run({ parallel }) {
+  const results = await parallel([async () => 1, async () => { throw new TypeError("slot broke"); }]);
+  return { summary: "kept " + results.filter((result) => result !== null).length };
+}`;
+  const result = await captureWorkflowTool().execute("call-degraded", { script }, undefined, () => {}, HEADLESS_CTX);
+  assert.ok(isRecord(result) && isRecord(result.details));
+
+  const text = toolResultText(result);
+  assert.ok(
+    text.startsWith(`## Workflow: degraded-probe
+
+Health: no agents ran · 1 script error · 1 null slot
+- parallel slot 1 threw TypeError: slot broke
+  at script line 3: const results = await parallel([async () => 1, async () => { throw new TypeError("slot broke"); }]);
+`),
+    text,
+  );
+  assert.match(text, /kept 1/);
+  assert.match(text, /\nNext: fix the script errors in \.pi\/\.workflow-runs\/\S+\.script\.js \(or the sub-workflow script they name\), then call workflow \{ scriptPath: "[^"]+", resumeFromRunId: "[^"]+" \} to resume this run\./);
+  assert.deepEqual(result.details.recovery, text.split("\n").filter((line) => line.startsWith("Next: ") || line.startsWith("Replay: ")));
 });
 
 test("inline workflow request compiles and runs without LLM calls", async () => {
@@ -519,6 +574,37 @@ test("inline compile errors are shaped for workflow tool results", () => {
   assert.match(result.details.message, /meta/);
   assert.match(result.content[0]?.text ?? "", /Inline workflow did not compile/);
   assert.equal(result.isError, true);
+});
+
+test("an inline or scriptPath syntax error names its line and quotes it in the tool text only", async () => {
+  const tool = captureWorkflowTool();
+  const script = 'export const meta = { name: "syntax-probe", description: "" };\nexport default async (api) => {\n  const picked = pick(,);\n  return picked;\n}\n';
+  writeFileSync(join(WORKFLOW_TOOL_TEST_CWD, "syntax-probe.js"), script);
+
+  for (const params of [{ script }, { scriptPath: "syntax-probe.js" }]) {
+    const result = await tool.execute("call-syntax-probe", params, undefined, () => {}, HEADLESS_CTX);
+    const text = toolResultText(result);
+    assert.match(text, /^Inline workflow did not compile: inline workflow syntax error at script line 3: \S.*\nat script line 3: const picked = pick\(,\);$/);
+    const message = isRecord(result) && isRecord(result.details) ? result.details.message : undefined;
+    assert.equal(typeof message, "string");
+    assert.doesNotMatch(String(message), /pick/, "details carry the message, not the quoted line");
+  }
+});
+
+test("a lint error rejects the script with its line, fix and quoted line; a lint warning reaches the Health block", async () => {
+  const tool = captureWorkflowTool();
+  const rejected = await tool.execute("call-lint-error", {
+    script: 'export const meta = { name: "lint-probe", description: "" };\nexport default async (api) => {\n  return await Promise.all([api.agent("a"), api.agent("b")]);\n}\n',
+  }, undefined, () => {}, HEADLESS_CTX);
+  assert.equal(
+    toolResultText(rejected),
+    "Inline workflow did not compile: inline workflow lint error at script line 3: Promise.all over agent() or workflow() calls rejects on the first failure and discards every other result; use api.parallel(thunks), where a failure becomes a null slot, or api.pipeline(items, ...stages)\nat script line 3: return await Promise.all([api.agent(\"a\"), api.agent(\"b\")]);",
+  );
+
+  const warned = toolResultText(await tool.execute("call-lint-warning", {
+    script: 'export const meta = { name: "lint-warning", description: "" };\nexport default async (api) => {\n  return await api.parallel([async () => { api.phase("Race"); return 1; }]);\n}\n',
+  }, undefined, () => {}, HEADLESS_CTX));
+  assert.match(warned, /^## Workflow: lint-warning\n\nHealth: no agents ran\nAuthoring warnings:\n- phase_in_fan_out ×1 \(script line 3\): phase\(\) inside a parallel\/pipeline\/map callback/);
 });
 
 test("the workflow tool's guidelines carry the profile rule the Dynamax reminder no longer repeats", () => {
@@ -687,6 +773,41 @@ export default async function run() {
   assert.equal(record?.state, "completed");
   assert.equal(record?.background?.delivery.state, "delivered");
   assert.match(JSON.stringify(extension.sentMessages[0]), /Detached background completed/);
+});
+
+test("a failed background run delivers its in-process Health block, failing script line and resume call", async () => {
+  const extension = captureWorkflowExtension();
+  const branch: unknown[] = [];
+  const ctx = {
+    ...HEADLESS_CTX,
+    mode: "rpc",
+    isIdle: () => true,
+    sessionManager: {
+      ...createSessionManager("background-failed-tool-session"),
+      getBranch: () => branch,
+      getEntries: () => branch,
+    },
+  } as unknown as ExtensionContext;
+  const script = `export const meta = { name: "background-failed-tool", description: "Background failure probe" };
+export default async function run() {
+  throw new Error("background step broke");
+}`;
+
+  const result = await extension.tool.execute("call-background-failed", { script, background: true }, undefined, () => {}, ctx);
+  const runId = isRecord(result) && isRecord(result.details) ? result.details.runId : undefined;
+  if (typeof runId !== "string") throw new Error("expected background run id");
+  const store = new ProjectWorkflowRunStore(WORKFLOW_TOOL_TEST_CWD);
+  await waitUntil(async () => (await store.load(runId))?.background?.delivery.state === "delivered", "failed background delivery");
+
+  const delivery = extension.sentMessages.find((message) => JSON.stringify(message).includes(runId));
+  const content = isRecord(delivery) && typeof delivery.content === "string" ? delivery.content : "";
+  assert.match(content, /State: failed\n\nHealth: no agents ran · 1 script error\nTime: \S+ wall\nRecent log/);
+  assert.match(content, /Workflow failed: background step broke\nat script line 3: throw new Error\("background step broke"\);\n/);
+  assert.ok(content.includes(`Next: fix the script errors in .pi/.workflow-runs/${runId}.script.js`), content);
+  // The record keeps counts and codes only; the failing line and log stay in the transcript.
+  const record = JSON.stringify(await store.load(runId));
+  assert.doesNotMatch(record, /throw new Error|at script line|Recent log/);
+  assert.match(record, /"health":\{"counts":\{/);
 });
 
 test("a background run started while Dynamax is active wakes the agent when it completes", async () => {

@@ -1,5 +1,5 @@
 import { AdvisoryCandidatesSchema, advisoryVerdictSchemas, formatAdvisoryLocation, type AdvisoryCandidate, type AdvisoryFinding, type IdentifiedAdvisoryCandidate, type AdvisoryLocation, type AdvisoryReport, type AdvisoryVerdict } from "./advisory-schema.ts";
-import { AdvisorySynthesisSchema, SYNTHESIS_ID_INSTRUCTIONS, withAdvisoryCoverage, collectAdvisoryStage, dedupeCandidates, identifyCandidates, joinUniqueLines, mergeCandidateInto, repoPathCandidates, uniqueLocations, type AdvisoryStageCoverage, type AdvisorySynthesis } from "./advisory-evidence.ts";
+import { AdvisoryBranchGap, AdvisorySynthesisSchema, SYNTHESIS_ID_INSTRUCTIONS, withAdvisoryCoverage, collectAdvisoryStage, dedupeCandidates, identifyCandidates, joinUniqueLines, mergeCandidateInto, repoPathCandidates, uniqueLocations, type AdvisoryStageCoverage, type AdvisorySynthesis } from "./advisory-evidence.ts";
 import { isFatalWorkflowError } from "./cancellation.ts";
 import { WorkflowClassifierUnavailableError } from "./classify.ts";
 import { unknownErrorMessage } from "./unknown-error.ts";
@@ -133,14 +133,10 @@ export async function runLensVerificationPipeline(
   if (batches.length < candidates.length) api.log(`Verifying ${candidates.length} candidates in ${batches.length} batch(es) to fit the agent limit`);
   // Each candidate keeps its own coverage branch, so a failed batch still lists every candidate it held.
   const verified = await collectAdvisoryStage(api, "Verify", batches.flatMap((batch) => {
-    let judged: Promise<Array<AdvisoryVerified | Error>> | undefined;
+    let judged: Promise<Array<AdvisoryVerified | AdvisoryBranchGap>> | undefined;
     return batch.map((candidate, index) => ({
       id: candidate.candidateId, candidate,
-      run: async () => {
-        const result = (await (judged ??= verifyBatch(api, batch, verifierPrompt, options.verifierCategories)))[index]!;
-        if (result instanceof Error) throw result;
-        return result;
-      },
+      run: async () => (await (judged ??= verifyBatch(api, batch, verifierPrompt, options.verifierCategories)))[index]!,
     }));
   }), coverage);
   return { verified, rawCandidates, dropped, coverage };
@@ -159,7 +155,7 @@ async function verifyBatch(
   batch: readonly IdentifiedAdvisoryCandidate[],
   verifierPrompt: LensVerificationPipelineOptions["verifierPrompt"],
   categories?: readonly string[],
-): Promise<Array<AdvisoryVerified | Error>> {
+): Promise<Array<AdvisoryVerified | AdvisoryBranchGap>> {
   const location = primaryLocation(batch[0]!);
   const options = {
     phase: "Verify", label: `verify:${location.file.split("/").pop() ?? location.file}${batch.length > 1 ? ` +${batch.length - 1}` : ""}`,
@@ -188,8 +184,8 @@ async function verifyBatch(
     // A repeated ID passes the schema and leaves another unjudged. Neither candidate was verified,
     // so each fails its branch and the coverage reports it.
     const [verdict, ...repeated] = verdicts.get(candidate.candidateId) ?? [];
-    if (!verdict) return new Error("The batch verifier returned no verdict for this candidate.");
-    if (repeated.length > 0) return new Error(`The batch verifier returned ${repeated.length + 1} verdicts for this candidate.`);
+    if (!verdict) return new AdvisoryBranchGap("The batch verifier returned no verdict for this candidate.");
+    if (repeated.length > 0) return new AdvisoryBranchGap(`The batch verifier returned ${repeated.length + 1} verdicts for this candidate.`);
     return applyVerdict(candidate, verdict);
   });
 }

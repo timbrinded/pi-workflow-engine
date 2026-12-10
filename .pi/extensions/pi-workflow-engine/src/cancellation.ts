@@ -88,7 +88,8 @@ export async function raceWithAbort<T>(operation: () => Promise<T>, signal: Abor
   });
 }
 
-function safeInstanceOf<T>(value: unknown, constructor: abstract new (...args: never[]) => T): value is T {
+/** `instanceof` that treats a value whose prototype lookup throws (a hostile proxy) as no instance. */
+export function safeInstanceOf<T>(value: unknown, constructor: abstract new (...args: never[]) => T): value is T {
   try {
     return value instanceof constructor;
   } catch {

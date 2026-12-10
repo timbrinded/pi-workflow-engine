@@ -203,12 +203,14 @@ test("runAgent re-prompts a schema agent that skips final_answer once", async ()
     };
   };
 
-  const result = await runAgent(createRunContext({ createSession, perf, usage }), "hello", {
+  const rc = createRunContext({ createSession, perf, usage });
+  const result = await runAgent(rc, "hello", {
     label: "structured",
     schema: Type.Object({ ok: Type.Boolean() }),
   });
 
   assert.deepEqual(result, { ok: true });
+  assert.deepEqual(rc.diagnostics.snapshot().warnings, { schema_reprompt: 1 });
   assert.equal(promptCalls, 2);
   assert.deepEqual(restrictedTools, [["final_answer"], ["read", "final_answer"]]);
   assert.equal(perf.snapshot().aggregates.find((aggregate) => aggregate.name === "agent.structured_reprompt")?.total, 1);
@@ -244,7 +246,8 @@ test("runAgent throws a serialisable typed error after bounded schema repair exh
     }),
   });
 
-  const error = await runAgent(createRunContext({ createSession, perf, usage }), "hello", {
+  const rc = createRunContext({ createSession, perf, usage });
+  const error = await runAgent(rc, "hello", {
     label: "structured",
     schema: Type.Object({ ok: Type.Boolean() }),
   }).then(
@@ -253,6 +256,7 @@ test("runAgent throws a serialisable typed error after bounded schema repair exh
   );
 
   assert.ok(error instanceof WorkflowStructuredOutputError);
+  assert.deepEqual(rc.diagnostics.snapshot().warnings, { schema_reprompt: 2, schema_exhausted: 1 });
   assert.equal(error.code, STRUCTURED_OUTPUT_ERROR_CODE);
   assert.deepEqual(error.details, {
     agentLabel: "structured",

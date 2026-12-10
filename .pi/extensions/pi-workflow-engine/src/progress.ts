@@ -4,6 +4,7 @@ import type { WorkflowProgressEvent } from "./types.ts";
 import type { AgentRowStatus, WorkflowLaneItemStatus, WorkflowProgressSnapshot } from "./progress-types.ts";
 import type { WorkflowUsageSnapshot } from "./usage.ts";
 import { unknownErrorMessage } from "./unknown-error.ts";
+import { agentErrorCode, type AgentErrorCode } from "./error-codes.ts";
 import { statusTextFromCounts, type WorkflowStatusCounts } from "./ui/workflow-format.ts";
 import {
   renderBackgroundWorkflowLine,
@@ -21,6 +22,7 @@ interface AgentRow {
   toolUses: number;
   lastTool?: string;
   error?: string;
+  errorCode?: AgentErrorCode;
 }
 
 interface Phase {
@@ -176,6 +178,7 @@ export class ProgressTracker {
       this.transitionAgentStatus(row, "running");
       row.startedAt = Date.now();
       row.error = undefined;
+      row.errorCode = undefined;
       if (skip) this.skipHandlers.set(id, skip);
     }
     this.publish();
@@ -200,13 +203,14 @@ export class ProgressTracker {
     this.publish();
   }
 
-  agentFailed(id: number, error: unknown): void {
+  agentFailed(id: number, error: unknown, code: AgentErrorCode = agentErrorCode(error)): void {
     this.skipHandlers.delete(id);
     const row = this.rowsById.get(id);
     if (row) {
       this.transitionAgentStatus(row, "failed");
       row.doneAt = Date.now();
       row.error = unknownErrorMessage(error);
+      row.errorCode = code;
     }
     this.publish();
   }

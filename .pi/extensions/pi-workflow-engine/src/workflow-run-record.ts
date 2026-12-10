@@ -1,4 +1,6 @@
 import { validateWorkflowRunId } from "./journal.ts";
+import { AUTHORING_WARNING_KINDS, type AuthoringWarningKind } from "./authoring-warnings.ts";
+import { isAgentErrorCode } from "./error-codes.ts";
 import { isFiniteNumber, isRecord } from "./guards.ts";
 import {
   type ResolvedWorkflowRunOptions,
@@ -8,6 +10,15 @@ import {
   WORKFLOW_USAGE_LIMIT_DELAY_MIN_MS,
 } from "./options.ts";
 import type { WorkflowProgressSnapshot } from "./progress-types.ts";
+import {
+  RUN_WARNING_KINDS,
+  type AgentTiming,
+  type RunDiagnosticCounts,
+  type RunTimingSnapshot,
+  type RunWarningKind,
+  type ScriptErrorSite,
+} from "./run-diagnostics.ts";
+import type { RunHealthDiagnostics } from "./run-health.ts";
 import type { LoadedWorkflow, WorkflowSourceIdentity } from "./types.ts";
 import { truncateText } from "./text.ts";
 import { emptyWorkflowUsageTotals, isWorkflowUsageSnapshot, type WorkflowUsageSnapshot } from "./usage.ts";
@@ -33,6 +44,9 @@ const MAX_PERSISTED_PHASES = 200;
 const MAX_PERSISTED_SUMMARY_ENTRIES = 200;
 const MAX_PERSISTED_TEXT = 2_048;
 const MAX_PERSISTED_USAGE_AGENTS = 1_000;
+const MAX_PERSISTED_SLOWEST_AGENTS = 3;
+const MAX_PERSISTED_SCRIPT_ERRORS = 3;
+const MAX_PERSISTED_SITE_INDEXES = 3;
 const REDACTED = "[redacted]";
 
 export type WorkflowRunState = "queued" | "running" | "completed" | "failed" | "stopped" | "paused";
@@ -94,6 +108,36 @@ export interface WorkflowProviderUsageLimitPause {
 
 export type WorkflowRunPause = WorkflowProviderUsageLimitPause;
 
+/** Keys a persisted health record counts, in the order the run diagnostics define them. */
+const RUN_DIAGNOSTIC_COUNT_KEYS = [
+  "scriptErrors",
+  "nullSlots",
+  "undefinedSlots",
+  "refusedBudget",
+  "refusedLimit",
+  "classifierFailures",
+  "subWorkflowFailures",
+  "journaledCalls",
+  "unjournaledCalls",
+] as const satisfies readonly (keyof RunDiagnosticCounts)[];
+
+/**
+ * A settled run's diagnostics as its record keeps them: fixed-vocabulary counts and warnings, timing with
+ * agent labels, and where script errors were thrown. Never what a script error said, log lines or messages,
+ * which may quote a prompt. A record from a version with fewer counters lacks those keys.
+ */
+export interface WorkflowRunHealthRecord {
+  readonly counts: Readonly<Partial<RunDiagnosticCounts>>;
+  readonly warnings: Readonly<Partial<Record<RunWarningKind, number>>>;
+  /** Authoring warning counts by kind, without the label or line examples the transcript names. */
+  readonly authoring?: Readonly<Partial<Record<AuthoringWarningKind, number>>>;
+  readonly timing?: RunTimingSnapshot;
+  /** Slot positions and script lines only, so a delivery can quote each line from the run's sealed script. */
+  readonly scriptErrors?: readonly ScriptErrorSite[];
+  /** The run's own script line its failure escaped from. */
+  readonly failureLine?: number;
+}
+
 interface WorkflowRunRecordBase {
   readonly version: typeof WORKFLOW_RUN_RECORD_VERSION;
   readonly runId: string;
@@ -113,6 +157,8 @@ interface WorkflowRunRecordBase {
   readonly progress: WorkflowProgressSnapshot;
   readonly usage?: WorkflowUsageSnapshot;
   readonly background?: PersistedWorkflowBackground;
+  /** Set once the run settles; absent on records written before it existed. */
+  readonly health?: WorkflowRunHealthRecord;
 }
 
 export type WorkflowRunRecord = WorkflowRunRecordBase & (
@@ -123,11 +169,12 @@ export type WorkflowRunRecord = WorkflowRunRecordBase & (
   | { readonly state: "failed" | "stopped"; readonly startedAt: number; readonly endedAt: number; readonly usage: WorkflowUsageSnapshot; readonly result?: never; readonly message: string }
 );
 
+/** `health` is compacted to its record form: whatever transcript-only detail it carries is dropped. */
 export type WorkflowRunTransition =
   | { readonly state: "running"; readonly progress: WorkflowProgressSnapshot; readonly at?: number }
-  | { readonly state: "paused"; readonly progress: WorkflowProgressSnapshot; readonly message: string; readonly pause?: WorkflowRunPause; readonly at?: number }
-  | { readonly state: "completed"; readonly progress: WorkflowProgressSnapshot; readonly usage: WorkflowUsageSnapshot; readonly result: unknown; readonly at?: number }
-  | { readonly state: "failed" | "stopped"; readonly progress: WorkflowProgressSnapshot; readonly usage: WorkflowUsageSnapshot; readonly error: unknown; readonly at?: number };
+  | { readonly state: "paused"; readonly progress: WorkflowProgressSnapshot; readonly message: string; readonly pause?: WorkflowRunPause; readonly health?: RunHealthDiagnostics; readonly at?: number }
+  | { readonly state: "completed"; readonly progress: WorkflowProgressSnapshot; readonly usage: WorkflowUsageSnapshot; readonly result: unknown; readonly health?: RunHealthDiagnostics; readonly at?: number }
+  | { readonly state: "failed" | "stopped"; readonly progress: WorkflowProgressSnapshot; readonly usage: WorkflowUsageSnapshot; readonly error: unknown; readonly health?: RunHealthDiagnostics; readonly at?: number };
 
 export function createWorkflowRunRecord(input: {
   readonly runId: string;
@@ -198,6 +245,7 @@ export function transitionWorkflowRun(record: WorkflowRunRecord, transition: Wor
     progress,
     usage: progress.usage ?? record.usage,
     background: record.background,
+    health: "health" in transition && transition.health !== undefined ? compactRunHealth(transition.health) : record.health,
   };
 
   switch (transition.state) {
@@ -310,6 +358,8 @@ function compactWorkflowProgress(snapshot: WorkflowProgressSnapshot): WorkflowPr
         doneAt: agent.doneAt,
         toolUses: agent.toolUses,
         lastTool: agent.lastTool === undefined ? undefined : boundedText(agent.lastTool),
+        // The code, never the message: a fixed vocabulary that cannot quote a prompt.
+        errorCode: isAgentErrorCode(agent.errorCode) ? agent.errorCode : undefined,
       }));
       remainingAgents -= agents.length;
       return { title: boundedText(phase.title), agents };
@@ -356,6 +406,57 @@ function compactWorkflowUsage(snapshot: WorkflowUsageSnapshot): WorkflowUsageSna
       cost: { ...snapshot.totals.cost },
     },
     assistantMessages: snapshot.assistantMessages,
+  };
+}
+
+/** The record form of a run's diagnostics: known counts, warnings and authoring warnings, and timing with bounded labels. */
+function compactRunHealth(health: RunHealthDiagnostics): WorkflowRunHealthRecord {
+  const counts: Partial<Record<keyof RunDiagnosticCounts, number>> = {};
+  for (const key of RUN_DIAGNOSTIC_COUNT_KEYS) {
+    const count = health.counts[key];
+    if (isFiniteNumber(count)) counts[key] = count;
+  }
+  const warnings: Partial<Record<RunWarningKind, number>> = {};
+  for (const kind of RUN_WARNING_KINDS) {
+    const count = health.warnings[kind];
+    if (isFiniteNumber(count) && count > 0) warnings[kind] = count;
+  }
+  const authoring: Partial<Record<AuthoringWarningKind, number>> = {};
+  for (const kind of AUTHORING_WARNING_KINDS) {
+    const count = health.authoring?.[kind];
+    if (isFiniteNumber(count) && count > 0) authoring[kind] = count;
+  }
+  const { timing } = health;
+  const scriptErrors = (health.scriptErrors ?? []).slice(0, MAX_PERSISTED_SCRIPT_ERRORS).map(compactScriptErrorSite);
+  return {
+    counts,
+    warnings,
+    ...(Object.keys(authoring).length > 0 ? { authoring } : {}),
+    ...(scriptErrors.length > 0 ? { scriptErrors } : {}),
+    ...(isFiniteNumber(health.failureLine) ? { failureLine: health.failureLine } : {}),
+    timing: timing === undefined ? undefined : {
+      wallMs: timing.wallMs,
+      agentMs: timing.agentMs,
+      peakConcurrency: timing.peakConcurrency,
+      concurrencyCap: timing.concurrencyCap,
+      queueWaitP95Ms: timing.queueWaitP95Ms,
+      slowestAgents: timing.slowestAgents.slice(0, MAX_PERSISTED_SLOWEST_AGENTS).map((agent) => ({
+        label: boundedText(agent.label),
+        durationMs: agent.durationMs,
+      })),
+    },
+  };
+}
+
+/** A script error's site without what it said: an example's name, message and excerpt are dropped. */
+function compactScriptErrorSite(site: ScriptErrorSite): ScriptErrorSite {
+  return {
+    kind: site.kind,
+    indexes: site.indexes.slice(0, MAX_PERSISTED_SITE_INDEXES),
+    count: site.count,
+    ...(site.stage === undefined ? {} : { stage: site.stage }),
+    ...(site.workflow === undefined ? {} : { workflow: boundedText(site.workflow) }),
+    ...(site.line === undefined ? {} : { line: site.line }),
   };
 }
 
@@ -510,6 +611,7 @@ export function isWorkflowRunRecord(value: unknown): value is WorkflowRunRecord 
   if (value.message !== undefined && typeof value.message !== "string") return false;
   if (value.pause !== undefined && !isWorkflowRunPause(value.pause)) return false;
   if (value.background !== undefined && !isPersistedWorkflowBackground(value.background)) return false;
+  if (value.health !== undefined && !isWorkflowRunHealthRecord(value.health)) return false;
   switch (value.state) {
     case "queued":
       return value.endedAt === undefined && value.result === undefined && value.message === undefined && value.pause === undefined;
@@ -599,7 +701,58 @@ function isAgentSnapshot(value: unknown): boolean {
   if (value.startedAt !== undefined && !isFiniteNumber(value.startedAt)) return false;
   if (value.doneAt !== undefined && !isFiniteNumber(value.doneAt)) return false;
   if (value.lastTool !== undefined && typeof value.lastTool !== "string") return false;
+  if (value.errorCode !== undefined && !isAgentErrorCode(value.errorCode)) return false;
   return value.error === undefined || typeof value.error === "string";
+}
+
+/** Counts and warnings are plain numbers; keys a later version added are kept but never read. */
+function isWorkflowRunHealthRecord(value: unknown): value is WorkflowRunHealthRecord {
+  if (!isRecord(value) || !isNumberRecord(value.counts) || !isNumberRecord(value.warnings)) return false;
+  if (value.authoring !== undefined && !isNumberRecord(value.authoring)) return false;
+  if (value.scriptErrors !== undefined && !(Array.isArray(value.scriptErrors) && value.scriptErrors.every(isScriptErrorSite))) return false;
+  if (value.failureLine !== undefined && !isFiniteNumber(value.failureLine)) return false;
+  return value.timing === undefined || isRunTimingSnapshot(value.timing);
+}
+
+function isScriptErrorSite(value: unknown): value is ScriptErrorSite {
+  if (!isRecord(value) || (value.kind !== "parallel" && value.kind !== "pipeline")) return false;
+  if (!Array.isArray(value.indexes) || !value.indexes.every(isFiniteNumber) || !isFiniteNumber(value.count)) return false;
+  if (value.workflow !== undefined && typeof value.workflow !== "string") return false;
+  return [value.stage, value.line].every((field) => field === undefined || isFiniteNumber(field));
+}
+
+/**
+ * Drop what a later version may add to a record's open vocabularies, so its record still loads here: a row
+ * error code this version does not know (the row reads as failed, cause unknown) and a script error site it
+ * cannot read. Mutates a value freshly parsed from a record file, before it is validated.
+ */
+export function dropUnknownRunRecordVocabulary(value: unknown): void {
+  if (!isRecord(value)) return;
+  if (isRecord(value.progress) && Array.isArray(value.progress.phases)) {
+    for (const phase of value.progress.phases) {
+      if (!isRecord(phase) || !Array.isArray(phase.agents)) continue;
+      for (const agent of phase.agents) {
+        if (isRecord(agent) && agent.errorCode !== undefined && !isAgentErrorCode(agent.errorCode)) delete agent.errorCode;
+      }
+    }
+  }
+  if (isRecord(value.health) && Array.isArray(value.health.scriptErrors)) {
+    value.health.scriptErrors = value.health.scriptErrors.filter(isScriptErrorSite);
+  }
+}
+
+function isRunTimingSnapshot(value: unknown): value is RunTimingSnapshot {
+  if (!isRecord(value)) return false;
+  if (![value.wallMs, value.agentMs, value.peakConcurrency, value.concurrencyCap, value.queueWaitP95Ms].every(isFiniteNumber)) return false;
+  return Array.isArray(value.slowestAgents) && value.slowestAgents.every(isAgentTiming);
+}
+
+function isAgentTiming(value: unknown): value is AgentTiming {
+  return isRecord(value) && typeof value.label === "string" && isFiniteNumber(value.durationMs);
+}
+
+function isNumberRecord(value: unknown): boolean {
+  return isRecord(value) && Object.values(value).every(isFiniteNumber);
 }
 
 function isCounterSnapshot(value: unknown): boolean {

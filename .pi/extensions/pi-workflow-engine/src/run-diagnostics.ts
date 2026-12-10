@@ -1,0 +1,509 @@
+import { WorkflowAgentLimitError } from "./agent-limits.ts";
+import { AUTHORING_WARNING_FIXES, AUTHORING_WARNING_KINDS, type AuthoringWarningKind } from "./authoring-warnings.ts";
+import { WorkflowBudgetExceededError } from "./budget.ts";
+import { safeInstanceOf } from "./cancellation.ts";
+import type { FanOutCall, FanOutKind, FanOutReporter, SemaphoreStats } from "./concurrency.ts";
+import { agentErrorCode, workflowErrorCode } from "./error-codes.ts";
+import { percentile } from "./perf.ts";
+import { unknownErrorMessage } from "./unknown-error.ts";
+
+/**
+ * Engine warnings that otherwise live only in the 24-line log ring, on stderr, or in perf counters that
+ * are off by default. A fixed vocabulary, so a persisted count never carries free text.
+ */
+export const RUN_WARNING_KINDS = [
+  /** A schema agent ended its turn without `final_answer` and was re-prompted. */
+  "schema_reprompt",
+  /** A schema agent never called `final_answer` within its repair attempts. */
+  "schema_exhausted",
+  /** pi retried a failed provider turn inside a subagent session. */
+  "turn_retry",
+  /** The engine restarted a whole agent after a transient provider failure (`agentRetries`). */
+  "provider_retry",
+  /** pi auto-retry is disabled in the user's settings, so subagent turns are never retried. */
+  "auto_retry_disabled",
+  /**
+   * `classify()` found no classifier model with working credentials. A setup gap, not lost coverage: a workflow
+   * that probes for a classifier and falls back (the built-in duplicate merge) ran as designed.
+   */
+  "classifier_unavailable",
+  /** A call asked for replay but could not be journaled (invalid inputs or unverifiable context). */
+  "replay_disabled",
+  /** A journaled result was found but rejected, so the call ran live. */
+  "replay_invalidated",
+  /** A read-only call's live result could not be recorded, so a resume will run it again. */
+  "replay_unrecorded",
+  "journal_write_failed",
+  "worktree_cleanup_failed",
+  "record_write_failed",
+  "script_persist_failed",
+  "seal_failed",
+] as const;
+
+export type RunWarningKind = (typeof RUN_WARNING_KINDS)[number];
+
+export interface RunDiagnosticCounts {
+  /**
+   * Errors thrown by the script's own code, which no engine boundary attributed: inside `parallel`/`pipeline`,
+   * or escaping the run's script and failing the run.
+   */
+  readonly scriptErrors: number;
+  /** Default-mode fan-out slots that a recoverable failure (of any origin) turned into `null`. */
+  readonly nullSlots: number;
+  /** Fan-out thunks or pipeline items that resolved to `undefined`, usually a missing `return`. */
+  readonly undefinedSlots: number;
+  /**
+   * `agent()` and `classify()` calls the output budget refused, with or without a progress row: a call
+   * refused after it was queued also has a failed row with code `WORKFLOW_BUDGET_EXCEEDED`.
+   */
+  readonly refusedBudget: number;
+  /** Agents the live-agent limit refused; each also has a failed row with code `WORKFLOW_AGENT_LIMIT_EXCEEDED`. */
+  readonly refusedLimit: number;
+  /** `classify()` calls that failed for a reason other than the budget, an abort, or no classifier being configured. */
+  readonly classifierFailures: number;
+  /** `api.workflow()` calls that rejected for a reason other than an abort. */
+  readonly subWorkflowFailures: number;
+  /** Completed agent calls whose result this run's journal holds, so a resume from it replays them. */
+  readonly journaledCalls: number;
+  /**
+   * Completed agent calls a resume would run again: no `resume: "read-only"` or isolation policy, or a result
+   * that could not be recorded.
+   */
+  readonly unjournaledCalls: number;
+}
+
+/** 1-based position of a script error in the workflow's original source. */
+export interface ScriptErrorLocation {
+  readonly line: number;
+  /**
+   * 1-based, from the first mapped stack frame only. Engines disagree on columns (for a throw, bun names the
+   * call's `(` and node the `new`), so treat it as a hint; a syntax error has none.
+   */
+  readonly column?: number;
+}
+
+/** Maps an error thrown by a workflow's script code to its source position; undefined when no frame maps. */
+export type ScriptErrorLocator = (error: unknown) => ScriptErrorLocation | undefined;
+
+export interface DiagnosticsLog {
+  log(message: string): void;
+}
+
+/**
+ * Quotes a line of a workflow's own script as `at script line N: <text>`; undefined when it has no such line.
+ * `script` names the script in the excerpt, `child script` for a sub-workflow's.
+ */
+export type ScriptLineQuoter = (location: ScriptErrorLocation, script?: string) => string | undefined;
+
+/** Where a workflow scope reports its script's failures: its own (namespaced) log, its locator and its quoter. */
+export interface ScriptErrorOutput extends DiagnosticsLog {
+  readonly locate?: ScriptErrorLocator;
+  readonly quote?: ScriptLineQuoter;
+  /** The sub-workflow whose script this is, by name; absent for the run's own script. */
+  readonly workflow?: string;
+}
+
+/**
+ * Where script errors were thrown, without what they said: slot positions, a line number and a workflow name
+ * hold no prompt text, so a run record keeps them.
+ */
+export interface ScriptErrorSite {
+  readonly kind: FanOutKind;
+  /** The first few slot (or pipeline item) indexes that threw it, as the script sees them. */
+  readonly indexes: readonly number[];
+  /** How many slots threw it; more than `indexes` lists when it recurred. */
+  readonly count: number;
+  /** The 1-based pipeline stage that threw. */
+  readonly stage?: number;
+  /** The sub-workflow whose script threw it, by name; absent for the run's own script. */
+  readonly workflow?: string;
+  /** The line it was thrown on, in `workflow`'s script when that is set. */
+  readonly line?: number;
+}
+
+/** A script error kept for transcript text. Its message may quote script or prompt text, so only its site is persisted. */
+export interface ScriptErrorExample extends ScriptErrorSite {
+  /** The thrown value's `name`, e.g. `TypeError`, when it has one. */
+  readonly name?: string;
+  readonly message: string;
+  /** `at script line N: <text>` from the script the line belongs to, a nested child's included. */
+  readonly excerpt?: string;
+}
+
+export interface AgentTiming {
+  readonly label: string;
+  readonly durationMs: number;
+}
+
+export interface RunTimingSnapshot {
+  readonly wallMs: number;
+  /** Summed time agents held a concurrency slot. */
+  readonly agentMs: number;
+  readonly peakConcurrency: number;
+  readonly concurrencyCap: number;
+  /** 95th-percentile wait for a concurrency slot (agents and classifier calls); 0 before the first. */
+  readonly queueWaitP95Ms: number;
+  /** The slowest agents by slot time, slowest first. */
+  readonly slowestAgents: readonly AgentTiming[];
+}
+
+export interface RunDiagnosticsSnapshot {
+  readonly counts: RunDiagnosticCounts;
+  /** Non-zero warning counts only. */
+  readonly warnings: Readonly<Partial<Record<RunWarningKind, number>>>;
+  /** Non-zero authoring warning counts only. */
+  readonly authoring: Readonly<Partial<Record<AuthoringWarningKind, number>>>;
+  /** Up to three examples per authoring kind (label patterns or script lines), for transcript text only. */
+  readonly authoringExamples: Readonly<Partial<Record<AuthoringWarningKind, readonly string[]>>>;
+  /** The first few distinct script errors; a record keeps only their sites. */
+  readonly scriptErrors: readonly ScriptErrorExample[];
+  /**
+   * The run's own script line a failure escaped from: the throw, or the line that awaited the failing call.
+   * A record keeps it, so a delivery can quote the line from the run's sealed script.
+   */
+  readonly failureLine?: number;
+  readonly timing: RunTimingSnapshot;
+}
+
+export interface RunDiagnosticsOptions {
+  readonly semaphore: { stats(): SemaphoreStats };
+  /** Wall clock for run duration; defaults to `Date.now`. */
+  readonly now?: () => number;
+}
+
+const MAX_SCRIPT_ERROR_EXAMPLES = 3;
+/** Slot indexes a script error example names; its count covers the rest. */
+const MAX_SITE_INDEXES = 3;
+const MAX_SLOWEST_AGENTS = 3;
+const MAX_AUTHORING_EXAMPLES = 3;
+
+type MutableCounts = { -readonly [Key in keyof RunDiagnosticCounts]: RunDiagnosticCounts[Key] };
+
+interface AuthoringTally {
+  count: number;
+  /** Every distinct example, so each is logged once however often it recurs. */
+  readonly seen: Set<string>;
+  readonly examples: string[];
+}
+
+/** One fan-out's slots that threw the same error at the same stage. */
+interface ScriptErrorGroup {
+  readonly error: unknown;
+  readonly stage?: number;
+  readonly location?: ScriptErrorLocation;
+  readonly thrown: string;
+  readonly indexes: number[];
+}
+
+type KeptScriptError = Omit<ScriptErrorExample, "indexes" | "count"> & { readonly indexes: number[]; count: number };
+
+/**
+ * One run's failure attribution, counters and timing. It lives on the run context, so sub-workflows share
+ * it with their parent and two runs never mix.
+ *
+ * Every engine boundary that turns a failure into a row, a refusal or a log line marks the thrown error
+ * as reported. A `parallel`/`pipeline` slot that fails with an unmarked error therefore failed in the
+ * script's own code: the fan-out reporter logs and counts it as a script error instead of letting it
+ * vanish into a `null` slot.
+ */
+export class RunDiagnostics {
+  private readonly reported = new WeakSet<object>();
+  private readonly counts: MutableCounts = {
+    scriptErrors: 0,
+    nullSlots: 0,
+    undefinedSlots: 0,
+    refusedBudget: 0,
+    refusedLimit: 0,
+    classifierFailures: 0,
+    subWorkflowFailures: 0,
+    journaledCalls: 0,
+    unjournaledCalls: 0,
+  };
+  private readonly warnings = new Map<RunWarningKind, number>();
+  private readonly authoring = new Map<AuthoringWarningKind, AuthoringTally>();
+  private readonly scriptErrorExamples: KeptScriptError[] = [];
+  private failureLine: number | undefined;
+  private readonly loggedOnce = new Set<string>();
+  private slowestAgents: AgentTiming[] = [];
+  private agentMs = 0;
+  private readonly now: () => number;
+  private readonly startedAt: number;
+
+  constructor(private readonly options: RunDiagnosticsOptions) {
+    this.now = options.now ?? Date.now;
+    this.startedAt = this.now();
+  }
+
+  /** Mark an error an engine boundary already attributed. A thrown primitive cannot be marked and stays unreported. */
+  markReported(error: unknown): void {
+    if (isObjectLike(error)) this.reported.add(error);
+  }
+
+  isReported(error: unknown): boolean {
+    return isObjectLike(error) && this.reported.has(error);
+  }
+
+  warn(kind: RunWarningKind): void {
+    this.warnings.set(kind, (this.warnings.get(kind) ?? 0) + 1);
+  }
+
+  /**
+   * Count an authoring mistake at `example`, an agent's label pattern or a script line. Each distinct example
+   * is logged once, and only the first three of a kind are kept and logged, so a fan-out of differently
+   * labelled agents cannot flush the log ring; the count still covers every call. `distinct` counts an
+   * example once however often it recurs: a script's lint warning, when the script runs again as a sub-workflow.
+   */
+  recordAuthoringWarning(
+    kind: AuthoringWarningKind,
+    example: string,
+    out: DiagnosticsLog,
+    options: { readonly distinct?: boolean } = {},
+  ): void {
+    let tally = this.authoring.get(kind);
+    if (!tally) {
+      tally = { count: 0, seen: new Set(), examples: [] };
+      this.authoring.set(kind, tally);
+    }
+    const first = !tally.seen.has(example);
+    if (!first && options.distinct === true) return;
+    tally.count++;
+    if (!first) return;
+    tally.seen.add(example);
+    if (tally.examples.length >= MAX_AUTHORING_EXAMPLES) return;
+    tally.examples.push(example);
+    out.log(`authoring warning ${kind} (${example}): ${AUTHORING_WARNING_FIXES[kind]}`);
+  }
+
+  /**
+   * Count a call the output budget or live-agent limit refused and log the refusal once per run: once the
+   * budget is spent it refuses every later call, so a line per call would flush the log ring. False when
+   * the error is not a refusal.
+   */
+  recordRefusal(error: unknown, out: DiagnosticsLog): boolean {
+    if (safeInstanceOf(error, WorkflowBudgetExceededError)) {
+      this.counts.refusedBudget++;
+      this.logOnce(out, "refused:budget", `budget exhausted (spent ${error.spent} of ${error.total}); refusing further agents`);
+      return true;
+    }
+    if (safeInstanceOf(error, WorkflowAgentLimitError)) {
+      this.counts.refusedLimit++;
+      this.logOnce(out, "refused:limit", `agent limit of ${error.maxAgents} reached; refusing further agents`);
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * Count a failed `classify()` call; the first failure of each code is logged. No configured classifier is a
+   * warning instead: callers probe for one and fall back, so it is not lost coverage.
+   */
+  recordClassifierFailure(error: unknown, out: DiagnosticsLog): void {
+    // No configured classifier is the host's setup, not lost work: workflows probe for one and fall back.
+    if (workflowErrorCode(error) === "WORKFLOW_CLASSIFIER_UNAVAILABLE") this.warn("classifier_unavailable");
+    else this.counts.classifierFailures++;
+    this.logOnce(out, `classify:${agentErrorCode(error)}`, `classify failed: ${unknownErrorMessage(error)}`);
+  }
+
+  /**
+   * Count a rejected `api.workflow()` call. `out` is the calling scope's log; `locate` maps the child's own
+   * script, which `workflow` names.
+   */
+  recordSubWorkflowFailure(error: unknown, ref: string, out: ScriptErrorOutput): void {
+    this.counts.subWorkflowFailures++;
+    const line = `workflow ${ref} failed: ${describeThrown(error, locateSafely(out.locate, error), out.workflow)}`;
+    this.logOnce(out, `workflow:${line}`, line);
+  }
+
+  /**
+   * The run's own script let a non-fatal `error` escape, failing the run. An error no engine boundary
+   * reported is the script's own bug, so it counts as a script error. `location` is the line it escaped from.
+   */
+  recordRunFailure(error: unknown, location: ScriptErrorLocation | undefined): void {
+    if (location !== undefined) this.failureLine = location.line;
+    if (!this.isReported(error)) this.counts.scriptErrors++;
+  }
+
+  /** Open the reporter for one fan-out call of a workflow scope. */
+  openFanOut(call: FanOutCall, out: ScriptErrorOutput): FanOutReporter {
+    // Slots that threw the same error at the same stage share one log line, written when the fan-out settles.
+    const scriptErrors = new Map<string, ScriptErrorGroup>();
+    let undefinedSlots = 0;
+    return {
+      onRecoverableFailure: (error, slot) => {
+        if (!call.settled) this.counts.nullSlots++;
+        if (this.isReported(error)) return;
+        this.counts.scriptErrors++;
+        // A rethrow into an enclosing fan-out is the same script error, not a second one.
+        this.markReported(error);
+        const location = locateSafely(out.locate, error);
+        const thrown = describeThrown(error, location, out.workflow);
+        const key = `${slot.stage ?? 0}\0${thrown}`;
+        const group = scriptErrors.get(key);
+        if (group) group.indexes.push(slot.index);
+        else scriptErrors.set(key, { error, stage: slot.stage, location, thrown, indexes: [slot.index] });
+      },
+      onUndefinedResult: () => {
+        this.counts.undefinedSlots++;
+        undefinedSlots++;
+      },
+      settled: () => {
+        for (const group of scriptErrors.values()) {
+          const site = { kind: call.kind, indexes: group.indexes, count: group.indexes.length, stage: group.stage };
+          out.log(`${describeSlots(site)} threw ${group.thrown}`);
+          this.keepScriptErrorExample(group, call.kind, out);
+        }
+        if (undefinedSlots > 0) {
+          const unit = call.kind === "pipeline" ? "items" : "slots";
+          out.log(`${call.kind}: ${undefinedSlots} of ${call.size} ${unit} resolved to undefined; check for a missing return`);
+        }
+      },
+    };
+  }
+
+  /** Count a completed agent call by whether a resume from this run can replay it. */
+  recordCompletedCall(journaled: boolean): void {
+    if (journaled) this.counts.journaledCalls++;
+    else this.counts.unjournaledCalls++;
+  }
+
+  /** Time one agent held a concurrency slot. */
+  recordAgentTime(label: string, durationMs: number): void {
+    if (!Number.isFinite(durationMs)) return;
+    this.agentMs += durationMs;
+    this.slowestAgents = [...this.slowestAgents, { label, durationMs }]
+      .sort((a, b) => b.durationMs - a.durationMs)
+      .slice(0, MAX_SLOWEST_AGENTS);
+  }
+
+  snapshot(): RunDiagnosticsSnapshot {
+    const semaphore = this.options.semaphore.stats();
+    const queueWaits = [...semaphore.queueWaitsMs].sort((a, b) => a - b);
+    const warnings: Partial<Record<RunWarningKind, number>> = {};
+    for (const [kind, count] of this.warnings) warnings[kind] = count;
+    const authoring: Partial<Record<AuthoringWarningKind, number>> = {};
+    const authoringExamples: Partial<Record<AuthoringWarningKind, readonly string[]>> = {};
+    for (const kind of AUTHORING_WARNING_KINDS) {
+      const tally = this.authoring.get(kind);
+      if (!tally || tally.count === 0) continue;
+      authoring[kind] = tally.count;
+      authoringExamples[kind] = [...tally.examples];
+    }
+    return {
+      counts: { ...this.counts },
+      warnings,
+      authoring,
+      authoringExamples,
+      scriptErrors: this.scriptErrorExamples.map((example) => ({ ...example, indexes: [...example.indexes] })),
+      ...(this.failureLine === undefined ? {} : { failureLine: this.failureLine }),
+      timing: {
+        wallMs: Math.max(0, this.now() - this.startedAt),
+        agentMs: this.agentMs,
+        peakConcurrency: semaphore.peakActive,
+        concurrencyCap: semaphore.capacity,
+        queueWaitP95Ms: queueWaits.length > 0 ? percentile(queueWaits, 0.95) : 0,
+        slowestAgents: this.slowestAgents.map((agent) => ({ ...agent })),
+      },
+    };
+  }
+
+  /** Keep a fan-out's error group as an example, or add it to an earlier example of the same error and site. */
+  private keepScriptErrorExample(group: ScriptErrorGroup, kind: FanOutKind, out: ScriptErrorOutput): void {
+    const name = thrownName(group.error);
+    const message = unknownErrorMessage(group.error);
+    const line = group.location?.line;
+    const earlier = this.scriptErrorExamples.find((example) =>
+      example.kind === kind && example.stage === group.stage && example.workflow === out.workflow
+      && example.name === name && example.message === message && example.line === line
+    );
+    if (earlier) {
+      earlier.count += group.indexes.length;
+      earlier.indexes.push(...group.indexes.slice(0, MAX_SITE_INDEXES - earlier.indexes.length));
+      return;
+    }
+    if (this.scriptErrorExamples.length >= MAX_SCRIPT_ERROR_EXAMPLES) return;
+    const excerpt = group.location === undefined ? undefined : quoteSafely(out.quote, group.location, out.workflow);
+    this.scriptErrorExamples.push({
+      kind,
+      indexes: group.indexes.slice(0, MAX_SITE_INDEXES),
+      count: group.indexes.length,
+      ...(group.stage === undefined ? {} : { stage: group.stage }),
+      ...(out.workflow === undefined ? {} : { workflow: out.workflow }),
+      ...(line === undefined ? {} : { line }),
+      ...(name === undefined ? {} : { name }),
+      message,
+      ...(excerpt === undefined ? {} : { excerpt }),
+    });
+  }
+
+  private logOnce(out: DiagnosticsLog, key: string, message: string): void {
+    if (this.loggedOnce.has(key)) return;
+    this.loggedOnce.add(key);
+    out.log(message);
+  }
+}
+
+function isObjectLike(value: unknown): value is object {
+  return (typeof value === "object" && value !== null) || typeof value === "function";
+}
+
+/**
+ * `parallel slot 2`, `pipeline items 0, 3 stage 2` or `parallel slots 0, 1, 2 (+4 more)`: indexes as the script
+ * sees them, stages counted from 1, and a sub-workflow's site prefixed with its name.
+ */
+export function describeScriptErrorSite(site: Omit<ScriptErrorSite, "line">): string {
+  return site.workflow === undefined ? describeSlots(site) : `${site.workflow}: ${describeSlots(site)}`;
+}
+
+function describeSlots(site: Omit<ScriptErrorSite, "line" | "workflow">): string {
+  const many = site.count > 1;
+  const unit = site.kind === "parallel" ? (many ? "slots" : "slot") : (many ? "items" : "item");
+  const shown = site.indexes.slice(0, MAX_SITE_INDEXES);
+  const more = site.count - shown.length;
+  const stage = site.stage === undefined ? "" : ` stage ${site.stage}`;
+  return `${site.kind} ${unit} ${shown.join(", ")}${more > 0 ? ` (+${more} more)` : ""}${stage}`;
+}
+
+/** The script an excerpt or location names: `script`, or `child script` for a sub-workflow's. */
+export function scriptName(workflow: string | undefined): string {
+  return workflow === undefined ? "script" : `${workflow} script`;
+}
+
+/** `TypeError: message at script line 41`, when the workflow's locator maps the error to a line. */
+function describeThrown(error: unknown, location: ScriptErrorLocation | undefined, workflow?: string): string {
+  const name = thrownName(error);
+  const message = unknownErrorMessage(error);
+  const text = name === undefined ? message : message === "" ? name : `${name}: ${message}`;
+  return location === undefined ? text : `${text} at ${scriptName(workflow)} line ${location.line}`;
+}
+
+function thrownName(error: unknown): string | undefined {
+  if (!isObjectLike(error)) return undefined;
+  try {
+    const name: unknown = Reflect.get(error, "name");
+    return typeof name === "string" && name.length > 0 ? name : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function locateSafely(locate: ScriptErrorLocator | undefined, error: unknown): ScriptErrorLocation | undefined {
+  if (!locate) return undefined;
+  try {
+    return locate(error);
+  } catch {
+    return undefined;
+  }
+}
+
+function quoteSafely(
+  quote: ScriptLineQuoter | undefined,
+  location: ScriptErrorLocation,
+  workflow: string | undefined,
+): string | undefined {
+  if (!quote) return undefined;
+  try {
+    return quote(location, scriptName(workflow));
+  } catch {
+    return undefined;
+  }
+}

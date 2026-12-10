@@ -21,21 +21,53 @@ import { workflowResultSummary, type WorkflowResultEnvelope } from "./workflow-e
 /** Cap on the result JSON copied into the host agent's context; the run record keeps the full value. */
 const MAX_CONTEXT_RESULT_JSON_CHARS = 20_000;
 
-/** The host model only sees this text, never the envelope `details`, so it carries every result field. */
+/**
+ * The host model only sees this text, never the envelope `details`, so it carries every result field. The
+ * run's Health block comes first, so a degraded run never reads as a clean one.
+ */
 export function formatWorkflowResultForContext(envelope: WorkflowResultEnvelope): string {
   const details = formatWorkflowDetailLines(envelope);
-  return `## Workflow: ${envelope.name}\n\n${formatResultForContext(envelope.result)}${details.length > 0 ? `\n\n${details.join("\n")}` : ""}`;
+  return [
+    `## Workflow: ${envelope.name}`,
+    ...(envelope.health && envelope.health.length > 0 ? [envelope.health.join("\n")] : []),
+    formatResultForContext(envelope.result),
+    ...(details.length > 0 ? [details.join("\n")] : []),
+  ].join("\n\n");
 }
 
-/** Run id, run files, usage and perf lines appended for the host model. */
+/** Run id, run files, the next call for a degraded run, usage and perf lines appended for the host model. */
 function formatWorkflowDetailLines(envelope: WorkflowResultEnvelope): string[] {
   return [
     ...(envelope.runId
       ? [formatWorkflowRunLine({ runId: envelope.runId, resumedFromRunId: envelope.resumedFromRunId }), ...formatWorkflowRunFileLines(envelope.runId, envelope.scriptPersisted === true)]
       : []),
+    ...(envelope.recovery ?? []),
     formatWorkflowUsageLine(envelope.usage),
     envelope.perf ? formatPerfSummary(envelope.perf.aggregates) : undefined,
   ].filter((line): line is string => line !== undefined);
+}
+
+/** A failed run as the host model reads it: everything it needs to fix the script and resume. */
+export interface WorkflowFailureContext {
+  readonly name: string;
+  readonly message: string;
+  /** `at script line N: <text>`, the script line the failure escaped from; transcript text only. */
+  readonly excerpt?: string;
+  readonly health?: readonly string[];
+  readonly run?: { readonly runId: string; readonly resumedFromRunId?: string; readonly scriptPersisted: boolean };
+  readonly recovery?: readonly string[];
+}
+
+export function formatWorkflowFailureForContext(failure: WorkflowFailureContext): string {
+  const lines = [`Workflow ${failure.name} failed: ${failure.message}`];
+  if (failure.excerpt !== undefined) lines.push(failure.excerpt);
+  if (failure.health && failure.health.length > 0) lines.push("", ...failure.health);
+  const details = [
+    ...(failure.run ? [formatWorkflowRunLine(failure.run), ...formatWorkflowRunFileLines(failure.run.runId, failure.run.scriptPersisted)] : []),
+    ...(failure.recovery ?? []),
+  ];
+  if (details.length > 0) lines.push("", ...details);
+  return lines.join("\n");
 }
 
 /** The run id, naming the run a resume continues. */
@@ -45,17 +77,21 @@ export function formatWorkflowRunLine(run: { readonly runId: string; readonly re
 
 /**
  * Where the host model can read what the run did, relative to the workflow cwd: the record holding the full
- * result, the persisted script it can edit and rerun with `scriptPath`, and the replay journal of completed
- * agent results.
+ * result and each agent's status and error code, the persisted script it can edit and rerun with
+ * `scriptPath`, and the replay journal, which holds only the calls a resume can replay.
  */
 export function formatWorkflowRunFileLines(runId: string, scriptPersisted: boolean): string[] {
   return [
     `Record: ${join(WORKFLOW_RUNS_DIR, `${runId}${WORKFLOW_RUN_RECORD_SUFFIX}`)}`,
     ...(scriptPersisted ? [`Script: ${join(WORKFLOW_RUNS_DIR, workflowRunScriptFile(runId))}`] : []),
     `Journal: ${join(WORKFLOW_RUNS_DIR, `${runId}.jsonl`)}`,
-    "If the result is empty or unexpected, read the journal before diagnosing.",
+    WORKFLOW_DIAGNOSIS_GUIDANCE,
   ];
 }
+
+/** Read after the run files: where to look first, and what the journal does not hold. */
+export const WORKFLOW_DIAGNOSIS_GUIDANCE =
+  "To diagnose, read the Health lines first, then the Record for each agent's status and error code; the Journal only holds replayable results of resume: \"read-only\" and isolated calls.";
 
 /** A verified candidate as lens reviews retain it beside their report, reduced to the fields the host listing reads. */
 const VerifiedCandidateSchema = Type.Object({

@@ -435,7 +435,7 @@ export class WorkflowInspector {
       const labelWidth = Math.min(24, Math.max(...failed.map(({ agent, phase }) => visibleWidth(displayLabel(agent, phase)))));
       for (const { agent, phase } of failed.slice(0, MAX_OVERVIEW_FAILURES)) {
         // One line per failure; the Agents tab expands the full message.
-        const message = firstLine(agent.error ?? "error not retained");
+        const message = failureNote(agent, "error not retained");
         rows.push({ text: `${th.fg("error", `${GLYPH.failed} failed`)}  ${fit(displayLabel(agent, phase), labelWidth)}  ${th.fg("error", message)}` });
       }
       if (failed.length > MAX_OVERVIEW_FAILURES) {
@@ -518,6 +518,7 @@ export class WorkflowInspector {
   private agentDetails(agent: AgentRowSnapshot, phase: PhaseSnapshot, snapshot: WorkflowProgressSnapshot, width: number): Row[] {
     const th = this.theme;
     const fields: [string, string][] = [];
+    if (agent.errorCode) fields.push(["code", th.fg("error", agent.errorCode)]);
     if (agent.error) fields.push(["error", th.fg("error", agent.error)]);
     if (agent.status === "queued") fields.push(["status", th.fg("muted", "queued, waiting for a free agent slot")]);
     if (agent.status === "skipped") fields.push(["status", th.fg("warning", "skipped by the user; its result was dropped")]);
@@ -713,7 +714,7 @@ function agentGlyph(agent: AgentRowSnapshot, theme: Theme): string {
 }
 
 function agentNote(agent: AgentRowSnapshot, theme: Theme): string {
-  if (agent.status === "failed") return theme.fg("error", firstLine(agent.error ?? "failed"));
+  if (agent.status === "failed") return theme.fg("error", failureNote(agent, "failed"));
   if (agent.status === "skipped") return theme.fg("warning", "skipped");
   if (agent.status === "queued") return theme.fg("dim", "queued");
   if (agent.status === "running" && agent.lastTool) return theme.fg("dim", agent.lastTool);
@@ -780,6 +781,17 @@ function findingGroups(snapshot: WorkflowProgressSnapshot): FindingGroup[] {
 
 function agentKey(agent: AgentRowSnapshot): string {
   return `agent:${agent.id}`;
+}
+
+/**
+ * A failed row's error code, then its message's first line; a run record keeps only the code. The generic
+ * `error` code names no cause, so it is left out.
+ */
+function failureNote(agent: AgentRowSnapshot, fallback: string): string {
+  const code = agent.errorCode === "error" ? undefined : agent.errorCode;
+  const message = agent.error === undefined ? undefined : firstLine(agent.error);
+  if (code === undefined) return message ?? fallback;
+  return message === undefined ? code : `${code}: ${message}`;
 }
 
 function firstLine(text: string): string {

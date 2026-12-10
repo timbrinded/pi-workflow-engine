@@ -5,17 +5,29 @@ import type { WorkflowApi } from "./types.ts";
 
 export type AdvisoryStageCoverage = NonNullable<AdvisoryReport["coverage"]>[number];
 
+/**
+ * A branch that found its own work incomplete, such as a candidate a batch verifier left unjudged. Returned
+ * rather than thrown: the run reports a thrown error no engine call made as a bug in the workflow's script.
+ */
+export class AdvisoryBranchGap {
+  constructor(readonly reason: string) {}
+}
+
 /** Settled results are required here: a missing branch is not a negative finding. */
 export async function collectAdvisoryStage<T>(
   api: Pick<WorkflowApi, "parallel">,
   stage: string,
-  branches: { id: string; candidate?: AdvisoryCandidate; run(): Promise<T> }[],
+  branches: { id: string; candidate?: AdvisoryCandidate; run(): Promise<T | AdvisoryBranchGap> }[],
   coverage: AdvisoryStageCoverage[],
 ): Promise<T[]> {
   const results = await api.parallel(branches.map((branch) => branch.run), { settled: true });
-  const failures = results.flatMap((result, index) => result.ok ? [] : [{ branch: branches[index]!.id, reason: result.error.message, ...(branches[index]!.candidate ? { candidate: branches[index]!.candidate } : {}) }]);
+  const failures = results.flatMap((result, index) => {
+    const reason = !result.ok ? result.error.message : result.value instanceof AdvisoryBranchGap ? result.value.reason : undefined;
+    const branch = branches[index]!;
+    return reason === undefined ? [] : [{ branch: branch.id, reason, ...(branch.candidate ? { candidate: branch.candidate } : {}) }];
+  });
   coverage.push({ stage, expected: branches.length, completed: results.length - failures.length, failed: failures.length, failures });
-  return results.flatMap((result) => result.ok ? [result.value] : []);
+  return results.flatMap((result) => result.ok && !(result.value instanceof AdvisoryBranchGap) ? [result.value] : []);
 }
 
 export function identifyCandidates(candidates: readonly AdvisoryCandidate[], lens: string): IdentifiedAdvisoryCandidate[] {

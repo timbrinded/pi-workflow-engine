@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "bun:test";
 import type { ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
 import { visibleWidth, type Component } from "@earendil-works/pi-tui";
+import { WorkflowAgentTimeoutError } from "../.pi/extensions/pi-workflow-engine/src/agent-limits.ts";
 import { DEFAULT_LANE_ITEM_LIMIT, ProgressTracker } from "../.pi/extensions/pi-workflow-engine/src/progress.ts";
 import type { WorkflowProgressSnapshot } from "../.pi/extensions/pi-workflow-engine/src/progress-types.ts";
 import { createWorkflowUsageRecorder } from "../.pi/extensions/pi-workflow-engine/src/usage.ts";
@@ -260,4 +261,25 @@ test("ProgressTracker redraws once a second for elapsed time and stops when done
     globalThis.setInterval = originalSetInterval;
     globalThis.clearInterval = originalClearInterval;
   }
+});
+
+test("ProgressTracker keeps a failed row's engine code, never a thrown value's own name or code", () => {
+  const progress = new ProgressTracker(headlessContext(), "codes", "codes-run");
+  const timedOut = progress.agentQueued("Find", "timed-out");
+  progress.agentFailed(timedOut, new WorkflowAgentTimeoutError("timed-out", 1_000));
+  const foreign = progress.agentQueued("Find", "foreign");
+  progress.agentFailed(foreign, Object.assign(new Error("boom"), { name: "prompt text", code: "ENOENT" }));
+  const scripted = progress.agentQueued("Find", "scripted");
+  progress.agentFailed(scripted, new Error("bad prompt"), "script");
+  const retried = progress.agentQueued("Find", "retried");
+  progress.agentFailed(retried, new WorkflowAgentTimeoutError("retried", 1_000));
+  progress.agentStart(retried);
+
+  const rows = progress.snapshot().phases.flatMap((phase) => phase.agents);
+  assert.deepEqual(rows.map((row) => [row.label, row.errorCode]), [
+    ["timed-out", "WORKFLOW_AGENT_TIMEOUT"],
+    ["foreign", "error"],
+    ["scripted", "script"],
+    ["retried", undefined],
+  ]);
 });

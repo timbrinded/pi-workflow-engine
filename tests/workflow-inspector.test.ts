@@ -206,6 +206,44 @@ test("enter expands an agent with its full error, model and usage, and collapses
   assert.doesNotMatch(text(120), /model +anthropic\/claude-test/);
 });
 
+test("a failed row shows its engine error code beside its message, and alone when a run record kept only the code", () => {
+  const coded = completedReview({
+    phases: [
+      { title: "Find", agents: [agent(1, "find:timeout", "failed", { errorCode: "WORKFLOW_AGENT_TIMEOUT", error: "agent timed out" })] },
+      { title: "Verify", agents: [agent(2, "verify:db", "failed", { errorCode: "WORKFLOW_STRUCTURED_OUTPUT_NONCOMPLIANCE" })] },
+    ],
+  });
+  const { inspector, text } = createInspector(() => coded);
+  const overview = text(140);
+  assert.match(overview, /✗ failed +timeout +WORKFLOW_AGENT_TIMEOUT: agent timed out/);
+  assert.match(overview, /✗ failed +db +WORKFLOW_STRUCTURED_OUTPUT_NONCOMPLIANCE/);
+  assert.doesNotMatch(overview, /error not retained/);
+
+  inspector.handleInput("2");
+  assert.match(text(140), /› ✗ timeout .*WORKFLOW_AGENT_TIMEOUT: agent timed out/);
+  inspector.handleInput(KEY.enter);
+  assert.match(text(140), /code +WORKFLOW_AGENT_TIMEOUT/);
+});
+
+test("a failed row names a script bug or a stopped run in its row; the generic error code adds nothing", () => {
+  const coded = completedReview({
+    phases: [{
+      title: "Find",
+      agents: [
+        agent(1, "find:typo", "failed", { errorCode: "script", error: "agent() prompt must be a string" }),
+        agent(2, "find:cut", "failed", { errorCode: "stopped" }),
+        agent(3, "find:other", "failed", { errorCode: "error", error: "session boom" }),
+      ],
+    }],
+  });
+  const { text } = createInspector(() => coded);
+  const overview = text(140);
+  assert.match(overview, /✗ failed +typo +script: agent\(\) prompt must be a string/);
+  assert.match(overview, /✗ failed +cut +stopped/);
+  assert.match(overview, /✗ failed +other +session boom/);
+  assert.doesNotMatch(overview, /error: session boom/);
+});
+
 test("s skips the selected running agent on a second press, is offered only where it applies, and the row then reads as skipped", () => {
   const skips: number[] = [];
   let snapshot = liveReview();

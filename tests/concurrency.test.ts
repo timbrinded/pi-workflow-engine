@@ -2,7 +2,16 @@ import assert from "node:assert/strict";
 import { test } from "bun:test";
 import { WorkflowBudgetExceededError } from "../.pi/extensions/pi-workflow-engine/src/budget.ts";
 import { WorkflowAbortError } from "../.pi/extensions/pi-workflow-engine/src/cancellation.ts";
-import { bindParallel, bindPipeline, parallel, pipeline, Semaphore } from "../.pi/extensions/pi-workflow-engine/src/concurrency.ts";
+import {
+  bindParallel,
+  bindPipeline,
+  parallel,
+  pipeline,
+  Semaphore,
+  type FanOutCall,
+  type FanOutReporterFactory,
+} from "../.pi/extensions/pi-workflow-engine/src/concurrency.ts";
+import { unknownErrorMessage } from "../.pi/extensions/pi-workflow-engine/src/unknown-error.ts";
 import {
   STRUCTURED_OUTPUT_ERROR_CODE,
   WorkflowStructuredOutputError,
@@ -317,6 +326,7 @@ test("parallel settled mode retains budget exhaustion details", async () => {
       error: {
         name: "WorkflowBudgetExceededError",
         message: "Workflow token budget exhausted: spent 12 output tokens of 10.",
+        code: "WORKFLOW_BUDGET_EXCEEDED",
       },
     },
   ]);
@@ -540,4 +550,110 @@ test("Semaphore maintains capacity and FIFO through repeated cancellation interl
     assert.deepEqual(admitted, [...admitted].sort((a, b) => a - b));
     assert.equal(await semaphore.run(async () => 42), 42);
   }
+});
+
+function recordingReporter(): { readonly calls: FanOutCall[]; readonly events: string[]; readonly reportFanOut: FanOutReporterFactory } {
+  const calls: FanOutCall[] = [];
+  const events: string[] = [];
+  return {
+    calls,
+    events,
+    reportFanOut(call) {
+      calls.push(call);
+      return {
+        onRecoverableFailure(error, slot) {
+          events.push(`failed:${slot.kind}:${slot.index}:${slot.stage ?? "-"}:${unknownErrorMessage(error)}`);
+        },
+        onUndefinedResult(slot) {
+          events.push(`undefined:${slot.kind}:${slot.index}:${slot.stage ?? "-"}`);
+        },
+        settled() {
+          events.push("settled");
+        },
+      };
+    },
+  };
+}
+
+test("Semaphore records its peak concurrency and one queue-wait sample per acquired slot", async () => {
+  const semaphore = new Semaphore(2);
+  await Promise.all([0, 1, 2, 3].map(() => semaphore.run(() => delay(5))));
+  const controller = new AbortController();
+  controller.abort(new WorkflowAbortError("never queued"));
+  await assert.rejects(semaphore.run(async () => undefined, { signal: controller.signal }), /never queued/);
+
+  const stats = semaphore.stats();
+  assert.equal(stats.capacity, 2);
+  assert.equal(stats.peakActive, 2);
+  assert.equal(stats.queueWaitsMs.length, 4);
+  assert.equal(stats.queueWaitsMs.filter((waitMs) => waitMs >= 1).length, 2);
+});
+
+test("parallel reports failed and undefined slots to its fan-out reporter without changing them", async () => {
+  const { calls, events, reportFanOut } = recordingReporter();
+
+  const results = await parallel(
+    [async () => 1, async () => { throw new TypeError("boom"); }, async () => undefined],
+    { reportFanOut },
+  );
+
+  assert.deepEqual(results, [1, null, undefined]);
+  assert.deepEqual(calls, [{ kind: "parallel", size: 3, settled: false }]);
+  assert.equal(events.at(-1), "settled");
+  assert.deepEqual(events.slice(0, -1).sort(), ["failed:parallel:1:-:boom", "undefined:parallel:2:-"]);
+});
+
+test("settled parallel opens its reporter in settled mode and keeps its error entries", async () => {
+  const { calls, events, reportFanOut } = recordingReporter();
+  const bound = bindParallel({ reportFanOut });
+
+  const results = await bound([async () => { throw new TypeError("boom"); }], { settled: true });
+
+  assert.deepEqual(results, [{ ok: false, error: { name: "TypeError", message: "boom" } }]);
+  assert.deepEqual(calls, [{ kind: "parallel", size: 1, settled: true }]);
+  assert.deepEqual(events, ["failed:parallel:0:-:boom", "settled"]);
+});
+
+test("pipeline reports the failing item with the 1-based stage that threw", async () => {
+  const { calls, events, reportFanOut } = recordingReporter();
+
+  const results = await bindPipeline({ reportFanOut })(
+    [1, 2, 3],
+    async (prev) => prev,
+    async (prev, item) => {
+      if (item === 2) throw new TypeError("stage two");
+      return prev;
+    },
+    async (prev, item) => (item === 3 ? undefined : prev * 10),
+  );
+
+  assert.deepEqual(results, [10, null, undefined]);
+  assert.deepEqual(calls, [{ kind: "pipeline", size: 3, settled: false }]);
+  assert.equal(events.at(-1), "settled");
+  assert.deepEqual(events.slice(0, -1).sort(), ["failed:pipeline:1:2:stage two", "undefined:pipeline:2:3"]);
+});
+
+test("a throwing fan-out reporter never changes a fan-out's outcome", async () => {
+  const throwing: FanOutReporterFactory = () => ({
+    onRecoverableFailure() {
+      throw new Error("reporter failure");
+    },
+    onUndefinedResult() {
+      throw new Error("reporter failure");
+    },
+    settled() {
+      throw new Error("reporter failure");
+    },
+  });
+  const unopenable: FanOutReporterFactory = () => {
+    throw new Error("factory failure");
+  };
+  const thunks = [async () => 1, async () => { throw new TypeError("boom"); }, async () => undefined];
+
+  assert.deepEqual(await parallel(thunks, { reportFanOut: throwing }), [1, null, undefined]);
+  assert.deepEqual(await parallel(thunks, { reportFanOut: unopenable }), [1, null, undefined]);
+  assert.deepEqual(await bindPipeline({ reportFanOut: throwing })([1, 2], async (item) => {
+    if (item === 2) throw new TypeError("boom");
+    return item;
+  }), [1, null]);
 });

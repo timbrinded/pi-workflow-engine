@@ -10,7 +10,8 @@ import {
 } from "../.pi/extensions/pi-workflow-engine/src/classify.ts";
 import { createWorkflowUsageRecorder } from "../.pi/extensions/pi-workflow-engine/src/usage.ts";
 import type { CreateAgentSession, RunContext } from "../.pi/extensions/pi-workflow-engine/src/agent-runner.ts";
-import { createRunContext, createTextSession } from "./agent-runner-fixtures.ts";
+import { parallel, type FanOutReporterFactory } from "../.pi/extensions/pi-workflow-engine/src/concurrency.ts";
+import { createProgress, createRunContext, createTextSession } from "./agent-runner-fixtures.ts";
 
 type ClassifierRegistry = Pick<ModelRegistry, "find" | "classify" | "getAvailableOfType" | "getModelOfType">;
 type ClassifierModelRef = Parameters<ModelRegistry["classify"]>[0];
@@ -42,6 +43,7 @@ function classifierRun(input: {
   readonly budget?: number;
   readonly agentTimeoutMs?: number;
   readonly classify?: ClassifierRegistry["classify"];
+  readonly progress?: ReturnType<typeof createProgress>;
 } = {}): { rc: RunContext; usage: ReturnType<typeof createWorkflowUsageRecorder>; classified: ClassifierModelRef[]; lookups: () => number } {
   const classified: ClassifierModelRef[] = [];
   let lookups = 0;
@@ -61,7 +63,13 @@ function classifierRun(input: {
   const usage = createWorkflowUsageRecorder();
   const createSession: CreateAgentSession = async () => createTextSession();
   const rc: RunContext = {
-    ...createRunContext({ createSession, usage, budget: createBudget(input.budget ?? null, usage), agentTimeoutMs: input.agentTimeoutMs }),
+    ...createRunContext({
+      createSession,
+      usage,
+      budget: createBudget(input.budget ?? null, usage),
+      agentTimeoutMs: input.agentTimeoutMs,
+      progress: input.progress,
+    }),
     createSession,
     modelRegistry: registry,
     classifierRoutes: new Map(),
@@ -137,4 +145,52 @@ test("a run resolves each classifier route once, however many calls use it", asy
   assert.equal(run.classified.length, 3);
   // One lookup for the preference list and one for the default route.
   assert.equal(run.lookups(), 2);
+});
+
+test("classifier failures are attributed, counted, and logged once per code, so a fallback is not a script error", async () => {
+  const progress = createProgress();
+  const { rc } = classifierRun({ result: classifierResult({ stopReason: "error", errorMessage: "upstream 500" }), progress });
+  const reportFanOut: FanOutReporterFactory = (call) => rc.diagnostics.openFanOut(call, progress);
+
+  const results = await parallel([() => runClassifier(rc, CONTEXT), () => runClassifier(rc, CONTEXT)], { reportFanOut });
+
+  assert.deepEqual(results, [null, null]);
+  assert.deepEqual(progress.events.filter((event) => event.startsWith("log:")), [
+    "log:classify failed: classify:typesafe/jev-latest: classifier error: upstream 500",
+  ]);
+  const { counts } = rc.diagnostics.snapshot();
+  assert.equal(counts.classifierFailures, 2);
+  assert.equal(counts.nullSlots, 2);
+  assert.equal(counts.scriptErrors, 0);
+});
+
+test("a host with no classifier configured is a warning, not lost work, so probing for one never degrades a run", async () => {
+  const progress = createProgress();
+  const { rc } = classifierRun({ available: [], progress });
+  const reportFanOut: FanOutReporterFactory = (call) => rc.diagnostics.openFanOut(call, progress);
+
+  const results = await parallel([() => runClassifier(rc, CONTEXT), () => runClassifier(rc, CONTEXT)], { reportFanOut });
+
+  assert.deepEqual(results, [null, null]);
+  assert.deepEqual(progress.events.filter((event) => event.startsWith("log:")), [
+    "log:classify failed: No classifier model has working credentials. Configure one (for example TypeSafe Jev via OpenRouter) or pass { model: \"provider/id\" }.",
+  ]);
+  const { counts, warnings } = rc.diagnostics.snapshot();
+  assert.equal(counts.classifierFailures, 0);
+  assert.equal(counts.scriptErrors, 0);
+  assert.equal(warnings.classifier_unavailable, 2);
+});
+
+test("a classifier call the budget refused counts as a budget refusal", async () => {
+  const progress = createProgress();
+  const spent = classifierRun({ budget: 4, progress });
+  await runClassifier(spent.rc, CONTEXT);
+
+  const error = await runClassifier(spent.rc, CONTEXT).then(() => undefined, (failure: unknown) => failure);
+
+  assert.ok(error instanceof WorkflowBudgetExceededError);
+  assert.equal(spent.rc.diagnostics.isReported(error), true);
+  assert.equal(spent.rc.diagnostics.snapshot().counts.refusedBudget, 1);
+  assert.equal(spent.rc.diagnostics.snapshot().counts.classifierFailures, 0);
+  assert.ok(progress.events.includes("log:budget exhausted (spent 4 of 4); refusing further agents"));
 });
