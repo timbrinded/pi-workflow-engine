@@ -29,6 +29,14 @@ export interface WorkflowRunSealInput {
   readonly argsDigest?: string;
 }
 
+/** What a run record's seal covers when its source has `sourceFingerprint`: every check builds it here. */
+export function workflowRunSealInput(
+  record: { readonly runId: string; readonly argsDigest?: string },
+  sourceFingerprint: string,
+): WorkflowRunSealInput {
+  return { runId: record.runId, sourceFingerprint, argsDigest: record.argsDigest };
+}
+
 /** Marks the seal input that covers args; a run id never holds `:`, so no args-less input reads as one. */
 const ARGS_SEAL_INPUT_VERSION = "v2";
 

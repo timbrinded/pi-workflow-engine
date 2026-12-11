@@ -9,6 +9,7 @@ import {
   formatScriptLineExcerpt,
   locateScriptError,
   scriptSourceUrl,
+  scrubScriptSourceQuotes,
   sourcePosition,
   type CompiledScriptPosition,
 } from "./script-error-location.ts";
@@ -32,7 +33,10 @@ import { parseWorkflowMeta } from "./workflow-module.ts";
  */
 
 export class InlineWorkflowCompileError extends Error {
-  /** Where in the script compilation failed, when known; the message names the line too, never its text. */
+  /**
+   * Where in the script compilation failed, when known. The message names the line too, never its text: a parser
+   * message that quotes a literal from it loses the literal.
+   */
   readonly scriptLocation?: ScriptErrorLocation;
 
   constructor(message: string, scriptLocation?: ScriptErrorLocation) {
@@ -350,7 +354,7 @@ function compileExecutor(
   try {
     return { executor: new AsyncFunction("api", "Type", body), position };
   } catch (error) {
-    const message = unknownErrorMessage(error);
+    const message = scrubScriptSourceQuotes(unknownErrorMessage(error));
     const location = parseSyntaxError(body, position)?.location;
     throw location === undefined
       ? new InlineWorkflowCompileError(`inline workflow default export did not compile: ${message}`)
@@ -392,7 +396,7 @@ function parseSyntaxError(
     new Script(`(async function anonymous(api,Type\n) {\n${body}\n})`, { filename: position.url });
   } catch (error) {
     const location = locateScriptError(error, position);
-    return location === undefined ? undefined : { location: { line: location.line }, message: unknownErrorMessage(error) };
+    return location === undefined ? undefined : { location: { line: location.line }, message: scrubScriptSourceQuotes(unknownErrorMessage(error)) };
   }
   return undefined;
 }

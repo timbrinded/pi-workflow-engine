@@ -1,19 +1,28 @@
+import { join } from "node:path";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { retainedRunRecoveryLines, retainedRunSummary } from "./background-workflows.ts";
-import { validateWorkflowRunId } from "./journal.ts";
+import {
+  readQuotableRunScript,
+  recordScriptExcerpts,
+  retainedRunRecoveryLines,
+  retainedRunSummary,
+  runScriptProvenance,
+  type RecordScriptExcerpts,
+  type RunScriptProvenance,
+} from "./background-workflows.ts";
+import { validateWorkflowRunId, WORKFLOW_RUNS_DIR } from "./journal.ts";
 import type { WorkflowProgressSnapshot } from "./progress-types.ts";
 import { AUTHORING_WARNING_LOG_PREFIX, RUN_ID_LOG_PREFIX } from "./run-diagnostics.ts";
-import { formatRunHealth, resumeReplay } from "./run-health.ts";
+import { agentRowParts, formatRunHealth, resumeReplay } from "./run-health.ts";
 import { sessionWorkflowRunIds } from "./session-workflow-runs.ts";
 import { truncateText } from "./text.ts";
-import { agentIdleMs, countAgents, formatDuration, formatIdle, formatWaiting } from "./ui/workflow-format.ts";
+import { agentIdleMs, countAgents, formatDuration, formatIdle, formatWaiting, workflowRunPhase } from "./ui/workflow-format.ts";
 import { unknownErrorMessage } from "./unknown-error.ts";
 import { formatWorkflowUsageLine } from "./usage.ts";
 import { workflowResultSummary, type WorkflowRunReport } from "./workflow-execution.ts";
 import type { ActiveWorkflowInspection, LiveWorkflowRuns } from "./workflow-inspections.ts";
 import { formatResultForContext, formatWorkflowRunFileLines } from "./workflow-result-context.ts";
 import { formatWorkflowRunDuration, supersedingRuns, workflowRunDisplayName } from "./workflow-run-history.ts";
-import type { WorkflowRunRecord, WorkflowRunState } from "./workflow-run-record.ts";
+import { workflowRunScriptFile, type WorkflowRunRecord, type WorkflowRunState } from "./workflow-run-record.ts";
 import { ProjectWorkflowRunStore, type WorkflowRunStore } from "./workflow-run-store.ts";
 
 export const WORKFLOW_RUNS_WAIT_DEFAULT_MS = 60_000;
@@ -54,7 +63,7 @@ export interface WorkflowRunsToolDependencies {
   /** Stops a background run this session started, resolving with its stopped record; rejects for any other run. */
   readonly stop: (ctx: ExtensionContext, runId: string) => Promise<WorkflowRunRecord>;
   /**
-   * The host just read this settled background run's result in a digest, so its pending delivery lands silently
+   * The host just read this settled background run's outcome in a digest, so its pending delivery lands silently
    * instead of waking the agent to read it again.
    */
   readonly observe?: (ctx: ExtensionContext, runId: string) => void;
@@ -118,11 +127,12 @@ class WorkflowRunsView {
       .filter((record) => !activeIds.has(record.runId))
       .sort((left, right) => right.createdAt - left.createdAt)
       .slice(0, RECENT_RUN_LIMIT);
+    const resumable = await Promise.all(recent.map((record) => this.resumable(record, resumedAs.get(record.runId))));
     return runsResult("list", [
       active.length === 0 ? "Active in this session: none" : `Active in this session (${active.length}):`,
       ...active.map((run) => `- ${formatActiveRunLine(run, now)}`),
       recent.length === 0 ? "Recent runs in this project: none" : `Recent runs in this project (newest first, up to ${RECENT_RUN_LIMIT}):`,
-      ...recent.map((record) => `- ${formatRetainedRunLine(record, this.resumable(record, resumedAs.get(record.runId)), now)}`),
+      ...recent.map((record, index) => `- ${formatRetainedRunLine(record, resumable[index] ?? "no", now)}`),
     ]);
   }
 
@@ -182,7 +192,7 @@ class WorkflowRunsView {
     }
     return runsResult(
       "stop",
-      [`Stopped workflow run ${runId}.`, "", ...formatRetainedRunStatus(record, { now: this.now(), recovery: this.recoveryLines(record) })],
+      [`Stopped workflow run ${runId}.`, "", ...formatRetainedRunStatus(record, { now: this.now(), recovery: await this.recoveryLines(record) })],
       { runId, state: record.state },
     );
   }
@@ -199,12 +209,23 @@ class WorkflowRunsView {
     if (!record) return notFound(action, runId);
     const resumedAs = supersedingRuns(records).get(runId);
     const result = this.sessionResult(record);
-    // The host now holds the result, so the run's delivery, still to come after this turn, need not wake it again.
-    if (result !== undefined && record.background?.delivery.state === "pending") this.dependencies.observe?.(this.ctx, runId);
-    const recovery = resumedAs === undefined ? this.recoveryLines(record) : [`Resumed as: ${resumedAs}; check that run instead.`];
+    // The host now holds the settled run's outcome, so its delivery, still to come after this turn, need not
+    // wake it again. Only a run this session started has a delivery here.
+    if (
+      record.state !== "queued" && record.state !== "running"
+      && record.background?.delivery.state === "pending"
+      && this.sessionRuns().has(runId)
+    ) {
+      this.dependencies.observe?.(this.ctx, runId);
+    }
+    const recovery = resumedAs === undefined ? await this.recoveryLines(record) : [`Resumed as: ${resumedAs}; check that run instead.`];
+    // The record keeps script line numbers only; a run that just settled here has the transcript's own quotes.
+    const excerpts = report === undefined
+      ? recordScriptExcerpts(record, await readQuotableRunScript(this.ctx.cwd, record))
+      : { failure: report.excerpt ?? recordScriptExcerpts(record, undefined).failure };
     return runsResult(
       action,
-      [...header, ...formatRetainedRunStatus(record, { now: this.now(), report, result, recovery })],
+      [...header, ...formatRetainedRunStatus(record, { now: this.now(), report, result, recovery, excerpts })],
       { runId, state: record.state },
     );
   }
@@ -225,27 +246,56 @@ class WorkflowRunsView {
 
   /**
    * The call that resumes a retained run, as this session can make it. A chained run's resume passes the same
-   * `inputFromRun`, which takes only runs whose results this session received, so elsewhere it names none.
+   * `inputFromRun`, which takes only runs whose results this session received, so elsewhere it names none. An
+   * inline run's call runs its persisted script, so a run this pi install did not record names none either: a
+   * repository can ship a record and script of its own (see {@link runScriptProvenance}).
    */
-  private recoveryLines(record: WorkflowRunRecord): string[] {
+  private async recoveryLines(record: WorkflowRunRecord): Promise<string[]> {
     const lines = retainedRunRecoveryLines(record);
+    if (lines.length === 0) return lines;
+    const provenance = await this.scriptProvenance(record);
+    if (provenance === "foreign") {
+      const script = join(WORKFLOW_RUNS_DIR, workflowRunScriptFile(record.runId));
+      return [
+        `Next: none: run ${record.runId} was not recorded by this pi install, so its script ${script} may have come with the repository; read it, and ask the user, before running anything from it.`,
+      ];
+    }
     const missing = (record.chainedFrom ?? []).filter((runId) => !this.sessionRuns().has(runId));
-    if (lines.length === 0 || missing.length === 0) return lines;
-    return [
-      `Next: none from this session: a resume passes inputFromRun ${missing.join(", ")} again, which takes only runs whose results reached the session; resume it from the session that started it.`,
-    ];
+    if (missing.length > 0) {
+      return [
+        `Next: none from this session: a resume passes inputFromRun ${missing.join(", ")} again, which takes only runs whose results reached the session; resume it from the session that started it.`,
+      ];
+    }
+    if (provenance === "edited") {
+      return ["Its persisted script does not match the run as this pi install sealed it, so the call below runs the file as it is now.", ...lines];
+    }
+    return provenance === "unsealed"
+      ? ["This pi install holds no seal for its persisted script, or the file is gone, so the call below runs the file as it is now, if it exists.", ...lines]
+      : lines;
   }
 
   /**
    * `yes`, `yes, with resumeTrust`, `no`, `no (nothing journaled)` when its recovery call runs the workflow again,
-   * or why a chained run resumes only from the session that started it.
+   * `no (not recorded by this install)` for an inline run whose script this install never sealed, or why a
+   * chained run resumes only from the session that started it.
    */
-  private resumable(record: WorkflowRunRecord, resumedAs: string | undefined): string {
+  private async resumable(record: WorkflowRunRecord, resumedAs: string | undefined): Promise<string> {
     if (resumedAs !== undefined || retainedRunRecoveryLines(record).length === 0) return "no";
+    if (await this.scriptProvenance(record) === "foreign") return "no (not recorded by this install)";
     const replay = resumeReplay(record.health?.counts);
     if (replay === "none") return "no (nothing journaled)";
     if (!(record.chainedFrom ?? []).every((runId) => this.sessionRuns().has(runId))) return "only from the session that started it";
     return replay === "trusted" ? "yes, with resumeTrust" : "yes";
+  }
+
+  /**
+   * How this install stands to the persisted script an inline run's recovery call runs. A run whose result or
+   * receipt reached this session is its own even when its seal could not be written or its script is gone:
+   * `unsealed`, not `foreign`.
+   */
+  private async scriptProvenance(record: WorkflowRunRecord): Promise<RunScriptProvenance | "unsealed" | undefined> {
+    const provenance = await runScriptProvenance(this.ctx.cwd, record);
+    return provenance === "foreign" && this.sessionRuns().has(record.runId) ? "unsealed" : provenance;
   }
 
   /** Runs this session received a result, receipt or delivery for; read once per call, and only when needed. */
@@ -291,16 +341,6 @@ async function waitForRun(
   }
 }
 
-/**
- * The phase a run is in: the newest phase an agent was queued in, unless the script named a later one with
- * `api.phase()`. A script that only passes `phase` to `agent()` never moves `currentPhase` off its first phase.
- */
-export function workflowRunPhase(snapshot: WorkflowProgressSnapshot): string {
-  const named = snapshot.phases.findIndex((phase) => phase.title === snapshot.currentPhase);
-  const newest = snapshot.phases.findLastIndex((phase) => phase.agents.length > 0);
-  return newest > named ? snapshot.phases[newest]?.title ?? snapshot.currentPhase : snapshot.currentPhase;
-}
-
 /** `<runId> <name> · running in the background · phase Verify · 12/20 agents · 1 failed · 3m 2s`. */
 export function formatActiveRunLine(run: ActiveWorkflowInspection, now = Date.now()): string {
   const snapshot = run.snapshot();
@@ -308,7 +348,7 @@ export function formatActiveRunLine(run: ActiveWorkflowInspection, now = Date.no
     `${run.runId} ${run.name}`,
     `running ${run.background ? "in the background" : "synchronously"}`,
     `phase ${workflowRunPhase(snapshot)}`,
-    ...agentParts(snapshot),
+    ...agentRowParts(snapshot),
     formatDuration(now - snapshot.startedAt),
   ].join(" · ");
 }
@@ -333,15 +373,10 @@ function formatRetainedRunLine(record: WorkflowRunRecord, resumable: string, now
     `${record.runId} ${workflowRunDisplayName(record)}`,
     record.state,
     `phase ${workflowRunPhase(record.progress)}`,
-    ...agentParts(record.progress),
+    ...agentRowParts(record.progress),
     formatWorkflowRunDuration(record, now),
     `resumable ${resumable}`,
   ].join(" · ");
-}
-
-function agentParts(snapshot: WorkflowProgressSnapshot): string[] {
-  const counts = countAgents(snapshot.phases);
-  return [`${counts.done}/${counts.total} agents`, `${counts.failed} failed`];
 }
 
 /** A live run's digest: its Health block so far, phase, running agents with their elapsed time, and recent log. */
@@ -410,6 +445,8 @@ interface RetainedRunStatus {
   readonly result?: string;
   /** The call that resumes the run, or where its resume went. */
   readonly recovery: readonly string[];
+  /** Quotes for the record's script lines, from the run's sealed script, and a failed run's fatal line. */
+  readonly excerpts?: RecordScriptExcerpts;
 }
 
 /**
@@ -424,10 +461,10 @@ function formatRetainedRunStatus(record: WorkflowRunRecord, status: RetainedRunS
     `Run ${record.runId}: ${workflowRunDisplayName(record)}${resumedFrom === undefined ? "" : ` (resumed from ${resumedFrom})`}`,
     `State: ${record.state} · phase ${workflowRunPhase(record.progress)} · ${formatWorkflowRunDuration(record, status.now)}`,
     ...(inFlight ? ["It is not running in this session: another pi session may own it, or the process that ran it ended."] : []),
-    ...(status.report?.health ?? formatRunHealth(record.progress, record.health, { audience: "record" })),
+    ...(status.report?.health ?? formatRunHealth(record.progress, record.health, { audience: "record", quote: status.excerpts?.quote })),
     ...(inFlight ? [] : [`Outcome: ${retainedRunSummary(record)}`]),
+    ...(record.state === "failed" && status.excerpts?.failure !== undefined ? [status.excerpts.failure] : []),
     ...(status.result === undefined ? [] : ["", status.result]),
-    ...(record.state === "failed" && status.report?.excerpt !== undefined ? [status.report.excerpt] : []),
     "",
     ...formatWorkflowRunFileLines(record.runId, record.scriptFile !== undefined),
     ...status.recovery,

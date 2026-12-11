@@ -18,6 +18,7 @@ import {
 import {
   DurableWorkflowRun,
   ProjectWorkflowRunStore,
+  readSealedWorkflowRunScript,
   workflowRunRecordPath,
   workflowRunScriptPath,
   type WorkflowRunStore,
@@ -958,6 +959,29 @@ test("an inline run persists its script beside the record, and pruning the recor
 
     await store.prune(0);
     await assert.rejects(() => stat(workflowRunScriptPath(cwd, "inline-script-run")));
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test("an inline run's persisted script is read only under this install's seal, and only while it still matches", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "pi-workflow-sealed-script-"));
+  try {
+    const source = 'export const meta = { name: "sealed-read", description: "" };\nexport default async function run() { return "ok"; }\n';
+    await runWorkflow(fakeContext(cwd), compileInlineWorkflow(source), "", { runId: "sealed-read-run" });
+    const record = await new ProjectWorkflowRunStore(cwd).load("sealed-read-run");
+    if (record?.workflow.sourceFingerprint === undefined) throw new Error("expected a sealed inline run record");
+    const path = workflowRunScriptPath(cwd, "sealed-read-run");
+
+    assert.deepEqual(await readSealedWorkflowRunScript(cwd, record), { kind: "sealed", source, fingerprint: record.workflow.sourceFingerprint });
+    // A record without this install's seal is refused before its script is read, even when the script is gone.
+    await rm(path);
+    assert.deepEqual(await readSealedWorkflowRunScript(cwd, { ...record, scriptSeal: undefined }), { kind: "unsealed" });
+    assert.deepEqual(await readSealedWorkflowRunScript(cwd, { ...record, scriptSeal: "0".repeat(64) }), { kind: "unsealed" });
+    assert.deepEqual(await readSealedWorkflowRunScript(cwd, { ...record, argsDigest: "d".repeat(64) }), { kind: "unsealed" }, "the seal covers the args digest too");
+    assert.equal((await readSealedWorkflowRunScript(cwd, record)).kind, "unavailable");
+    await writeFile(path, source.replace('"ok"', '"edited"'));
+    assert.deepEqual(await readSealedWorkflowRunScript(cwd, record), { kind: "changed" });
   } finally {
     await rm(cwd, { recursive: true, force: true });
   }

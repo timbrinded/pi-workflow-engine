@@ -134,7 +134,8 @@ export async function runResolvedWorkflow(
   });
   const perf = resolvedOptions.perfRecorder ?? createPerfRecorder(resolvedOptions.perf);
   const usage = createWorkflowUsageRecorder((snapshot) => progress.updateUsage(snapshot));
-  const budget = createBudget(resolvedOptions.budget, usage);
+  const turnPool = resolvedOptions.turnPool;
+  const budget = createBudget(resolvedOptions.budget, usage, turnPool);
   const journalPath = workflowJournalPath(ctx.cwd, runId);
   const resumePath = resolvedOptions.resumeFromRunId ? workflowJournalPath(ctx.cwd, resolvedOptions.resumeFromRunId) : undefined;
   const runStore = new ProjectWorkflowRunStore(ctx.cwd);
@@ -175,6 +176,10 @@ export async function runResolvedWorkflow(
   const runAbortController = new AbortController();
   const unlinkContextAbortSignal = linkAbortSignal(ctx.signal, runAbortController);
   const unlinkOptionAbortSignal = linkAbortSignal(resolvedOptions.signal, runAbortController);
+  // From here agents may spend, so the turn pool counts this run's live spend beside every other run's until the
+  // run settles its share below, once, whatever its outcome. The workflow returns only after the calls it left
+  // running were aborted and drained, so the share settles with the spend the run's record keeps.
+  const poolShare = turnPool?.attach(() => usage.liveOutput());
   const workflowOutcome = await captureOutcome(async () => {
     await notifyLifecycleObserver(progress, "progress source callback", () => resolvedOptions.onProgressSource?.(progressSource));
     if (resolvedOptions.inspect && ctx.hasUI && ctx.mode === "tui") {
@@ -229,8 +234,7 @@ export async function runResolvedWorkflow(
       agentRetries: resolvedOptions.agentRetries,
       // A background run pauses on a usage window and can resume itself; a synchronous one stops admitting agents
       // and reports it, since a resume in the background would lose the host's MCP tools.
-      pauseOnProviderUsageLimit: resolvedOptions.background !== undefined,
-      usageLimitBreaker: resolvedOptions.background === undefined ? new UsageLimitBreaker() : undefined,
+      usageLimit: resolvedOptions.background === undefined ? { kind: "breaker", breaker: new UsageLimitBreaker() } : { kind: "pause" },
       providerCooldowns: dependencies.providerCooldowns ?? processProviderCooldowns,
       resumeEditedWorkflow: resolvedOptions.resumeEditedWorkflow,
       resuming: resumePath !== undefined,
@@ -261,6 +265,7 @@ export async function runResolvedWorkflow(
       }),
     );
   });
+  poolShare?.settle();
 
   const workspaceFingerprintAtEnd = await captureEndOfRunFingerprint(ctx.cwd, diagnostics);
   const finalizationOutcome = await captureOutcome(() =>

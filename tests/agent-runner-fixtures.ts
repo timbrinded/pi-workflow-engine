@@ -32,7 +32,6 @@ import {
 } from "../.pi/extensions/pi-workflow-engine/src/model-profiles.ts";
 import { PerfRecorder, type PerfSink } from "../.pi/extensions/pi-workflow-engine/src/perf.ts";
 import type { ProviderCooldowns } from "../.pi/extensions/pi-workflow-engine/src/provider-cooldown.ts";
-import type { UsageLimitBreaker } from "../.pi/extensions/pi-workflow-engine/src/provider-usage-limit.ts";
 import { createWorkflowUsageRecorder } from "../.pi/extensions/pi-workflow-engine/src/usage.ts";
 import { createBudget, type WorkflowBudget } from "../.pi/extensions/pi-workflow-engine/src/budget.ts";
 import { RunDiagnostics } from "../.pi/extensions/pi-workflow-engine/src/run-diagnostics.ts";
@@ -183,8 +182,7 @@ export function createRunContext(input: {
   readonly agentLimiter?: WorkflowAgentLimiter;
   readonly agentTimeoutMs?: number;
   readonly agentRetries?: number;
-  readonly pauseOnProviderUsageLimit?: boolean;
-  readonly usageLimitBreaker?: UsageLimitBreaker;
+  readonly usageLimit?: RunContext["usageLimit"];
   readonly providerCooldowns?: ProviderCooldowns;
   readonly retryScheduler?: AgentRetryScheduler;
   readonly modelProfiles?: ResolvedWorkflowModelProfiles;
@@ -203,8 +201,7 @@ export function createRunContext(input: {
     agentLimiter: input.agentLimiter ?? new WorkflowAgentLimiter(DEFAULT_WORKFLOW_MAX_AGENTS),
     agentTimeoutMs: input.agentTimeoutMs ?? DEFAULT_WORKFLOW_AGENT_TIMEOUT_MS,
     agentRetries: input.agentRetries ?? DEFAULT_WORKFLOW_AGENT_RETRIES,
-    pauseOnProviderUsageLimit: input.pauseOnProviderUsageLimit ?? false,
-    usageLimitBreaker: input.usageLimitBreaker,
+    usageLimit: input.usageLimit,
     providerCooldowns: input.providerCooldowns,
     resumeEditedWorkflow: input.resumeEditedWorkflow,
     resuming: input.resuming,

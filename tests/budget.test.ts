@@ -5,6 +5,8 @@ import {
   budgetHeadroom,
   createBudget,
   createChildBudget,
+  createSharedBudgetPool,
+  isSharedBudgetPoolId,
   WorkflowBudgetExceededError,
 } from "../.pi/extensions/pi-workflow-engine/src/budget.ts";
 import { emptyWorkflowUsageTotals, type WorkflowUsageSink, type WorkflowUsageSnapshot } from "../.pi/extensions/pi-workflow-engine/src/usage.ts";
@@ -70,6 +72,52 @@ test("budget.reserve carves headroom inside the total that only reserve agents m
   assert.equal(budget.reserve(5000), 1000, "a reservation never exceeds the total");
   assert.throws(() => budget.reserve(-1), TypeError);
   assert.throws(() => budget.reserve(Number.NaN), TypeError);
+});
+
+test("a run's budget under a turn pool is a view on it: concurrent runs' spend limits it, and its reserve never overdraws the pool", () => {
+  const pool = createSharedBudgetPool(1000);
+  assert.equal(isSharedBudgetPoolId(pool.id), true);
+  let mine = 0;
+  let theirs = 0;
+  const share = pool.attach(() => mine);
+  pool.attach(() => theirs);
+  const budget = createBudget(1000, usageWithOutput(() => mine), pool);
+  assert.equal(budget.reserve(200), 200);
+
+  // Another run of the turn spends: this run's agents see it, net of this run's own reservation.
+  theirs = 500;
+  mine = 100;
+  assert.equal(budget.spent(), 100, "spent() stays the run's own");
+  assert.equal(budget.remaining(), 200);
+  assert.equal(budgetHeadroom(budget, true), 400);
+  theirs = 700;
+  assert.equal(budget.remaining(), 0);
+  assert.throws(() => assertWorkflowBudgetAvailable(budget), (error: unknown) =>
+    error instanceof WorkflowBudgetExceededError
+    && error.scope === "run"
+    && error.total === 1000
+    && error.spent === 800
+    && error.message === "Turn output-token budget exhausted: the workflow runs sharing it spent 800 output tokens of 1000 (200 reserved for reserve: true agents).");
+  // The reservation is headroom inside the pool, not beside it: a reserve agent stops where the pool does.
+  assert.doesNotThrow(() => assertWorkflowBudgetAvailable(budget, true));
+  theirs = 900;
+  assert.equal(budgetHeadroom(budget, true), 0);
+  assert.throws(() => assertWorkflowBudgetAvailable(budget, true), /Turn output-token budget exhausted: the workflow runs sharing it spent 1000 output tokens of 1000\.$/);
+
+  // Its own total still binds first when the pool has more left.
+  share.settle();
+  const roomy = createSharedBudgetPool(10_000);
+  const small = createBudget(300, usageWithOutput(() => 300), roomy);
+  assert.throws(() => assertWorkflowBudgetAvailable(small), /: Workflow token budget exhausted: spent 300 output tokens of 300\.$/);
+});
+
+test("a pool rebuilt from records keeps its id and what its runs spent", () => {
+  const restored = createSharedBudgetPool(50_000, { id: "pool-1", spent: 20_000 });
+  assert.equal(restored.id, "pool-1");
+  assert.equal(restored.remaining(), 30_000);
+  restored.attach(() => 5_000).settle();
+  assert.equal(restored.spent(), 25_000);
+  for (const id of ["", "has space", "x".repeat(65), 7]) assert.equal(isSharedBudgetPoolId(id), false, String(id));
 });
 
 test("without a total there is nothing to reserve, and every agent keeps unlimited headroom", () => {

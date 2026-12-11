@@ -121,7 +121,7 @@ export function formatWorkflowInspection(inspection: WorkflowInspectionSource): 
     `Workflow inspector: ${inspection.name}`,
     `Run: ${snapshot.runId}`,
     ...(inspection.chainedFrom && inspection.chainedFrom.length > 0 ? [`Chained from: ${inspection.chainedFrom.join(", ")}`] : []),
-    `Phase: ${snapshot.currentPhase}`,
+    `Phase: ${workflowRunPhase(snapshot)}`,
     `Agents: ${counts.running} running, ${counts.queued} queued, ${counts.done} done, ${counts.failed} failed${counts.skipped > 0 ? `, ${counts.skipped} skipped` : ""}`,
   ];
   const usage = formatWorkflowUsageLine(snapshot.usage);
@@ -138,7 +138,7 @@ export function statusTextFromCounts(snapshot: WorkflowProgressSnapshot, counts:
   const progress = counts.total > 0 ? ` ${finishedAgents(counts)}/${counts.total}` : "";
   return [
     `${theme.fg("accent", GLYPH.workflow)} ${theme.fg("accent", displayName)}`,
-    theme.fg("muted", `${snapshot.currentPhase}${progress}`),
+    theme.fg("muted", `${workflowRunPhase(snapshot)}${progress}`),
     theme.fg("dim", formatElapsed(Date.now() - snapshot.startedAt)),
   ].join(dot(theme));
 }
@@ -146,6 +146,16 @@ export function statusTextFromCounts(snapshot: WorkflowProgressSnapshot, counts:
 /** Agents that will not run again: done, failed, or skipped. */
 export function finishedAgents(counts: WorkflowStatusCounts): number {
   return counts.done + counts.failed + counts.skipped;
+}
+
+/**
+ * The phase a run is in: the newest phase an agent was queued in, unless the script named a later one with
+ * `api.phase()`. A script that only passes `phase` to `agent()` never moves `currentPhase` off its first phase.
+ */
+export function workflowRunPhase(snapshot: WorkflowProgressSnapshot): string {
+  const named = snapshot.phases.findIndex((phase) => phase.title === snapshot.currentPhase);
+  const newest = snapshot.phases.findLastIndex((phase) => phase.agents.length > 0);
+  return newest > named ? snapshot.phases[newest]?.title ?? snapshot.currentPhase : snapshot.currentPhase;
 }
 
 export function countAgents(phases: readonly PhaseSnapshot[]): WorkflowStatusCounts {

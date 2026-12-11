@@ -54,7 +54,7 @@ test("a fan-out logs each distinct script error once with the slots that threw i
   );
 
   assert.deepEqual(results, [null, null, null]);
-  assert.deepEqual(out.logs, ["pipeline items 0, 1, 2 stage 2 threw TypeError: found.items is undefined"]);
+  assert.deepEqual(out.logs, ["pipeline item indexes 0, 1, 2 stage 2 threw TypeError: found.items is undefined"]);
   const snapshot = diagnostics.snapshot();
   assert.equal(snapshot.counts.scriptErrors, 3);
   assert.equal(snapshot.counts.nullSlots, 3);
@@ -79,7 +79,7 @@ test("engine-reported failures are null slots but not script errors; a thrown pr
   ]);
 
   assert.deepEqual(results, [null, null]);
-  assert.deepEqual(out.logs, ["parallel slot 1 threw plain failure"]);
+  assert.deepEqual(out.logs, ["parallel slot index 1 threw plain failure"]);
   assert.equal(diagnostics.isReported("plain failure"), false);
   assert.deepEqual(diagnostics.snapshot().counts, {
     scriptErrors: 1,
@@ -108,7 +108,7 @@ test("settled mode still reports script errors but leaves no null slots", async 
     { settled: true },
   );
 
-  assert.deepEqual(out.logs, ["parallel slot 0 threw RangeError: bad index"]);
+  assert.deepEqual(out.logs, ["parallel slot index 0 threw RangeError: bad index"]);
   assert.equal(diagnostics.snapshot().counts.scriptErrors, 1);
   assert.equal(diagnostics.snapshot().counts.nullSlots, 0);
 });
@@ -139,8 +139,8 @@ test("a script-error locator places fan-out errors on a script line; a failing l
     async () => { throw new TypeError("second"); },
   ]);
 
-  assert.deepEqual(located.logs, ["parallel slot 0 threw TypeError: first at script line 41"]);
-  assert.deepEqual(broken.logs, ["parallel slot 0 threw TypeError: second"]);
+  assert.deepEqual(located.logs, ["parallel slot index 0 threw TypeError: first at script line 41"]);
+  assert.deepEqual(broken.logs, ["parallel slot index 0 threw TypeError: second"]);
   assert.deepEqual(diagnostics.snapshot().scriptErrors, [
     { kind: "parallel", indexes: [0], count: 1, line: 41, name: "TypeError", message: "first" },
     { kind: "parallel", indexes: [0], count: 1, name: "TypeError", message: "second" },
@@ -401,7 +401,7 @@ test("a script error inside api.parallel is logged with its slot and counted", a
 
   assert.deepEqual(await runWorkflowWithContext(rc, progress, mod, "", contextOpts()), ["ok", null]);
 
-  assert.ok(progress.snapshot().logs.includes("parallel slot 1 threw TypeError: found.items is undefined"));
+  assert.ok(progress.snapshot().logs.includes("parallel slot index 1 threw TypeError: found.items is undefined"));
   assert.equal(rc.diagnostics.snapshot().counts.scriptErrors, 1);
 });
 
@@ -418,7 +418,7 @@ test("a workflow's script-error locator maps its fan-out errors to a script line
 
   await runWorkflowWithContext(rc, progress, mod, "", contextOpts());
 
-  assert.ok(progress.snapshot().logs.includes("pipeline item 0 stage 1 threw TypeError: bad stage at script line 12"));
+  assert.ok(progress.snapshot().logs.includes("pipeline item index 0 stage 1 threw TypeError: bad stage at script line 12"));
 });
 
 test("a failed sub-workflow inside a fan-out is attributed to the child, not counted as a script error", async () => {
@@ -452,7 +452,7 @@ test("a child's own fan-out script errors log under the child's namespace", asyn
 
   assert.deepEqual(await runWorkflowWithContext(rc, progress, parent, "", contextOpts(async () => child)), [null]);
 
-  assert.ok(progress.snapshot().logs.includes("child: parallel slot 0 threw TypeError: inner"));
+  assert.ok(progress.snapshot().logs.includes("child: parallel slot index 0 threw TypeError: inner"));
   assert.equal(rc.diagnostics.snapshot().counts.scriptErrors, 1);
   assert.equal(rc.diagnostics.snapshot().counts.subWorkflowFailures, 0);
 });

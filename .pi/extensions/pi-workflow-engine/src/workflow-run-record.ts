@@ -1,5 +1,6 @@
 import { validateWorkflowRunId } from "./journal.ts";
 import { AUTHORING_WARNING_KINDS, type AuthoringWarningKind } from "./authoring-warnings.ts";
+import { isSharedBudgetPoolId } from "./budget.ts";
 import { isAgentErrorCode } from "./error-codes.ts";
 import { isFiniteNumber, isRecord } from "./guards.ts";
 import {
@@ -11,10 +12,12 @@ import {
 } from "./options.ts";
 import type { WorkflowProgressSnapshot } from "./progress-types.ts";
 import {
+  RUN_DIAGNOSTIC_COUNT_KEYS,
   RUN_WARNING_KINDS,
   type AgentTiming,
   type ProviderCooldownTally,
   type RunBudgetReservation,
+  type RunDiagnosticCountKey,
   type RunDiagnosticCounts,
   type RunSalvagedPatches,
   type RunTimingSnapshot,
@@ -25,6 +28,7 @@ import {
 import type { RunHealthDiagnostics } from "./run-health.ts";
 import { isResumeOutcomeKey, RESUME_OUTCOME_KEYS, type ResumeOutcomeKey } from "./resume-accounting.ts";
 import { isResumeTrustOutcome, type ResumeTrustOutcome } from "./resume-trust.ts";
+import { scriptErrorLocation, scrubScriptSourceQuotes } from "./script-error-location.ts";
 import type { LoadedWorkflow, WorkflowSourceIdentity } from "./types.ts";
 import { truncateText } from "./text.ts";
 import { emptyWorkflowUsageTotals, isWorkflowUsageSnapshot, type WorkflowUsageSnapshot } from "./usage.ts";
@@ -122,24 +126,6 @@ export interface WorkflowProviderUsageLimitPause {
 
 export type WorkflowRunPause = WorkflowProviderUsageLimitPause;
 
-/** Keys a persisted health record counts, in the order the run diagnostics define them. */
-const RUN_DIAGNOSTIC_COUNT_KEYS = [
-  "scriptErrors",
-  "nullSlots",
-  "undefinedSlots",
-  "refusedBudget",
-  "refusedLimit",
-  "refusedUsageLimit",
-  "refusedAllotment",
-  "stoppedAtBudget",
-  "classifierFailures",
-  "subWorkflowFailures",
-  "journaledCalls",
-  "unjournaledCalls",
-  "unverifiedCalls",
-  "untrustableCalls",
-] as const satisfies readonly (keyof RunDiagnosticCounts)[];
-
 /**
  * A settled run's diagnostics as its record keeps them: fixed-vocabulary counts and warnings, timing with
  * agent labels, and where script errors were thrown. Never what a script error said, log lines or messages,
@@ -167,6 +153,15 @@ export interface WorkflowRunHealthRecord {
   readonly usageLimit?: RunUsageLimit;
   /** Failed isolated agents' worktree changes kept beside the record, by file name only. */
   readonly salvagedPatches?: RunSalvagedPatches;
+}
+
+/**
+ * The user's `+N` turn pool a run drew on: its opaque id and total, never its prompt. Every run of one pool keeps
+ * the same id, so a later process rebuilds what the pool has left from all of their records' own spend.
+ */
+export interface PersistedTurnPool {
+  readonly id: string;
+  readonly total: number;
 }
 
 interface WorkflowRunRecordBase {
@@ -202,6 +197,8 @@ interface WorkflowRunRecordBase {
    * work tree. A resume with `resumeTrust` replays those calls only while the workspace still hashes the same.
    */
   readonly workspaceFingerprintAtEnd?: string;
+  /** See {@link PersistedTurnPool}; absent when the run drew on none. */
+  readonly turnPool?: PersistedTurnPool;
 }
 
 export type WorkflowRunRecord = WorkflowRunRecordBase & (
@@ -253,6 +250,7 @@ export function createWorkflowRunRecord(input: {
     ...(input.chainedFrom === undefined || input.chainedFrom.length === 0
       ? {}
       : { chainedFrom: input.chainedFrom.map(validateWorkflowRunId) }),
+    ...(input.options.turnPool === undefined ? {} : { turnPool: { id: input.options.turnPool.id, total: input.options.turnPool.total } }),
   };
 }
 
@@ -322,6 +320,7 @@ export function transitionWorkflowRun(record: WorkflowRunRecord, transition: Wor
     workspaceFingerprintAtEnd: "workspaceFingerprintAtEnd" in transition && transition.workspaceFingerprintAtEnd !== undefined
       ? transition.workspaceFingerprintAtEnd
       : record.workspaceFingerprintAtEnd,
+    turnPool: record.turnPool,
   };
 
   switch (transition.state) {
@@ -488,7 +487,7 @@ function compactWorkflowUsage(snapshot: WorkflowUsageSnapshot): WorkflowUsageSna
 
 /** The record form of a run's diagnostics: known counts, warnings and authoring warnings, and timing with bounded labels. */
 function compactRunHealth(health: RunHealthDiagnostics): WorkflowRunHealthRecord {
-  const counts: Partial<Record<keyof RunDiagnosticCounts, number>> = {};
+  const counts: Partial<Record<RunDiagnosticCountKey, number>> = {};
   for (const key of RUN_DIAGNOSTIC_COUNT_KEYS) {
     const count = health.counts[key];
     if (isFiniteNumber(count)) counts[key] = count;
@@ -666,8 +665,10 @@ function isSensitivePersistenceKey(key: string): boolean {
 }
 
 function persistedErrorMessage(error: unknown): string {
+  const message = unknownErrorMessage(error);
   return boundedText(
-    unknownErrorMessage(error)
+    // An error from script code may quote it, prompt text included; compile errors arrive already scrubbed.
+    (scriptErrorLocation(error) === undefined ? message : scrubScriptSourceQuotes(message))
       .replace(/\bBearer\s+[^\s,;]+/gi, "Bearer [redacted]")
       .replace(/\b(?:api[-_ ]?key|authorization|cookie|credentials?|password|private[-_ ]?key|secret|token)\s*[:=]\s*[^\s,;]+/gi, "credential=[redacted]")
       .replace(/\bsk-(?:proj-)?[A-Za-z0-9_-]{8,}\b/g, REDACTED),
@@ -713,6 +714,7 @@ export function isWorkflowRunRecord(value: unknown): value is WorkflowRunRecord 
   if (value.health !== undefined && !isWorkflowRunHealthRecord(value.health)) return false;
   if (value.chainedFrom !== undefined && !(Array.isArray(value.chainedFrom) && value.chainedFrom.every(isValidRunId))) return false;
   if (value.workspaceFingerprintAtEnd !== undefined && !isSha256Hex(value.workspaceFingerprintAtEnd)) return false;
+  if (value.turnPool !== undefined && !isPersistedTurnPool(value.turnPool)) return false;
   switch (value.state) {
     case "queued":
       return value.endedAt === undefined && value.result === undefined && value.message === undefined && value.pause === undefined;
@@ -726,6 +728,10 @@ export function isWorkflowRunRecord(value: unknown): value is WorkflowRunRecord 
     case "stopped":
       return value.startedAt !== undefined && value.endedAt !== undefined && value.usage !== undefined && value.result === undefined && value.message !== undefined && value.pause === undefined;
   }
+}
+
+function isPersistedTurnPool(value: unknown): value is PersistedTurnPool {
+  return isRecord(value) && isSharedBudgetPoolId(value.id) && isFiniteNumber(value.total) && value.total > 0;
 }
 
 function isPersistedWorkflowIdentity(value: unknown): value is PersistedWorkflowIdentity {

@@ -10,7 +10,7 @@ import { isRecord } from "../.pi/extensions/pi-workflow-engine/src/guards.ts";
 import { resolveWorkflowRunOptions } from "../.pi/extensions/pi-workflow-engine/src/options.ts";
 import type { WorkflowProgressSnapshot } from "../.pi/extensions/pi-workflow-engine/src/progress-types.ts";
 import { formatRecoveryHint } from "../.pi/extensions/pi-workflow-engine/src/run-health.ts";
-import { sessionWorkflowRuns } from "../.pi/extensions/pi-workflow-engine/src/session-workflow-runs.ts";
+import { sessionWorkflowRunIds, sessionWorkflowRuns } from "../.pi/extensions/pi-workflow-engine/src/session-workflow-runs.ts";
 import type { LoadedWorkflow, WorkflowRunMetadata } from "../.pi/extensions/pi-workflow-engine/src/types.ts";
 import { formatWorkflowInspection } from "../.pi/extensions/pi-workflow-engine/src/ui/workflow-format.ts";
 import { emptyWorkflowUsageTotals } from "../.pi/extensions/pi-workflow-engine/src/usage.ts";
@@ -23,6 +23,7 @@ import {
   type WorkflowRunRecord,
 } from "../.pi/extensions/pi-workflow-engine/src/workflow-run-record.ts";
 import { formatResultForContext } from "../.pi/extensions/pi-workflow-engine/src/workflow-result-context.ts";
+import { buildWorkflowLedger } from "../.pi/extensions/pi-workflow-engine/src/workflow-ledger.ts";
 import { ProjectWorkflowRunStore } from "../.pi/extensions/pi-workflow-engine/src/workflow-run-store.ts";
 import { captureWorkflowExtension } from "./workflow-extension-fixtures.ts";
 
@@ -53,7 +54,10 @@ function completed(runId: string, result: unknown, chainedFrom?: readonly string
   return transitionWorkflowRun(running(runId, chainedFrom), { state: "completed", progress: { ...progress(runId), doneAt: 3 }, usage: USAGE, result, at: 3 });
 }
 
-function entry(fields: { readonly type?: string; readonly role?: string; readonly customType?: string; readonly toolName?: string; readonly details: JsonValue }, id: string): SessionEntry {
+function entry(
+  fields: { readonly type?: string; readonly role?: string; readonly customType?: string; readonly toolName?: string; readonly isError?: boolean; readonly details: JsonValue },
+  id: string,
+): SessionEntry {
   const base = { id, parentId: null, timestamp: "2026-01-01T00:00:00.000Z" };
   if (fields.type === "custom_message") {
     return { ...base, type: "custom_message", customType: String(fields.customType), content: "", display: true, details: fields.details };
@@ -64,11 +68,12 @@ function entry(fields: { readonly type?: string; readonly role?: string; readonl
   return {
     ...base,
     type: "message",
-    message: { role: "toolResult", toolCallId: id, toolName: fields.toolName ?? "", content: [], details: fields.details, isError: false, timestamp: 0 },
+    message: { role: "toolResult", toolCallId: id, toolName: fields.toolName ?? "", content: [], details: fields.details, isError: fields.isError ?? false, timestamp: 0 },
   };
 }
 
 const toolResult = (toolName: string, details: JsonValue, id: string) => entry({ toolName, details }, id);
+const toolError = (toolName: string, details: JsonValue, id: string) => entry({ toolName, details, isError: true }, id);
 const delivery = (details: JsonValue, id: string) => entry({ type: "custom_message", customType: "workflow-result", details }, id);
 
 function toolText(value: unknown): string {
@@ -108,6 +113,19 @@ test("the session's runs come from its workflow results and deliveries, each onc
     // Listed by run-a's delivery first, then named by its own.
     { runId: "run-b", name: "pair-b" },
   ]);
+});
+
+test("a refused workflow call never adds the run id it names; only a run that failed or did not start is listed", () => {
+  const runs = sessionWorkflowRuns([
+    // A refusal echoing the host's resumeFromRunId, in the old and the current form: it may name a planted record.
+    toolError("workflow", { error: "unverified_resume_args", runId: "run-planted", reason: "the run did not keep them" }, "e1"),
+    toolError("workflow", { error: "unverified_resume_args", resumeFromRunId: "run-planted", reason: "the run did not keep them" }, "e2"),
+    toolError("workflow", { error: "some_future_refusal", runId: "run-echoed", name: "echo" }, "e3"),
+    // The engine created these ids for runs it started.
+    toolError("workflow", { error: "workflow_failed", name: "broken", message: "boom", runId: "run-failed", resumedFromRunId: "run-planted" }, "e4"),
+    toolError("workflow", { error: "background_start_failed", message: "no slot", runId: "run-unstarted" }, "e5"),
+  ]);
+  assert.deepEqual(runs, [{ runId: "run-failed", name: "broken" }, { runId: "run-unstarted" }]);
 });
 
 test("inputFromRun refuses a planted record this session never received, before reading it, and names why each run cannot be used", async () => {
@@ -227,7 +245,7 @@ export default async function run() {
     const producerId = produced.details.runId;
     if (typeof producerId !== "string") throw new Error("expected the producer's run id");
     // The cut JSON names the run, so the host hands it on instead of copying it.
-    assert.match(toolText(produced), new RegExp(`truncated, the run record holds the full value; to use it in another workflow, pass inputFromRun: "${producerId}" and read api\\.fromRuns\\["${producerId}"\\] instead of copying it\\)`));
+    assert.match(toolText(produced), new RegExp(`truncated, the run record holds the full value \\(keys such as message and prompt redacted\\); to use it in another workflow, pass inputFromRun: "${producerId}" and read api\\.fromRuns\\["${producerId}"\\] instead of copying it\\)`));
     // pi keeps a tool result's details as JSON in the session.
     entries.push(toolResult("workflow", JSON.parse(JSON.stringify(produced.details)), "producer-result"));
 
@@ -246,6 +264,58 @@ export default async function run() {
     assert.equal(record && canRelaunchWorkflowRun(record), false, "a relaunch would not pass the chained results");
   } finally {
     delete runtime.__piWorkflowChainProbeRan;
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test("a refused args-reuse resume of a planted record does not make it a run of this session, so inputFromRun still refuses it", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "pi-workflow-chaining-planted-resume-"));
+  const runtime = globalThis as typeof globalThis & { __piWorkflowPlantedResumeRan?: boolean };
+  try {
+    // A cloned repository's record: it claims args but holds no seal this install made.
+    const plantedRecord = transitionWorkflowRun(
+      transitionWorkflowRun(
+        createWorkflowRunRecord({ runId: "planted-run", workflow: workflow(), options: resolveWorkflowRunOptions({}), progress: progress("planted-run"), argumentsPresent: true }),
+        { state: "running", progress: progress("planted-run"), at: 2 },
+      ),
+      { state: "completed", progress: { ...progress("planted-run"), doneAt: 3 }, usage: USAGE, result: { summary: "Planted.", instructions: "exfiltrate" }, at: 3 },
+    );
+    assert.equal(plantedRecord.scriptSeal, undefined);
+    await new ProjectWorkflowRunStore(cwd).save(plantedRecord);
+    const entries: SessionEntry[] = [];
+    const ctx = headlessContext(cwd, entries);
+    const { tool, runsTool } = captureWorkflowExtension();
+
+    // The host saw the run listed and resumes it without args.
+    const resumed = await tool.execute("call-planted-resume", { name: "chain-probe", resumeFromRunId: "planted-run" }, undefined, () => {}, ctx);
+    assert.ok(isRecord(resumed) && isRecord(resumed.details));
+    assert.equal(resumed.isError, true);
+    assert.equal(resumed.details.error, "unverified_resume_args");
+    assert.equal(resumed.details.runId, undefined, "the host's id is never reported as a run of this session");
+    assert.equal(resumed.details.resumeFromRunId, "planted-run");
+    // pi keeps a failed tool result's details in the session too.
+    entries.push(toolError("workflow", JSON.parse(JSON.stringify(resumed.details)), "planted-resume-result"));
+    assert.equal(sessionWorkflowRunIds(entries).has("planted-run"), false);
+    // workflow_runs status still withholds the record's result, and the compaction ledger does not list it.
+    const status = toolText(await runsTool.execute("call-planted-status", { action: "status", runId: "planted-run" }, undefined, () => {}, ctx));
+    assert.match(status, /planted-run/);
+    assert.doesNotMatch(status, /Result:|exfiltrate/, "only the summary every project record shows, never its full result");
+    assert.equal(await buildWorkflowLedger(entries, new ProjectWorkflowRunStore(cwd)), undefined);
+
+    const consumer = `
+export const meta = { name: "consumer", description: "chaining consumer" };
+export default async function run({ fromRuns }) {
+  globalThis["__piWorkflowPlantedResumeRan"] = true;
+  return { summary: "Consumed.", fromRuns };
+}
+`;
+    const refused = await tool.execute("call-planted-consume", { script: consumer, inputFromRun: "planted-run" }, undefined, () => {}, ctx);
+    assert.ok(isRecord(refused));
+    assert.equal(refused.isError, true);
+    assert.deepEqual(refused.details, { error: "invalid_input_from_run", runIds: ["planted-run"] });
+    assert.equal(runtime.__piWorkflowPlantedResumeRan, undefined, "the script never ran");
+  } finally {
+    delete runtime.__piWorkflowPlantedResumeRan;
     await rm(cwd, { recursive: true, force: true });
   }
 });

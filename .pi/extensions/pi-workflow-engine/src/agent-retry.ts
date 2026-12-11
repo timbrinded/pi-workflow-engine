@@ -1,10 +1,5 @@
 import { abortReason, throwIfAborted } from "./cancellation.ts";
-import {
-  classifyProviderLimit,
-  isRetryableProviderError,
-  lastAssistantError,
-  WorkflowProviderUsageLimitError,
-} from "./provider-usage-limit.ts";
+import { isRetryableProviderError, lastAssistantError } from "./provider-usage-limit.ts";
 
 export const AGENT_RETRY_BASE_DELAY_MS = 1_000;
 export const AGENT_RETRY_MAX_DELAY_MS = 30_000;
@@ -91,20 +86,12 @@ export function agentRetryDelayMs(retryAttempt: number, random: () => number = M
 }
 
 /**
- * The provider failure the last assistant message ended on. With `pauseOnUsageLimit` (a background run), a usage
- * window becomes the error that pauses the run; a throttle, and any limit in a synchronous run, stays a provider
- * error that pi-ai's classification marks retryable or not.
+ * The provider failure the last assistant message ended on, as a provider error that pi-ai's classification marks
+ * retryable or not. A usage window the run acts on is classified before this (see `agent-session.ts`).
  */
-export function providerErrorFromMessages(
-  messages: readonly unknown[],
-  options: { readonly pauseOnUsageLimit?: boolean; readonly now?: number } = {},
-): WorkflowProviderError | WorkflowProviderUsageLimitError | undefined {
+export function providerErrorFromMessages(messages: readonly unknown[]): WorkflowProviderError | undefined {
   const failure = lastAssistantError(messages);
   if (!failure) return undefined;
-  if (options.pauseOnUsageLimit) {
-    const limit = classifyProviderLimit(failure, options.now);
-    if (limit?.kind === "usage-window") return new WorkflowProviderUsageLimitError(limit.details);
-  }
   return new WorkflowProviderError(
     failure.errorMessage || "Provider session ended with an unspecified error.",
     {

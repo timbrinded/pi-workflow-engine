@@ -7,7 +7,9 @@ import type { AgentRowSnapshot, WorkflowProgressSnapshot } from "./progress-type
 import { RESUME_OUTCOME_FIXES, RESUME_OUTCOME_KEYS, type ResumeOutcomeKey } from "./resume-accounting.ts";
 import { describeResumeTrust, type ResumeTrustOutcome } from "./resume-trust.ts";
 import {
+  AUTHORING_WARNING_LOG_PREFIX,
   describeScriptErrorSite,
+  RUN_ID_LOG_PREFIX,
   RUN_WARNING_KINDS,
   scriptName,
   type ProviderCooldownTally,
@@ -142,9 +144,28 @@ export function formatRunHealth(
   lines.push(...authoringLines(diagnostics?.authoring ?? {}, transcript ? diagnostics?.authoringExamples ?? {} : {}));
   if (diagnostics?.timing !== undefined) lines.push(timingLine(diagnostics.timing));
   if (transcript && options.live !== true && (options.runFailed === true || isDegraded(tally, diagnostics?.counts ?? {}))) {
-    lines.push(...logLines(snapshot.logs));
+    lines.push(...logLines(snapshot.logs, repeatedLogPrefixes(tally.failed, diagnostics)));
   }
   return lines;
+}
+
+/**
+ * A run's agent rows for a one-line run summary, classified as its `Health:` line classifies them:
+ * `12/20 agents · 1 failed`, then any stopped rows and refusals (`2 refused (budget)`), which are not failures.
+ */
+export function agentRowParts(snapshot: WorkflowProgressSnapshot): string[] {
+  const tally = tallyRows(snapshot);
+  const refused = formatRefusals([
+    [tally.refusedBudget, "budget"],
+    [tally.refusedLimit, "limit"],
+    [tally.refusedUsageLimit, "usage limit"],
+  ]);
+  return [
+    `${tally.done}/${tally.total} agents`,
+    `${tally.failed.length} failed`,
+    ...(tally.stopped > 0 ? [`${tally.stopped} stopped`] : []),
+    ...(refused === undefined ? [] : [refused]),
+  ];
 }
 
 /**
@@ -454,8 +475,23 @@ function slotWaitShare(timing: RunTimingSnapshot): number {
   return wait > 0 ? wait / (wait + timing.agentMs) : 0;
 }
 
-function logLines(logs: readonly string[]): string[] {
-  const recent = logs.slice(-MAX_LOG_LINES);
+/**
+ * How log lines begin that repeat what the result already shows: the run id (in its Run/Run ID line), and the
+ * failures, script errors and authoring warnings this block lists. What remains is mostly the script's own log().
+ */
+function repeatedLogPrefixes(failed: readonly FailedRow[], diagnostics: RunHealthDiagnostics | undefined): string[] {
+  const authoring = Object.values(diagnostics?.authoring ?? {}).some((count) => (count ?? 0) > 0);
+  return [
+    RUN_ID_LOG_PREFIX,
+    ...(authoring ? [AUTHORING_WARNING_LOG_PREFIX] : []),
+    // Only the failures listed above; a failure folded into "… N more failed" keeps its log line and message.
+    ...failed.slice(0, MAX_FAILURE_LINES).map(({ row }) => `${row.label} failed: `),
+    ...(diagnostics?.scriptErrors ?? []).map((site) => `${describeScriptErrorSite(site)} threw `),
+  ];
+}
+
+function logLines(logs: readonly string[], repeated: readonly string[]): string[] {
+  const recent = logs.filter((line) => !repeated.some((prefix) => line.startsWith(prefix))).slice(-MAX_LOG_LINES);
   return recent.length === 0 ? [] : [`Recent log (last ${recent.length}):`, ...recent.map((line) => `  ${firstLine(line)}`)];
 }
 
@@ -523,18 +559,21 @@ export function formatRecoveryHint(
   const edit = orphaned > 0 || refusedAllotment > 0;
   const reusesArgs = resuming && target.argumentsSealed === true && target.argumentsPresent !== false;
   const passArgs = target.argumentsPresent !== false && !reusesArgs;
-  const call = (source: string, edited = false): string => `call workflow { ${[
+  const call = (source: string): string => `call workflow { ${[
     source,
     ...(resuming ? [`resumeFromRunId: ${JSON.stringify(target.runId)}`] : []),
     ...(replay === "trusted" ? ['resumeTrust: "unchanged-workspace"'] : []),
     // The same inputFromRun gives the same values, so the calls built from them replay.
     ...(chainedFrom.length === 0 ? [] : [`inputFromRun: ${JSON.stringify(chainedFrom.length === 1 ? chainedFrom[0] : chainedFrom)}`]),
-    ...(edited && resuming ? ["resumeEditedWorkflow: true"] : []),
     ...(refusedLimit > 0 ? ["maxAgents: <higher than this run's>"] : []),
     ...(passArgs ? [`args: <the same args${target.argumentsPresent === undefined ? ", if any" : ""}>`] : []),
   ].join(", ")} }`;
   const purpose = resuming ? "to resume this run" : "to run it again; a resume would replay nothing";
   const when = pause === undefined ? "" : `after ${new Date(pause.nextEligibleAt).toISOString()}, when the provider usage limit lifts, `;
+  // resumeEditedWorkflow needs the user's consent (the workflow tool's guideline), so a Next line never passes it.
+  const editedResume = resuming
+    ? "; without resumeEditedWorkflow: true an edited script's calls all run live, so add it only if the user accepts reusing unchanged calls after the edit"
+    : "";
   const persistedEdits = fix
     ? `fix the script errors in ${scriptPath} (or the sub-workflow script they name)${edit ? " and make the edits above" : ""}, then `
     : edit ? `make the edits above in ${scriptPath}, then ` : "";
@@ -543,8 +582,8 @@ export function formatRecoveryHint(
     : target.scriptPersisted
       ? `Next: ${when}${persistedEdits}${call(`scriptPath: ${JSON.stringify(scriptPath)}`)} ${purpose}.`
       : fix || edit
-        ? `Next: ${when}the script was not persisted, so ${fix ? `fix its script errors${edit ? " and make the edits above" : ""}` : "make the edits above"}, then ${call(`script: <the ${fix ? "fixed" : "edited"} script>`, true)} ${purpose}.`
-        : `Next: ${when}the script was not persisted, so ${call("script: <the same script>")} ${purpose}${resuming ? ", with resumeEditedWorkflow: true if you edit it" : ""}.`;
+        ? `Next: ${when}the script was not persisted, so ${fix ? `fix its script errors${edit ? " and make the edits above" : ""}` : "make the edits above"}, then ${call(`script: <the ${fix ? "fixed" : "edited"} script>`)} ${purpose}${editedResume}.`
+        : `Next: ${when}the script was not persisted, so ${call("script: <the same script>")} ${purpose}${editedResume}.`;
   const before = resuming ? "Before resuming" : "Before running it again";
   const lines: string[] = [];
   if (orphaned > 0) {

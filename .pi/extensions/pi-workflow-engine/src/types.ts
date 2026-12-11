@@ -1,7 +1,7 @@
 import type { Static, TSchema } from "typebox";
 import type { ClassifierAnswer, ClassifierContext } from "@earendil-works/pi-ai";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
-import type { WorkflowBudget } from "./budget.ts";
+import type { SharedBudgetPool, WorkflowBudget } from "./budget.ts";
 import type { Pipeline, WorkflowParallel } from "./concurrency.ts";
 import type { PerfSink, PerfSnapshot } from "./perf.ts";
 
@@ -61,10 +61,10 @@ export interface WorkflowRunMetadata {
   readonly chainedFrom?: readonly string[];
 }
 
-/** A completed run's full result, handed to a later run as `api.fromRuns[runId]`. */
+/** A completed run's result as its record keeps it, handed to a later run as `api.fromRuns[runId]`. */
 export interface WorkflowRunInput {
   readonly runId: string;
-  /** The result value the run's record keeps, uncut. */
+  /** The result value the run's record keeps: uncut, with keys the record treats as sensitive (message, prompt, env, ...) reading "[redacted]". */
   readonly value: unknown;
 }
 
@@ -81,12 +81,6 @@ export interface WorkflowBackgroundOrigin {
   readonly wakeGroup?: string;
   /** Started under Dynamax, so the turn its completion wakes continues that Dynamax request. */
   readonly dynamaxContinuation?: boolean;
-  /**
-   * Output tokens the Dynamax turn pool had left when the run started, before the run held its budget from it;
-   * absent when the turn set none. When this process no longer holds the pool, the run's wake recreates it
-   * from this less the run's own spend.
-   */
-  readonly turnBudgetRemaining?: number;
 }
 
 export interface WorkflowRunOptions {
@@ -110,6 +104,11 @@ export interface WorkflowRunOptions {
   usageLimitAttempt?: number;
   /** Output-token ceiling across subagent attempts, running ones included. Omit for no limit (budget.total === null). */
   budget?: number;
+  /**
+   * The user's `+N` turn pool the run draws on beside its own `budget`: the run counts its live spend against the
+   * pool from its start, admits agents only while the pool has room, and settles its spend into it once as it ends.
+   */
+  turnPool?: SharedBudgetPool;
   /** Internal/test override for the generated run id. Omit to generate a new id. */
   runId?: string;
   /** Internal origin metadata for an explicitly backgrounded tool invocation. */
@@ -342,8 +341,9 @@ export interface WorkflowApi {
   /** The invocation's arguments verbatim: the slash command's string, or the tool or `workflow()` JSON value. */
   input: unknown;
   /**
-   * The full results of the earlier completed runs the tool call named with `inputFromRun`, keyed by run id: each
-   * the value its run record keeps, uncut. `{}` when the call named none, and in a sub-workflow.
+   * The results of the earlier completed runs the tool call named with `inputFromRun`, keyed by run id: each the
+   * value its run record keeps, uncut, with keys the record treats as sensitive (message, prompt, env, ...) reading
+   * "[redacted]". `{}` when the call named none, and in a sub-workflow.
    */
   fromRuns: Readonly<Record<string, unknown>>;
   /** Working directory of the host session (typically the repo root). */

@@ -70,62 +70,71 @@ export const RUN_WARNING_KINDS = [
 
 export type RunWarningKind = (typeof RUN_WARNING_KINDS)[number];
 
-export interface RunDiagnosticCounts {
+/**
+ * What a run's diagnostics count, in order. The record persists exactly these keys, so a count added here reaches
+ * the run record, `workflow_runs` status and `/workflow:runs` as well as the live Health block.
+ */
+export const RUN_DIAGNOSTIC_COUNT_KEYS = [
   /**
    * Errors thrown by the script's own code, which no engine boundary attributed: inside `parallel`/`pipeline`,
    * or escaping the run's script and failing the run.
    */
-  readonly scriptErrors: number;
+  "scriptErrors",
   /** Default-mode fan-out slots that a recoverable failure (of any origin) turned into `null`. */
-  readonly nullSlots: number;
+  "nullSlots",
   /** Fan-out thunks or pipeline items that resolved to `undefined`, usually a missing `return`. */
-  readonly undefinedSlots: number;
+  "undefinedSlots",
   /**
    * `agent()` and `classify()` calls the run's output budget refused, with or without a progress row: a call
    * refused after it was queued also has a failed row with code `WORKFLOW_BUDGET_EXCEEDED`.
    */
-  readonly refusedBudget: number;
+  "refusedBudget",
   /** Agents the run's live-agent limit refused; each also has a failed row with code `WORKFLOW_AGENT_LIMIT_EXCEEDED`. */
-  readonly refusedLimit: number;
+  "refusedLimit",
   /**
    * Agents of a synchronous run that a provider usage window stopped: those that hit it, and the later ones the run
    * no longer admitted. Those that were queued also have a failed row with code `WORKFLOW_PROVIDER_USAGE_LIMIT`.
    */
-  readonly refusedUsageLimit: number;
+  "refusedUsageLimit",
   /**
    * Calls a sub-workflow's `budget` or `maxAgents` allotment refused, or whose running agent its budget allotment
    * stopped: the script's own cap, not the run's. Their rows carry the budget or agent-limit code. Absent on records
    * written before allotments were counted apart, which count them as `refusedBudget` or `refusedLimit`.
    */
-  readonly refusedAllotment: number;
+  "refusedAllotment",
   /**
    * Agents that had started and were stopped for calling tools after the run's output budget ran out and they were
    * asked to finish; each also has a failed row with code `WORKFLOW_BUDGET_EXCEEDED`.
    */
-  readonly stoppedAtBudget: number;
+  "stoppedAtBudget",
   /** `classify()` calls that failed for a reason other than the budget, an abort, or no classifier being configured. */
-  readonly classifierFailures: number;
+  "classifierFailures",
   /** `api.workflow()` calls that rejected for a reason other than an abort. */
-  readonly subWorkflowFailures: number;
+  "subWorkflowFailures",
   /** Completed agent calls whose result this run's journal holds, so a resume from it replays them. */
-  readonly journaledCalls: number;
+  "journaledCalls",
   /**
    * Completed agent calls a resume would run again by default: no resume policy (a shared agent that can observe
    * the workspace), `resume: "off"`, or a result that could not be recorded.
    */
-  readonly unjournaledCalls: number;
+  "unjournaledCalls",
   /**
    * Of `unjournaledCalls`, those journaled unverified: a resume with `resumeTrust` replays them while the
    * workspace is unchanged since this run ended. Only a run that kept its end-of-run workspace fingerprint counts
    * them here; see `untrustableCalls`.
    */
-  readonly unverifiedCalls: number;
+  "unverifiedCalls",
   /**
    * Of `unjournaledCalls`, those journaled unverified that no resume can trust: the workspace could not be
    * fingerprinted when the run ended (outside a Git work tree, or one with tracked symbolic links or submodules).
    */
-  readonly untrustableCalls: number;
-}
+  "untrustableCalls",
+] as const;
+
+export type RunDiagnosticCountKey = (typeof RUN_DIAGNOSTIC_COUNT_KEYS)[number];
+
+/** One count per key of `RUN_DIAGNOSTIC_COUNT_KEYS`, which documents each. */
+export type RunDiagnosticCounts = { readonly [Key in RunDiagnosticCountKey]: number };
 
 /** How a completed agent call reached the journal: verified, unverified, or not at all. */
 export type CompletedCallReplay = "journaled" | "unverified" | "unjournaled";
@@ -167,7 +176,7 @@ export interface ScriptErrorOutput extends DiagnosticsLog {
  */
 export interface ScriptErrorSite {
   readonly kind: FanOutKind;
-  /** The first few slot (or pipeline item) indexes that threw it, as the script sees them. */
+  /** The first few 0-based slot (or pipeline item) indexes that threw it, as the script sees them. */
   readonly indexes: readonly number[];
   /** How many slots threw it; more than `indexes` lists when it recurred. */
   readonly count: number;
@@ -770,8 +779,9 @@ function isObjectLike(value: unknown): value is object {
 }
 
 /**
- * `parallel slot 2`, `pipeline items 0, 3 stage 2` or `parallel slots 0, 1, 2 (+4 more)`: indexes as the script
- * sees them, stages counted from 1, and a sub-workflow's site prefixed with its name.
+ * `parallel slot index 2`, `pipeline item indexes 0, 3 stage 2` or `parallel slot indexes 0, 1, 2 (+4 more)`: slot
+ * and item numbers are 0-based (a thunk's position in the `parallel()` array, or the `index` a pipeline stage
+ * receives), stages count from 1, and a sub-workflow's site is prefixed with its name.
  */
 export function describeScriptErrorSite(site: Omit<ScriptErrorSite, "line">): string {
   return site.workflow === undefined ? describeSlots(site) : `${site.workflow}: ${describeSlots(site)}`;
@@ -779,11 +789,12 @@ export function describeScriptErrorSite(site: Omit<ScriptErrorSite, "line">): st
 
 function describeSlots(site: Omit<ScriptErrorSite, "line" | "workflow">): string {
   const many = site.count > 1;
-  const unit = site.kind === "parallel" ? (many ? "slots" : "slot") : (many ? "items" : "item");
+  const unit = site.kind === "parallel" ? "slot" : "item";
+  const label = many ? `${unit} indexes` : `${unit} index`;
   const shown = site.indexes.slice(0, MAX_SITE_INDEXES);
   const more = site.count - shown.length;
   const stage = site.stage === undefined ? "" : ` stage ${site.stage}`;
-  return `${site.kind} ${unit} ${shown.join(", ")}${more > 0 ? ` (+${more} more)` : ""}${stage}`;
+  return `${site.kind} ${label} ${shown.join(", ")}${more > 0 ? ` (+${more} more)` : ""}${stage}`;
 }
 
 /** The script an excerpt or location names: `script`, or `child script` for a sub-workflow's. */

@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
+import { inlineScriptFingerprint } from "./inline-workflow.ts";
 import { ensureWorkflowRunsDir, validateWorkflowRunId, WORKFLOW_RUNS_DIR } from "./journal.ts";
 import type { WorkflowProgressSnapshot } from "./progress-types.ts";
 import {
@@ -16,6 +17,7 @@ import {
   type WorkflowRunState,
   type WorkflowRunTransition,
 } from "./workflow-run-record.ts";
+import { verifyWorkflowRunScriptSeal, workflowRunSealInput } from "./workflow-run-seal.ts";
 
 export const WORKFLOW_RUN_RECORD_KEEP = 50;
 export const WORKFLOW_RUN_RECORD_SUFFIX = ".run.json";
@@ -188,6 +190,35 @@ export async function persistWorkflowRunScript(cwd: string, runId: string, sourc
 
 export async function readWorkflowRunScript(cwd: string, runId: string): Promise<string> {
   return await readFile(workflowRunScriptPath(cwd, runId), "utf8");
+}
+
+/** An inline run's persisted script as {@link readSealedWorkflowRunScript} finds it. */
+export type SealedWorkflowRunScript =
+  /** This install sealed the run, and the file still hashes to the sealed fingerprint. */
+  | { readonly kind: "sealed"; readonly source: string; readonly fingerprint: string }
+  /** No seal of this install covers the run: the record and script may have come with the repository. */
+  | { readonly kind: "unsealed" }
+  /** This install sealed the run, but the file changed since, as fixing a script error does. */
+  | { readonly kind: "changed" }
+  /** This install sealed the run, but the file cannot be read. */
+  | { readonly kind: "unavailable"; readonly error: unknown };
+
+/**
+ * An inline run's persisted script, read only after the record's seal verifies under this install's key and
+ * returned only while it still hashes to the sealed fingerprint: a repository can ship a record and script of
+ * its own. An error checking the seal, such as a malformed key, propagates.
+ */
+export async function readSealedWorkflowRunScript(cwd: string, record: WorkflowRunRecord): Promise<SealedWorkflowRunScript> {
+  const fingerprint = record.workflow.sourceFingerprint;
+  if (fingerprint === undefined || record.scriptSeal === undefined) return { kind: "unsealed" };
+  if (!(await verifyWorkflowRunScriptSeal(workflowRunSealInput(record, fingerprint), record.scriptSeal))) return { kind: "unsealed" };
+  let source: string;
+  try {
+    source = await readWorkflowRunScript(cwd, record.runId);
+  } catch (error) {
+    return { kind: "unavailable", error };
+  }
+  return inlineScriptFingerprint(source) === fingerprint ? { kind: "sealed", source, fingerprint } : { kind: "changed" };
 }
 
 async function loadWorkflowRunRecord(path: string): Promise<WorkflowRunRecord | undefined> {

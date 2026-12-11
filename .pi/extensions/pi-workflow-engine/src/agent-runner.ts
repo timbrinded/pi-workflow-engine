@@ -255,7 +255,7 @@ function refuseBeforeQueue(rc: RunContext, reserve: boolean): void {
  * stopped; one that may replay needs none of them yet.
  */
 function assertAdmissible(rc: RunContext, reserve: boolean): void {
-  rc.usageLimitBreaker?.assertClosed();
+  if (rc.usageLimit?.kind === "breaker") rc.usageLimit.breaker.assertClosed();
   assertWorkflowBudgetAvailable(rc.budget, reserve);
   rc.agentLimiter.assertAvailable();
 }
@@ -292,7 +292,7 @@ function createAgentLiveScope(rc: RunContext, label: string, timeoutMs: number) 
     softDeadline: softDeadline.signal,
     admit() {
       // A call that missed its journal entry is checked here, since it skipped the checks before its queue.
-      rc.usageLimitBreaker?.assertClosed();
+      if (rc.usageLimit?.kind === "breaker") rc.usageLimit.breaker.assertClosed();
       rc.agentLimiter.admit(controller.signal);
       if (timerStarted) return;
       timerStarted = true;

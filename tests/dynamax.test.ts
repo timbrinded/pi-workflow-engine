@@ -26,7 +26,6 @@ import {
   applyDynamaxPromptSection,
   createDynamaxTurnBudget,
   formatTurnBudgetLine,
-  holdTurnBudget,
   parseBudgetDirective,
   resolveTurnBudget,
   type DynamaxHandle,
@@ -595,15 +594,15 @@ test("sticky Dynamax is a standing default, distinct from the one-request opt-in
 test("only sticky Dynamax permits backgrounding an independent phase, in constant reminder text", () => {
   assert.match(DYNAMAX_STICKY_REMINDER, /independent long-running phase with background: true; its completion wakes you/);
   assert.match(DYNAMAX_STICKY_REMINDER, /share a wakeGroup wake you once, when the last of them settles/);
-  // A background run holds the whole turn pool, so concurrent work belongs in one run.
-  assert.match(DYNAMAX_STICKY_REMINDER, /background run holds all that is left of it until it settles, so no other run can start meanwhile: put work that should run at the same time in one run's api\.parallel/);
+  // Runs share the turn pool live, so concurrent runs need no warning that one holds the pool.
+  assert.doesNotMatch(DYNAMAX_STICKY_REMINDER, /holds all|api\.parallel/);
   // The one-request opt-in keeps the tool guideline's rule: background only when the user asks.
   assert.doesNotMatch(DYNAMAX_REMINDER, /background/);
   assert.doesNotMatch(DYNAMAX_CONTINUATION_REMINDER, /background: true/);
   assert.match(DYNAMAX_CONTINUATION_REMINDER, /continues the dynamax request whose background workflow just finished/);
 });
 
-test("a background wake continues a one-shot Dynamax request in the custom-message turn it starts, with what its pool left", async () => {
+test("a background wake continues a one-shot Dynamax request in the custom-message turn it starts, on its request's pool", async () => {
   const captured = captureDynamax("ctrl+shift+x");
   const input = captured.handlers.get("input")?.[0];
   if (!input) throw new Error("expected the Dynamax input handler");
@@ -622,12 +621,13 @@ test("a background wake continues a one-shot Dynamax request in the custom-messa
   assert.equal(captured.handle.turnBudget(ctx), undefined);
 
   // The background run the request started finishes and its delivery wakes the agent.
-  captured.handle.armContinuation(ctx, { budgetRemaining: 120_000, requestedAt: 1 });
+  const requestPool = createDynamaxTurnBudget(500_000);
+  captured.handle.armContinuation(ctx, { pool: requestPool, requestedAt: 1 });
   assert.equal(captured.handle.isActive(ctx), true);
   assert.equal(ui.statuses.get(DYNAMAX_STATUS_KEY), "◆ dynamax · this turn");
   assert.equal(await run("custom"), DYNAMAX_CONTINUATION_REMINDER);
-  // The woken turn gets the pool its run left, and is active, so a background run it starts wakes the agent in turn.
-  assert.equal(captured.handle.turnBudget(ctx)?.total, 120_000);
+  // The woken turn draws on the request's pool, and is active, so a background run it starts wakes the agent in turn.
+  assert.equal(captured.handle.turnBudget(ctx), requestPool);
   assert.equal(captured.handle.isActive(ctx), true);
   await settle();
   assert.equal(captured.handle.isActive(ctx), false);
@@ -640,13 +640,16 @@ test("a background wake continues a one-shot Dynamax request in the custom-messa
   assert.equal(captured.handle.turnBudget(ctx), undefined);
   await settle();
 
-  // While this process holds the request's own pool, the woken turn draws on it rather than on a copy, so what
-  // its runs spend and what running runs return stay in one account.
+  // The woken turn draws on the request's own pool rather than on a copy, so what its runs spend and what the
+  // request's runs still running spend stay in one account.
   const pool = createDynamaxTurnBudget(500_000);
-  pool.reserve(500_000).settle(80_000);
-  captured.handle.armContinuation(ctx, { budgetRemaining: 420_000, pool, requestedAt: 1 });
+  let stillRunning = 80_000;
+  pool.attach(() => stillRunning);
+  captured.handle.armContinuation(ctx, { pool, requestedAt: 1 });
   assert.equal(await run("custom"), DYNAMAX_CONTINUATION_REMINDER);
   assert.equal(captured.handle.turnBudget(ctx), pool);
+  stillRunning = 90_000;
+  assert.equal(captured.handle.turnBudget(ctx)?.remaining(), 410_000);
   await settle();
 });
 
@@ -662,13 +665,15 @@ test("waking deliveries sent together each continue the request in their own wok
 
   // Two ungrouped runs settle while the agent works; one agent_settled flush sends both deliveries, and pi then
   // starts one woken turn per delivery, in order.
-  captured.handle.armContinuation(ctx, { budgetRemaining: 10_000, requestedAt: 1 });
-  captured.handle.armContinuation(ctx, { budgetRemaining: 90_000, requestedAt: 1 });
+  const first = createDynamaxTurnBudget(10_000);
+  const second = createDynamaxTurnBudget(90_000);
+  captured.handle.armContinuation(ctx, { pool: first, requestedAt: 1 });
+  captured.handle.armContinuation(ctx, { pool: second, requestedAt: 1 });
   assert.equal(await run("custom"), DYNAMAX_CONTINUATION_REMINDER);
-  assert.equal(captured.handle.turnBudget(ctx)?.total, 10_000, "the first wake keeps its own run's pool");
+  assert.equal(captured.handle.turnBudget(ctx), first, "the first wake keeps its own run's pool");
   await settle();
   assert.equal(await run("custom"), DYNAMAX_CONTINUATION_REMINDER, "the second wake still continues the request");
-  assert.equal(captured.handle.turnBudget(ctx)?.total, 90_000);
+  assert.equal(captured.handle.turnBudget(ctx), second);
   await settle();
   assert.equal(captured.handle.isActive(ctx), false);
 });
@@ -686,7 +691,7 @@ test("after /workflow:dynamax off, a wake from a run requested earlier continues
 
   const before = Date.now();
   await command.handler("off", ctx);
-  captured.handle.armContinuation(ctx, { budgetRemaining: 50_000, requestedAt: before });
+  captured.handle.armContinuation(ctx, { pool: createDynamaxTurnBudget(50_000), requestedAt: before });
   assert.equal(captured.handle.isActive(ctx), false, "the user's off outranks the run's request");
   assert.equal(ui.statuses.get(DYNAMAX_STATUS_KEY), undefined);
   assert.equal(await run("custom"), undefined);
@@ -698,7 +703,7 @@ test("after /workflow:dynamax off, a wake from a run requested earlier continues
 
 test("a user prompt drops pending continuations, sticky mode keeps its own text, and off clears them", () => {
   const typed = createDynamaxState();
-  typed.continuations.push({ budgetRemaining: 5_000 }, {});
+  typed.continuations.push({ pool: createDynamaxTurnBudget(5_000) }, {});
   assert.equal(takeDynamaxContinuation(typed, "user"), undefined);
   assert.deepEqual(typed.continuations, [], "a typed prompt starts a new request");
   const user: Record<string, string> = {};
@@ -809,58 +814,47 @@ test("a turn budget pool caps every run until it is spent; without one it adds n
   const pool = createDynamaxTurnBudget(50_000);
   assert.deepEqual(resolveTurnBudget(undefined, range), { kind: "budget", budget: undefined });
   assert.deepEqual(resolveTurnBudget(pool, range), { kind: "budget", budget: 50_000 });
-  pool.spend(30_000);
-  pool.spend(Number.NaN);
+  pool.attach(() => 30_000).settle();
+  pool.attach(() => Number.NaN).settle();
   assert.deepEqual(resolveTurnBudget(pool, range), { kind: "budget", budget: 20_000 });
   assert.deepEqual(resolveTurnBudget(createDynamaxTurnBudget(5_000_000), range), { kind: "budget", budget: 1_000_000 });
-  pool.spend(25_000);
+  pool.attach(() => 25_000).settle();
   assert.equal(pool.remaining(), 0);
-  assert.deepEqual(resolveTurnBudget(pool, range), { kind: "spent", total: 50_000, reserved: 0 });
+  assert.deepEqual(resolveTurnBudget(pool, range), { kind: "spent", total: 50_000, running: 0 });
 });
 
-test("a run holds its allotment from the turn pool and settles with what it spent, refunding the rest", () => {
+test("runs share the turn pool live: each one's spend counts as it happens and settles once, so none is counted twice", () => {
   const range = { min: 1, max: 1_000_000 };
   const pool = createDynamaxTurnBudget(50_000);
-  const lease = pool.reserve(50_000);
-  // While the run holds the pool, a run beside it would overspend it, so none may start.
+  let first = 0;
+  let second = 0;
+  const firstShare = pool.attach(() => first);
+  const secondShare = pool.attach(() => second);
+  // Both run at once, and neither holds the pool from the other: each sees what the other has spent so far.
+  assert.equal(pool.running(), 2);
+  assert.deepEqual(resolveTurnBudget(pool, range), { kind: "budget", budget: 50_000 });
+  first = 12_000;
+  second = 8_000;
+  assert.equal(pool.spent(), 20_000);
+  assert.equal(pool.remaining(), 30_000);
+  assert.equal(formatTurnBudgetLine(pool), "Turn budget: 30k of 50k output tokens left; 2 running workflow runs are still spending from it");
+
+  // A run settles with what it spent; its share stops reading live, and a second settle counts nothing.
+  firstShare.settle();
+  first = 40_000;
+  firstShare.settle();
+  assert.equal(pool.running(), 1);
+  assert.equal(pool.spent(), 20_000);
+  assert.equal(formatTurnBudgetLine(pool), "Turn budget: 30k of 50k output tokens left; 1 running workflow run is still spending from it");
+
+  // An overrun past the pool is still spent, and the pool never reports less than nothing left.
+  second = 45_000;
   assert.equal(pool.remaining(), 0);
-  assert.equal(pool.reserved(), 50_000);
-  assert.deepEqual(resolveTurnBudget(pool, range), { kind: "spent", total: 50_000, reserved: 50_000 });
-  assert.equal(formatTurnBudgetLine(pool), "Turn budget: 0 of 50k output tokens left; running background runs hold 50k and return what they do not spend");
-
-  lease.settle(12_000);
-  lease.settle(40_000);
-  assert.equal(pool.reserved(), 0);
-  assert.equal(pool.remaining(), 38_000, "only the first settle counts; the unspent 38k returns to the pool");
-  assert.equal(formatTurnBudgetLine(pool), "Turn budget: 38k of 50k output tokens left");
-
-  // A hold never takes more than is left, and an overrun past it is still spent.
-  const next = pool.reserve(1_000_000);
-  assert.equal(pool.reserved(), 38_000);
-  next.settle(39_000);
+  assert.deepEqual(resolveTurnBudget(pool, range), { kind: "spent", total: 50_000, running: 1 });
+  secondShare.settle();
+  assert.equal(pool.spent(), 57_000);
   assert.equal(pool.remaining(), 0);
-  assert.equal(pool.reserved(), 0);
-});
-
-test("a run's budget is what the pool holds for it, so one that started after it was resolved cannot overspend the pool", () => {
-  const range = { min: 1, max: 1_000_000 };
-  const pool = createDynamaxTurnBudget(50_000);
-  const resolved = resolveTurnBudget(pool, range);
-  assert.deepEqual(resolved, { kind: "budget", budget: 50_000 });
-  // A background relaunch takes 30k before the resolved run starts.
-  const relaunch = pool.reserve(30_000);
-
-  const hold = holdTurnBudget(pool, 50_000, range.min);
-  assert.equal(hold.kind, "held");
-  assert.equal(hold.kind === "held" ? hold.budget : undefined, 20_000);
-  assert.equal(pool.reserved(), 50_000, "together the runs hold the pool, never more");
-
-  // Nothing left: the run does not start, and holds nothing.
-  assert.deepEqual(holdTurnBudget(pool, 50_000, range.min), { kind: "spent", total: 50_000, reserved: 50_000 });
-  assert.equal(pool.reserved(), 50_000);
-  relaunch.settle(0);
-  if (hold.kind === "held") hold.lease.settle(0);
-  assert.equal(pool.remaining(), 50_000);
+  assert.equal(formatTurnBudgetLine(pool), "Turn budget: 0 of 50k output tokens left");
 });
 
 test("the input hook sets the turn pool from user prompts only, and the run's settling clears it", async () => {

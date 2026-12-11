@@ -473,7 +473,7 @@ test("a background run treats a short 429 as a retryable throttle, not a usage-w
   const controller = new AbortController();
   const rc = createRunContext({
     createSession: sessions.createSession,
-    pauseOnProviderUsageLimit: true,
+    usageLimit: { kind: "pause" },
     signal: controller.signal,
   });
 
@@ -513,7 +513,7 @@ test("a background run pauses on a subscription window whose reset is hours away
   const controller = new AbortController();
   const rc = createRunContext({
     createSession: sessions.createSession,
-    pauseOnProviderUsageLimit: true,
+    usageLimit: { kind: "pause" },
     retryScheduler: { async sleep() {}, now: () => now },
     signal: controller.signal,
   });
@@ -756,7 +756,7 @@ test("a synchronous run that reaches a usage window admits no new agents, while 
     createSession: sessions.createSession,
     progress,
     semaphore: new Semaphore(2),
-    usageLimitBreaker: new UsageLimitBreaker(),
+    usageLimit: { kind: "breaker", breaker: new UsageLimitBreaker() },
     retryScheduler: { async sleep() {}, now: () => now },
     signal: controller.signal,
   });
@@ -808,7 +808,7 @@ test("a turn that hits a usage window stops its session's own retries, and the w
   await assert.rejects(
     () => runAgent(createRunContext({
       createSession: sync.createSession,
-      usageLimitBreaker: new UsageLimitBreaker(),
+      usageLimit: { kind: "breaker", breaker: new UsageLimitBreaker() },
       retryScheduler: { async sleep() {}, now: () => now },
     }), "prompt", { label: "sync" }),
     (error) => error instanceof WorkflowUsageLimitReachedError && !error.refused,
@@ -819,7 +819,7 @@ test("a turn that hits a usage window stops its session's own retries, and the w
   await assert.rejects(
     () => runAgent(createRunContext({
       createSession: background.createSession,
-      pauseOnProviderUsageLimit: true,
+      usageLimit: { kind: "pause" },
       retryScheduler: { async sleep() {}, now: () => now },
     }), "prompt", { label: "background" }),
     (error) => error instanceof WorkflowProviderUsageLimitError && error.details.resetAt === Date.parse("2026-12-10T15:00:00Z"),

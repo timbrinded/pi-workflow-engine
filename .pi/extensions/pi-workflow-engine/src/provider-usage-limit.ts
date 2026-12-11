@@ -130,15 +130,6 @@ export function lastAssistantError(messages: readonly unknown[]) {
   };
 }
 
-/** The usage window the last assistant message failed on, as the error that pauses a background run. */
-export function providerUsageLimitFromMessages(
-  messages: readonly unknown[],
-  now = Date.now(),
-): WorkflowProviderUsageLimitError | undefined {
-  const limit = providerLimitFromMessages(messages, now);
-  return limit?.kind === "usage-window" ? new WorkflowProviderUsageLimitError(limit.details) : undefined;
-}
-
 /** The provider limit the last assistant message failed on; undefined when it did not fail on one. */
 export function providerLimitFromMessages(messages: readonly unknown[], now = Date.now()): ProviderLimit | undefined {
   const failure = lastAssistantError(messages);
@@ -250,15 +241,13 @@ export function parseProviderResetHint(
   return {};
 }
 
-/** A rate limit, a 429, or a quota or usage window: wording a throttle and a usage window share. */
+/** A rate limit, a 429, or a quota or usage window: every usage window is also a provider limit. */
 function isProviderLimitMessage(message: string): boolean {
-  return /(?:GoUsageLimitError|FreeUsageLimitError|insufficient_quota|rate_limit_error|ResourceExhausted)/i.test(message)
+  return isUsageWindowMessage(message)
+    || /(?:rate_limit_error|ResourceExhausted)/i.test(message)
     || /\btoo many requests\b/i.test(message)
     || /\b(?:http|status(?: code)?|error)\s*[:=]?\s*429\b/i.test(message)
     || /\b429\b[^\n]*(?:rate|requests?|quota|limit)/i.test(message)
-    || /\b(?:usage|quota|monthly|weekly|daily)\s+(?:window\s+)?limit\b/i.test(message)
-    || /\bquota\s+(?:has\s+been\s+)?exceeded\b/i.test(message)
-    || /\bexceeded\b[^\n]*\bquota\b/i.test(message)
     || /\b(?:usage|rate)\s+limit\s+(?:(?:has\s+been|was)\s+)?(?:reached|exceeded)\b/i.test(message);
 }
 

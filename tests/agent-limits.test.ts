@@ -247,7 +247,7 @@ test("outside a resume, a call that could replay is refused before it queues, so
   const breaker = new UsageLimitBreaker();
   breaker.trip({ stopReason: "error", providerMessage: "usage window", provider: "anthropic" });
   await assert.rejects(
-    runAgent(createRunContext({ cwd: process.cwd(), createSession, usageLimitBreaker: breaker, progress }), "summarize", { label: "toolless", tools: [] }),
+    runAgent(createRunContext({ cwd: process.cwd(), createSession, usageLimit: { kind: "breaker", breaker }, progress }), "summarize", { label: "toolless", tools: [] }),
     WorkflowUsageLimitReachedError,
   );
 

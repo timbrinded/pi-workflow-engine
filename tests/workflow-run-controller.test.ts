@@ -14,6 +14,7 @@ import {
   BackgroundWorkflowCoordinator,
   backgroundOrigin,
 } from "../.pi/extensions/pi-workflow-engine/src/background-workflows.ts";
+import { createSharedBudgetPool } from "../.pi/extensions/pi-workflow-engine/src/budget.ts";
 import { WorkflowAbortError, WorkflowPauseError } from "../.pi/extensions/pi-workflow-engine/src/cancellation.ts";
 import { WorkflowProviderUsageLimitError } from "../.pi/extensions/pi-workflow-engine/src/provider-usage-limit.ts";
 import { runResolvedWorkflow, runWorkflow } from "../.pi/extensions/pi-workflow-engine/src/engine.ts";
@@ -714,6 +715,21 @@ test("a project's saved script relaunches only from this install's sealed record
   }
 });
 
+function progressSnapshot(runId: string): WorkflowProgressSnapshot {
+  return {
+    runId,
+    title: "controller test",
+    startedAt: 1,
+    currentPhase: "Workflow",
+    phases: [],
+    counters: [],
+    summary: [],
+    lanes: [],
+    laneOverflow: [],
+    logs: [],
+  };
+}
+
 /** An inline run's record as the engine would write it, with whatever seal the caller claims. */
 function inlineRunRecord(
   runId: string,
@@ -787,12 +803,14 @@ test("provider-limit timers resume from the journal and manual stop cancels pend
   });
   background.onRunSettled((settledCtx, runId) => controller.runSettled(settledCtx, runId));
   const store = new ProjectWorkflowRunStore(cwd);
+  const pool = createSharedBudgetPool(40_000);
   try {
     await assert.rejects(runWorkflow(ctx as ExtensionContext, limited, "", {
       runId: "auto-resume-source",
       // Started under Dynamax in a wake group: its successor must wake the agent too, in the same group, and
-      // continue the same request.
-      background: backgroundOrigin(ctx, 1, true, { wakeGroup: "limits", dynamaxContinuation: true, turnBudgetRemaining: 40_000 }),
+      // continue the same request on its turn pool.
+      background: backgroundOrigin(ctx, 1, true, { wakeGroup: "limits", dynamaxContinuation: true }),
+      turnPool: pool,
       autoResumeOnUsageLimit: true,
       usageLimitMaxAttempts: 3,
     }), WorkflowProviderUsageLimitError);
@@ -811,8 +829,9 @@ test("provider-limit timers resume from the journal and manual stop cancels pend
     assert.equal(successor?.background?.origin.wakeOnComplete, true);
     assert.equal(successor?.background?.origin.wakeGroup, "limits");
     assert.equal(successor?.background?.origin.dynamaxContinuation, true);
-    // The source spent no output tokens, so the successor continues with the whole remainder, and may spend no more.
-    assert.equal(successor?.background?.origin.turnBudgetRemaining, 40_000);
+    // The source spent no output tokens, so the successor continues with the whole pool, which it draws on under
+    // the same id, so a later rebuild counts its spend too.
+    assert.deepEqual(successor?.turnPool, { id: pool.id, total: 40_000 });
     assert.equal(successor?.options.budget, 40_000);
     // The agent woken by the successor sees which of its runs this continues.
     const deliveredContent = () => branch.map((entry) => JSON.stringify(entry)).find((text) => text.includes(`Run ID: ${successor?.runId}`));
@@ -927,7 +946,21 @@ test("an automatic resume does not start once the Dynamax request it continues h
     log: (line) => logs.push(line),
   });
   const store = new ProjectWorkflowRunStore(cwd);
+  // Another run of the same request, which ran beside the source, spent the whole pool.
+  const pool = createSharedBudgetPool(5_000);
+  const spenderProgress = progressSnapshot("pool-spender");
+  const spender = transitionWorkflowRun(
+    createWorkflowRunRecord({ runId: "pool-spender", workflow: resumable, options: resolveWorkflowRunOptions({ turnPool: pool }, {}), progress: spenderProgress }),
+    { state: "running", progress: spenderProgress, at: 2 },
+  );
   try {
+    await store.save(transitionWorkflowRun(spender, {
+      state: "completed",
+      progress: spenderProgress,
+      usage: { agents: [], totals: { ...emptyWorkflowUsageTotals(), output: 5_000 }, assistantMessages: 0 },
+      result: { summary: "spent" },
+      at: 3,
+    }));
     await assert.rejects(runWorkflow(ctx as ExtensionContext, {
       ...resumable,
       default: async () => {
@@ -935,7 +968,8 @@ test("an automatic resume does not start once the Dynamax request it continues h
       },
     }, "", {
       runId: "spent-source",
-      background: backgroundOrigin(ctx, 1, true, { dynamaxContinuation: true, turnBudgetRemaining: 0 }),
+      background: backgroundOrigin(ctx, 1, true, { dynamaxContinuation: true }),
+      turnPool: pool,
       autoResumeOnUsageLimit: true,
       usageLimitMaxAttempts: 3,
     }), WorkflowProviderUsageLimitError);

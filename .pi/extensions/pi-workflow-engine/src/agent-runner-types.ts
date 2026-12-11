@@ -77,13 +77,13 @@ interface RunContextBase {
   agentLimiter: WorkflowAgentLimiter;
   agentTimeoutMs: number;
   agentRetries: number;
-  /** A background run pauses on a provider usage window, resumable from its journal once the window resets. */
-  pauseOnProviderUsageLimit?: boolean;
   /**
-   * A synchronous run instead stops admitting live agents once one reaches a usage window: later calls reject with
-   * a recoverable `WORKFLOW_PROVIDER_USAGE_LIMIT` while running agents finish. Sub-workflows share their parent's.
+   * What the run does when an agent reaches a provider usage window. `pause`: a background run pauses, resumable
+   * from its journal once the window resets. `breaker`: a synchronous run stops admitting live agents, so later
+   * calls reject with a recoverable `WORKFLOW_PROVIDER_USAGE_LIMIT` while running agents finish; sub-workflows share
+   * their parent's breaker. Unset, a usage window stays an ordinary provider failure.
    */
-  usageLimitBreaker?: UsageLimitBreaker;
+  usageLimit?: { readonly kind: "pause" } | { readonly kind: "breaker"; readonly breaker: UsageLimitBreaker };
   /**
    * Per-provider cooldowns a throttled turn starts and new live agents wait out, shared across runs. Unset, nothing
    * cools down.

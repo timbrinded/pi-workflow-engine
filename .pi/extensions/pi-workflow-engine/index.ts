@@ -26,7 +26,6 @@ import type { PerfSink } from "./src/perf.ts";
 import type { DiscoverWorkflowsOptions } from "./src/discovery.ts";
 import {
   formatTurnBudgetLine,
-  holdTurnBudget,
   registerDynamax,
   resolveTurnBudget,
   turnBudgetSpentMessage,
@@ -86,7 +85,7 @@ import {
   WORKFLOW_RUNS_WAIT_MAX_MS,
 } from "./src/workflow-runs-tool.ts";
 import { isWakeGroup } from "./src/workflow-run-background.ts";
-import { sessionWorkflowRunIds, WORKFLOW_RESULT_CUSTOM_TYPE } from "./src/session-workflow-runs.ts";
+import { sessionWorkflowRunIds, WORKFLOW_FAILED_ERROR, WORKFLOW_RESULT_CUSTOM_TYPE } from "./src/session-workflow-runs.ts";
 import { loadResumeArgs } from "./src/workflow-run-args.ts";
 import { resolveWorkflowRunInputs } from "./src/workflow-run-inputs.ts";
 import { registerWorkflowLedger } from "./src/workflow-ledger.ts";
@@ -180,7 +179,7 @@ const WORKFLOW_OPTION_COMPLETIONS = [
   { value: "--no-result-viewer", description: "Skip supported result viewers" },
   { value: "--resume-edited", description: "Allow resume after workflow source edits" },
   { value: "--concurrency=", description: "Set the global subagent concurrency cap" },
-  { value: "--parallel-limit=", description: "Set the parallel submission limit" },
+  { value: "--parallel-limit=", description: "Set the parallel()/pipeline() in-flight limit" },
   { value: "--max-agents=", description: "Set the maximum admitted live agents" },
   { value: "--agent-timeout-ms=", description: "Set the timeout for each agent attempt" },
   { value: "--agent-retries=", description: "Restart an agent after pi's in-session turn retries are exhausted" },
@@ -324,14 +323,14 @@ function workflowToolError<TDetails>(text: string, details: TDetails): WorkflowT
   return { content: [{ type: "text", text }], details, isError: true };
 }
 
-/** The user's turn pool has less than a run's minimum left; `reserved` of it is held by running background runs. */
+/** The user's turn pool has less than a run's minimum left; `running` runs still draw on it. */
 function turnBudgetSpentResult(
   total: number,
-  reserved: number,
-): WorkflowToolErrorResult<{ readonly error: "turn_budget_spent"; readonly total: number; readonly reserved?: number }> {
+  running: number,
+): WorkflowToolErrorResult<{ readonly error: "turn_budget_spent"; readonly total: number; readonly running?: number }> {
   return workflowToolError(
-    turnBudgetSpentMessage(total, reserved),
-    reserved > 0 ? { error: "turn_budget_spent", total, reserved } : { error: "turn_budget_spent", total },
+    turnBudgetSpentMessage(total, running),
+    running > 0 ? { error: "turn_budget_spent", total, running } : { error: "turn_budget_spent", total },
   );
 }
 
@@ -719,10 +718,10 @@ function registerWorkflowTool(
     // run would lose its tool row, hit the script's output cap, and parallel runs would each get their own
     // concurrency cap. It also stays declared under `codemode.mode: "only"`, which hides direct tools.
     exposure: "model-only",
-    // A message's workflow calls run one after another, so each one's budget is what the turn pool really has
-    // left after the runs before it, and each run alone holds its concurrency cap; `parallel` inside one script
-    // and background runs stay the ways to run work at once.
-    executionMode: "sequential",
+    // No `executionMode: "sequential"`: a message's workflow calls may run at once. They draw on one live turn
+    // pool, which counts every running run's spend as its agents' turns end, and the process-wide agent cap
+    // bounds their agents together, so serializing them would only slow the turn (and every other tool call in
+    // the message with them).
     reachesTools: workflowToolReach,
     promptGuidelines: [
       "Use workflow only when the user opted into workflow orchestration via `dynamax`, sticky `/workflow:dynamax`, an explicit request to run/author a workflow, or a command/skill instruction.",
@@ -761,7 +760,7 @@ function registerWorkflowTool(
       parallelSubmissionLimit: Type.Optional(
         Type.Number({
           description:
-            "How many parallel() thunks start ahead of a free concurrency slot; default twice the concurrency. Leave unset unless the user asks or a provider rate-limits: the concurrency cap already bounds running agents",
+            "How many parallel() thunks, and pipeline() item chains, each call keeps in flight at once (running or waiting for a concurrency slot); default twice the concurrency. Leave unset unless the user asks or a provider rate-limits: the concurrency cap already bounds running agents",
         }),
       ),
       maxAgents: Type.Optional(
@@ -822,7 +821,7 @@ function registerWorkflowTool(
       inputFromRun: Type.Optional(
         Type.Union([Type.String({ minLength: 1 }), Type.Array(Type.String({ minLength: 1 }), { minItems: 1 })], {
           description:
-            "Run ID, or a list of them, of completed workflow runs whose results this conversation received: the script reads each run's full result, uncut, as `api.fromRuns[runId]`. Use it to hand one phase's result to the next instead of copying it into args or the script",
+            "Run ID, or a list of them, of completed workflow runs whose results this conversation received: the script reads each run's result as its record keeps it, uncut but with keys such as `message`, `prompt` and `env` reading \"[redacted]\", as `api.fromRuns[runId]`. Use it to hand one phase's result to the next instead of copying it into args or the script",
         }),
       ),
       wakeGroup: Type.Optional(
@@ -870,7 +869,7 @@ function registerWorkflowTool(
       }
       const turnBudget = dynamax.turnBudget(ctx);
       const budget = resolveTurnBudget(turnBudget, { min: WORKFLOW_BUDGET_MIN, max: WORKFLOW_BUDGET_MAX });
-      if (budget.kind === "spent") return turnBudgetSpentResult(budget.total, budget.reserved);
+      if (budget.kind === "spent") return turnBudgetSpentResult(budget.total, budget.running);
       let fromRuns: readonly WorkflowRunInput[] | undefined;
       if (params.inputFromRun !== undefined) {
         // Only runs this session received a result for: a run id read from elsewhere may name a planted record.
@@ -891,7 +890,8 @@ function registerWorkflowTool(
         if (kept.kind === "unverified") {
           return workflowToolError(
             `Cannot reuse run ${resumeFromRunId}'s args: ${kept.reason}. Pass its args again to resume it.`,
-            { error: "unverified_resume_args", runId: resumeFromRunId, reason: kept.reason },
+            // Never under runId: the session's run list reads that key, and the id the host passed may name a planted record.
+            { error: "unverified_resume_args", resumeFromRunId, reason: kept.reason },
           );
         }
         if (kept.kind === "sealed") {
@@ -910,6 +910,8 @@ function registerWorkflowTool(
         usageLimitMaxAttempts: params.usageLimitMaxAttempts,
         usageLimitMaxDelayMs: params.usageLimitMaxDelayMs,
         budget: budget.budget,
+        // The run draws on the turn pool live, beside every other run of the turn, sync or background.
+        turnPool: turnBudget,
         perf: params.perf,
         resumeFromRunId,
         fromRuns,
@@ -943,15 +945,12 @@ function registerWorkflowTool(
           name: resultName,
           options: runOptions,
           // Under Dynamax the agent is orchestrating, so its completion starts a turn to act on the result,
-          // and that turn continues this request with what the turn pool has left.
+          // and that turn continues this request on the same turn pool.
           wakeOnComplete: orchestrating,
           delivery: {
             wakeGroup: params.wakeGroup,
             dynamaxContinuation: orchestrating,
-            turnBudgetRemaining: orchestrating ? turnBudget?.remaining() : undefined,
           },
-          // The run holds its budget from the pool until it finishes, then returns what it did not spend.
-          turnPool: turnBudget,
           argsReusedFromRunId,
           async execute(backgroundCtx, backgroundOptions, remember) {
             const envelope = await executeResolvedWorkflow(
@@ -986,12 +985,6 @@ function registerWorkflowTool(
       // A failed run still reports its Health block and the call that resumes it.
       let report: WorkflowRunReport = {};
       let envelope: WorkflowResultEnvelope;
-      const hold = turnBudget === undefined || budget.budget === undefined
-        ? undefined
-        : holdTurnBudget(turnBudget, budget.budget, WORKFLOW_BUDGET_MIN);
-      if (hold?.kind === "spent") return turnBudgetSpentResult(hold.total, hold.reserved);
-      const lease = hold?.lease;
-      const heldRunOptions = hold === undefined ? runOptions : { ...runOptions, budget: hold.budget };
       try {
         const settled = await executeResolvedWorkflow(
           pi,
@@ -999,7 +992,7 @@ function registerWorkflowTool(
           resultName,
           mod,
           resultArgs,
-          { ...heldRunOptions, hostTools, onUsageSnapshot, onRunMetadata },
+          { ...runOptions, hostTools, onUsageSnapshot, onRunMetadata },
           { perfRecorder, onSettled: (settledReport) => { report = settledReport; } },
         );
         envelope = argsReusedFromRunId === undefined ? settled : { ...settled, argsReusedFromRunId };
@@ -1017,11 +1010,9 @@ function registerWorkflowTool(
           ? {}
           : { runId: run.runId, ...(run.resumedFromRunId === undefined ? {} : { resumedFromRunId: run.resumedFromRunId }) };
         return {
-          ...workflowToolError(text, { error: "workflow_failed", name: resultName, message, ...failedRun }),
+          ...workflowToolError(text, { error: WORKFLOW_FAILED_ERROR, name: resultName, message, ...failedRun }),
           usage: workflowUsageForPi(spent),
         };
-      } finally {
-        lease?.settle(spent?.totals.output ?? 0);
       }
       reviewSessions.remember(ctx, envelope, runOptions);
       return {
@@ -1032,10 +1023,11 @@ function registerWorkflowTool(
       };
     },
   });
-  // Every workflow result, refusals included, ends with what the user's turn pool has left, so the host sizes
-  // its next run from the pool rather than from the run budgets it saw.
+  // Every workflow result, refusals included, and every workflow_runs result ends with what the user's turn pool
+  // has left right now, running runs' spend so far included, so the host sizes its next run from the pool rather
+  // than from the run budgets it saw.
   pi.on("tool_result", (event, ctx) => {
-    if (event.toolName !== WORKFLOW_TOOL_NAME) return undefined;
+    if (event.toolName !== WORKFLOW_TOOL_NAME && event.toolName !== WORKFLOW_RUNS_TOOL_NAME) return undefined;
     const pool = dynamax.turnBudget(ctx);
     if (pool === undefined) return undefined;
     return { content: [...event.content, { type: "text", text: formatTurnBudgetLine(pool) }] };
@@ -1051,7 +1043,7 @@ function registerWorkflowRunsTool(pi: ExtensionAPI, backgroundWorkflows: Backgro
     name: WORKFLOW_RUNS_TOOL_NAME,
     label: "Workflow runs",
     description:
-      "List, check, wait on, or stop workflow runs. `list`: this session's active runs and the project's recent runs. `status`: one run's digest (a live run's health so far, phase, running agents and recent log; a finished run's outcome, health and resume call). `wait`: block until the run settles, or with until: \"phase\" until its phase changes, for at most waitMs, then return its digest. `stop`: stop a background run this session started.",
+      "List, check, wait on, or stop workflow runs. `list`: this session's active runs and the project's recent runs. `status`: one run's digest (a live run's health so far, phase, running agents and recent log; a finished run's outcome, health, result (for runs this session started or received) and resume call). `wait`: block until the run settles, or with until: \"phase\" until its phase changes, for at most waitMs, then return its digest. `stop`: stop a background run this session started.",
     promptSnippet: "List, check, wait on, or stop workflow runs",
     // Like the workflow tool, a top-level model action: a wait inside a codemode script would hold one of pi's
     // two script slots for its whole duration.

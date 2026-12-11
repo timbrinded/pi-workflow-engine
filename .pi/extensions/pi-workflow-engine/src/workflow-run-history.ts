@@ -1,7 +1,7 @@
 import { truncateText } from "./text.ts";
 import { formatWorkflowUsageLine } from "./usage.ts";
 import type { WorkflowRunRecord } from "./workflow-run-record.ts";
-import { formatDuration } from "./ui/workflow-format.ts";
+import { formatDuration, workflowRunPhase } from "./ui/workflow-format.ts";
 
 export const WORKFLOW_RUN_HISTORY_LIMIT = 50;
 export const WORKFLOW_RUN_DETAIL_AGENT_LIMIT = 100;
@@ -196,7 +196,7 @@ export function formatWorkflowRunDetails(
     `State: ${record.state.toUpperCase()}`,
     `Age: ${formatDuration(Math.max(0, now - record.createdAt))}`,
     `Duration: ${formatWorkflowRunDuration(record, now)}`,
-    `Phase: ${record.progress.currentPhase}`,
+    `Phase: ${workflowRunPhase(record.progress)}`,
     `Actions: ${availableWorkflowRunActions(record, runs).join(", ")}`,
   ];
   const resumedAs = runs.resumedAs.get(record.runId);

@@ -34,6 +34,7 @@ import {
   WorkflowProviderUsageLimitError,
   WorkflowUsageLimitReachedError,
   type ProviderUsageLimitDetails,
+  type UsageLimitBreaker,
 } from "./provider-usage-limit.ts";
 import { AgentOutputLimit, wrapUpMessage, type AgentTurnVerdict } from "./agent-output-limit.ts";
 import { agentMaxOutputTokens, AgentTurnWatch, type AgentLifecycle, type AgentLifecycleWrapUpReason } from "./agent-lifecycle.ts";
@@ -282,14 +283,13 @@ export async function promptAgentSession(input: {
       throw overrun ?? usageWindowError(rc, usageWindow) ?? error;
     });
     if (overrun) throw overrun;
-    const now = retryClockNow(rc.retryScheduler);
-    const limit = rc.usageLimitBreaker === undefined ? undefined : providerLimitFromMessages(session.messages, now);
+    // One classification for both modes, unless a turn's end already noted the window.
+    const limit = usageWindow !== undefined || rc.usageLimit === undefined
+      ? undefined
+      : providerLimitFromMessages(session.messages, retryClockNow(rc.retryScheduler));
     const window = usageWindowError(rc, usageWindow ?? (limit?.kind === "usage-window" ? limit.details : undefined));
     if (window) throw window;
-    const failure = providerErrorFromMessages(session.messages, {
-      pauseOnUsageLimit: rc.pauseOnProviderUsageLimit,
-      now,
-    });
+    const failure = providerErrorFromMessages(session.messages);
     if (failure) throw failure;
   };
 
@@ -383,21 +383,26 @@ function noteProviderLimit(rc: RunContext, message: AssistantMessage): ProviderU
   const limit = classifyProviderLimit(failure, retryClockNow(rc.retryScheduler));
   if (limit?.kind === "throttle") throttleProvider(rc, limit);
   if (limit?.kind !== "usage-window") return undefined;
-  if (rc.usageLimitBreaker !== undefined) usageLimitReached(rc, limit.details);
-  return rc.usageLimitBreaker !== undefined || rc.pauseOnProviderUsageLimit ? limit.details : undefined;
+  if (rc.usageLimit?.kind === "breaker") usageLimitReached(rc, rc.usageLimit.breaker, limit.details);
+  return rc.usageLimit === undefined ? undefined : limit.details;
 }
 
 /** The error an agent that hit a usage window throws: a refusal-class error in a synchronous run, a pause in a background one. */
 function usageWindowError(rc: RunContext, window: ProviderUsageLimitDetails | undefined): Error | undefined {
-  if (window === undefined) return undefined;
-  if (rc.usageLimitBreaker !== undefined) return usageLimitReached(rc, window);
-  return rc.pauseOnProviderUsageLimit ? new WorkflowProviderUsageLimitError(window) : undefined;
+  if (window === undefined || rc.usageLimit === undefined) return undefined;
+  return rc.usageLimit.kind === "breaker"
+    ? usageLimitReached(rc, rc.usageLimit.breaker, window)
+    : new WorkflowProviderUsageLimitError(window);
 }
 
 /** Stop the synchronous run admitting agents, once, and return the recoverable error the agent that hit it throws. */
-function usageLimitReached(rc: RunContext, details: ProviderUsageLimitDetails): WorkflowUsageLimitReachedError {
-  if (rc.usageLimitBreaker?.trip(details) === true) rc.diagnostics.recordUsageLimit(details, rc.progress);
-  return new WorkflowUsageLimitReachedError(rc.usageLimitBreaker?.reached() ?? details, false);
+function usageLimitReached(
+  rc: RunContext,
+  breaker: UsageLimitBreaker,
+  details: ProviderUsageLimitDetails,
+): WorkflowUsageLimitReachedError {
+  if (breaker.trip(details)) rc.diagnostics.recordUsageLimit(details, rc.progress);
+  return new WorkflowUsageLimitReachedError(breaker.reached() ?? details, false);
 }
 
 /**
