@@ -1,4 +1,5 @@
-import { resolve } from "node:path";
+import { realpath } from "node:fs/promises";
+import { dirname, relative, resolve, sep } from "node:path";
 import { runBoundedProcess, type BoundedProcessResult } from "./process-runner.ts";
 import { isPathWithin } from "./tree-fingerprint.ts";
 
@@ -45,11 +46,29 @@ export function isGitObjectId(value: string): boolean {
   return /^[0-9a-f]{40,64}$/i.test(value);
 }
 
-/** Resolve `git rev-parse --show-toplevel` output to a root that contains `cwd`. */
-export function parseGitTopLevel(output: string, cwd: string): string | undefined {
+/**
+ * Resolve `git rev-parse --show-toplevel` output to a root that contains `cwd`, spelled the way `cwd` is.
+ *
+ * Git prints the root with symlinks resolved, so a `cwd` reached through a symlink (macOS `/var` is
+ * `/private/var`) does not lexically sit inside it. Callers resolve paths against `cwd` and check them
+ * against the root, so the root comes back as the ancestor of `cwd` that is Git's root, falling back to
+ * Git's own spelling when no ancestor of `cwd` is.
+ */
+export async function parseGitTopLevel(output: string, cwd: string): Promise<string | undefined> {
   const withoutLf = output.endsWith("\n") ? output.slice(0, -1) : output;
   const value = withoutLf.endsWith("\r") ? withoutLf.slice(0, -1) : withoutLf;
   if (value.length === 0 || value.includes("\n") || value.includes("\0")) return undefined;
   const root = resolve(cwd, value);
-  return isPathWithin(root, cwd) ? root : undefined;
+  if (isPathWithin(root, cwd)) return root;
+
+  const [realRoot, realCwd] = await Promise.all([realpathOrUndefined(root), realpathOrUndefined(cwd)]);
+  if (realRoot === undefined || realCwd === undefined || !isPathWithin(realRoot, realCwd)) return undefined;
+  const depth = relative(realRoot, realCwd).split(sep).filter(Boolean).length;
+  let ancestor = resolve(cwd);
+  for (let level = 0; level < depth; level++) ancestor = dirname(ancestor);
+  return (await realpathOrUndefined(ancestor)) === realRoot ? ancestor : realRoot;
+}
+
+async function realpathOrUndefined(path: string): Promise<string | undefined> {
+  return await realpath(path).catch(() => undefined);
 }

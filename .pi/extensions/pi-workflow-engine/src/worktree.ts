@@ -452,7 +452,7 @@ async function createUnbornRepoSnapshot(options: {
     timeoutMs,
   });
   if (!rootProbe.ok) throw new Error(rootProbe.error);
-  const sourceRoot = parseGitTopLevel(rootProbe.stdout, options.repoCwd);
+  const sourceRoot = await parseGitTopLevel(rootProbe.stdout, options.repoCwd);
   if (!sourceRoot) throw new Error("unborn repository root probe returned an invalid path");
 
   const targetRoot = resolve(options.path);

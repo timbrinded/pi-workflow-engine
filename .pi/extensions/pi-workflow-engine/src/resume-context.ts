@@ -257,7 +257,7 @@ async function inspectRepository(
   if (!rootResult.ok) {
     return { kind: "unverifiable", reason: processFailureReason("git top-level probe", rootResult) };
   }
-  const root = parseGitTopLevel(rootResult.stdout, cwd);
+  const root = await parseGitTopLevel(rootResult.stdout, cwd);
   if (!root) return { kind: "unverifiable", reason: "git top-level probe returned an invalid path" };
   if (headResult.ok) {
     const head = headResult.stdout.trim();
