@@ -209,9 +209,8 @@ export type SealedWorkflowRunScript =
  * its own. An error checking the seal, such as a malformed key, propagates.
  */
 export async function readSealedWorkflowRunScript(cwd: string, record: WorkflowRunRecord): Promise<SealedWorkflowRunScript> {
-  const fingerprint = record.workflow.sourceFingerprint;
-  if (fingerprint === undefined || record.scriptSeal === undefined) return { kind: "unsealed" };
-  if (!(await verifyWorkflowRunScriptSeal(workflowRunSealInput(record, fingerprint), record.scriptSeal))) return { kind: "unsealed" };
+  const fingerprint = await sealedRecordFingerprint(record);
+  if (fingerprint === undefined) return { kind: "unsealed" };
   let source: string;
   try {
     source = await readWorkflowRunScript(cwd, record.runId);
@@ -219,6 +218,26 @@ export async function readSealedWorkflowRunScript(cwd: string, record: WorkflowR
     return { kind: "unavailable", error };
   }
   return inlineScriptFingerprint(source) === fingerprint ? { kind: "sealed", source, fingerprint } : { kind: "changed" };
+}
+
+/**
+ * Whether this install recorded the run: the record's seal verifies under this install's key. A repository can
+ * ship records of its own, but never a seal this install accepts. A seal that cannot be checked, such as under a
+ * malformed key, reads as none.
+ */
+export async function isSealedByThisInstall(record: WorkflowRunRecord): Promise<boolean> {
+  try {
+    return (await sealedRecordFingerprint(record)) !== undefined;
+  } catch {
+    return false;
+  }
+}
+
+/** The source fingerprint the record's seal covers, once that seal verifies; an error checking it propagates. */
+async function sealedRecordFingerprint(record: WorkflowRunRecord): Promise<string | undefined> {
+  const fingerprint = record.workflow.sourceFingerprint;
+  if (fingerprint === undefined || record.scriptSeal === undefined) return undefined;
+  return (await verifyWorkflowRunScriptSeal(workflowRunSealInput(record, fingerprint), record.scriptSeal)) ? fingerprint : undefined;
 }
 
 async function loadWorkflowRunRecord(path: string): Promise<WorkflowRunRecord | undefined> {

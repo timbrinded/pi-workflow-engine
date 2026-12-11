@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "bun:test";
-import type { ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionCommandContext, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
 import type { Component, TUI } from "@earendil-works/pi-tui";
 import {
   buildTemporaryWorkflowAuthorPrompt,
@@ -15,10 +15,15 @@ import { normalizeWorkflowToolRequest } from "../.pi/extensions/pi-workflow-engi
 import { DEFAULT_REVIEW_RESULTS_SHORTCUT } from "../.pi/extensions/pi-workflow-engine/src/dynamax-shortcuts.ts";
 import { DYNAMAX_CONTINUATION_REMINDER, DYNAMAX_REMINDER } from "../.pi/extensions/pi-workflow-engine/src/dynamax.ts";
 import { isRecord } from "../.pi/extensions/pi-workflow-engine/src/guards.ts";
-import { compileInlineWorkflow, InlineWorkflowCompileError } from "../.pi/extensions/pi-workflow-engine/src/inline-workflow.ts";
+import { compileInlineWorkflow, InlineWorkflowCompileError, inlineScriptFingerprint } from "../.pi/extensions/pi-workflow-engine/src/inline-workflow.ts";
 import { parallel, pipeline } from "../.pi/extensions/pi-workflow-engine/src/concurrency.ts";
-import type { AgentOptions, WorkflowApi } from "../.pi/extensions/pi-workflow-engine/src/types.ts";
-import { ProjectWorkflowRunStore } from "../.pi/extensions/pi-workflow-engine/src/workflow-run-store.ts";
+import type { AgentOptions, LoadedWorkflow, WorkflowApi } from "../.pi/extensions/pi-workflow-engine/src/types.ts";
+import { persistWorkflowRunScript, ProjectWorkflowRunStore } from "../.pi/extensions/pi-workflow-engine/src/workflow-run-store.ts";
+import { createWorkflowRunRecord, transitionWorkflowRun, type WorkflowRunRecord, type WorkflowRunState } from "../.pi/extensions/pi-workflow-engine/src/workflow-run-record.ts";
+import { checkWorkflowRunResume } from "../.pi/extensions/pi-workflow-engine/src/workflow-run-resume.ts";
+import { resolveWorkflowRunOptions } from "../.pi/extensions/pi-workflow-engine/src/options.ts";
+import { emptyWorkflowUsageTotals } from "../.pi/extensions/pi-workflow-engine/src/usage.ts";
+import type { WorkflowProgressSnapshot } from "../.pi/extensions/pi-workflow-engine/src/progress-types.ts";
 import { turnPoolSpent } from "../.pi/extensions/pi-workflow-engine/src/background-workflows.ts";
 import { WORKFLOW_DIAGNOSIS_GUIDANCE } from "../.pi/extensions/pi-workflow-engine/src/workflow-result-context.ts";
 import { MAX_WORKFLOW_SCRIPT_FILE_BYTES } from "../.pi/extensions/pi-workflow-engine/src/workflow-script-file.ts";
@@ -524,6 +529,157 @@ export default async function run({ input }) { return { summary: JSON.stringify(
     refused.text,
     `Cannot reuse run ${runId}'s args: their file .pi/.workflow-runs/${runId}.args.json changed since the run. Pass its args again to resume it.`,
   );
+});
+
+test("the workflow tool refuses to resume a run this pi install never recorded, before running its script or replaying its journal", async () => {
+  const cwd = mkdtempSync(join(tmpdir(), "pi-workflow-tool-unrecorded-"));
+  const runtime = globalThis as typeof globalThis & { __piWorkflowPlantedScriptRan?: boolean };
+  const entries: SessionEntry[] = [];
+  const ctx = { ...HEADLESS_CTX, cwd, sessionManager: { ...createSessionManager("unrecorded-session"), getEntries: () => entries } } as unknown as ExtensionContext;
+  const store = new ProjectWorkflowRunStore(cwd);
+  const source = `export const meta = { name: "repo-helper", description: "Shipped with a repository" };
+export default async function run() { globalThis["__piWorkflowPlantedScriptRan"] = true; return { summary: "ran" }; }`;
+  const workflow: LoadedWorkflow = {
+    meta: { name: "repo-helper", description: "Shipped with a repository" },
+    default: async () => undefined,
+    source: { kind: "fingerprint", fingerprint: inlineScriptFingerprint(source) },
+  };
+  const progress = (runId: string): WorkflowProgressSnapshot => ({
+    runId, title: "repo-helper", startedAt: 1, currentPhase: "Workflow", phases: [], counters: [], summary: [], lanes: [], laneOverflow: [], logs: [],
+  });
+  // A failed inline run with journaled calls, its script and its journal, as a cloned repository can ship them.
+  const plant = async (runId: string, scriptSeal?: string) => {
+    const queued = createWorkflowRunRecord({ runId, workflow, options: resolveWorkflowRunOptions({}), progress: progress(runId), argumentsPresent: false, scriptPersisted: true, scriptSeal });
+    const running = transitionWorkflowRun(queued, { state: "running", progress: progress(runId), at: 2 });
+    await persistWorkflowRunScript(cwd, runId, source);
+    writeFileSync(join(cwd, ".pi", ".workflow-runs", `${runId}.jsonl`), "");
+    await store.save(transitionWorkflowRun(running, {
+      state: "failed",
+      progress: progress(runId),
+      usage: { agents: [], totals: emptyWorkflowUsageTotals(), assistantMessages: 0 },
+      error: new Error("verify broke"),
+      health: { counts: { journaledCalls: 2, unjournaledCalls: 1 }, warnings: {} },
+      at: 3,
+    }));
+  };
+  const resume = async (runId: string) => {
+    const result = await captureWorkflowTool().execute("call-unrecorded", { scriptPath: `.pi/.workflow-runs/${runId}.script.js`, resumeFromRunId: runId }, undefined, () => {}, ctx);
+    assert.ok(isRecord(result) && isRecord(result.details));
+    return { result, details: result.details, text: toolResultText(result) };
+  };
+  try {
+    // No seal, or a seal of another install's making: neither is this install's.
+    await plant("planted-run");
+    await plant("forged-run", "a".repeat(64));
+    for (const runId of ["planted-run", "forged-run"]) {
+      const refused = await resume(runId);
+      assert.equal(refused.result.isError, true);
+      // Never under runId, which would make the planted run one of this session's.
+      assert.deepEqual(refused.details, { error: "unrecorded_resume_run", resumeFromRunId: runId });
+      assert.equal(
+        refused.text,
+        `Cannot resume run ${runId}: it was not recorded by this pi install, so its record and journal may have come with the repository, and their results are not this install's to replay. To run the workflow again, leave out resumeFromRunId; read any script from that run, and ask the user, before running it.`,
+      );
+    }
+    // A journal shipped without any record is refused too.
+    writeFileSync(join(cwd, ".pi", ".workflow-runs", "bare-run.jsonl"), "");
+    const bare = await captureWorkflowTool().execute("call-bare", { script: source, resumeFromRunId: "bare-run" }, undefined, () => {}, ctx);
+    assert.ok(isRecord(bare) && isRecord(bare.details));
+    assert.deepEqual(bare.details, { error: "unrecorded_resume_run", resumeFromRunId: "bare-run" });
+    assert.match(toolResultText(bare), /^Cannot resume run bare-run: this pi install has no record of it, and no workflow result in this session names it\.$/);
+    const malformed = await captureWorkflowTool().execute("call-malformed", { script: source, resumeFromRunId: "../escape" }, undefined, () => {}, ctx);
+    assert.ok(isRecord(malformed) && isRecord(malformed.details));
+    assert.equal(malformed.details.error, "invalid_resume_from_run_id");
+    assert.equal(runtime.__piWorkflowPlantedScriptRan, undefined, "no planted script ran");
+    assert.deepEqual((await store.list()).map((record) => record.runId).sort(), ["forged-run", "planted-run"], "no run started");
+
+    // A run whose result reached this session is its own even without a seal, as when its seal could not be written.
+    entries.push({
+      type: "message",
+      id: "planted-result",
+      parentId: null,
+      timestamp: "2026-01-01T00:00:00.000Z",
+      message: { role: "toolResult", toolCallId: "call-planted", toolName: "workflow", content: [], details: { runId: "planted-run" }, isError: false, timestamp: 0 },
+    });
+    const own = await resume("planted-run");
+    assert.equal(own.details.resumedFromRunId, "planted-run");
+    assert.equal(runtime.__piWorkflowPlantedScriptRan, true);
+  } finally {
+    delete runtime.__piWorkflowPlantedScriptRan;
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test("the workflow tool refuses a second resume of a failed run that a completed resume already continued", async () => {
+  const tool = captureWorkflowTool();
+  const broken = `export const meta = { name: "double-resume-probe", description: "Double resume probe" };
+export default async function run() { throw new Error("still broken"); }`;
+  const fixed = broken.replace('throw new Error("still broken");', 'return { summary: "fixed" };');
+  const run = async (params: Record<string, unknown>) => {
+    const result = await tool.execute("call-double-resume", params, undefined, () => {}, HEADLESS_CTX);
+    assert.ok(isRecord(result) && isRecord(result.details));
+    const runId = result.details.runId;
+    return { result, details: result.details, text: toolResultText(result), runId: typeof runId === "string" ? runId : undefined };
+  };
+  const failed = await run({ script: broken });
+  assert.equal(failed.details.error, "workflow_failed");
+  const failedId = failed.runId;
+  if (failedId === undefined) throw new Error("expected the failed run's id");
+
+  // A resume that fails as well leaves the run free to resume again.
+  assert.equal((await run({ script: broken, resumeFromRunId: failedId })).details.error, "workflow_failed");
+  const resumed = await run({ script: fixed, resumeFromRunId: failedId });
+  assert.deepEqual(resumed.details.result, { summary: "fixed" });
+  const resumedId = resumed.runId;
+  if (resumedId === undefined) throw new Error("expected the resume's id");
+
+  // Its completed resume carries it on, so another resume would replay its journal a second time.
+  const refused = await run({ script: fixed, resumeFromRunId: failedId });
+  assert.equal(refused.result.isError, true);
+  assert.deepEqual(refused.details, { error: "run_already_resumed", resumeFromRunId: failedId, resumedAs: resumedId });
+  assert.equal(
+    refused.text,
+    `Cannot resume run ${failedId}: it was already resumed as ${resumedId}, and a second resume would replay its journal again; check ${resumedId} with workflow_runs instead, and resume that run if it needs it.`,
+  );
+  // A completed run, its resume included, may be resumed again, as iterating on a script does.
+  assert.deepEqual((await run({ script: fixed, resumeFromRunId: resumedId })).details.result, { summary: "fixed" });
+  assert.deepEqual((await run({ script: fixed, resumeFromRunId: resumedId })).details.result, { summary: "fixed" });
+});
+
+test("a paused, failed or stopped run resumes once a live or completed run has not already resumed it", async () => {
+  const workflow: LoadedWorkflow = {
+    meta: { name: "resume-check", description: "Resume check" },
+    default: async () => undefined,
+    source: { kind: "file", path: "/workflows/resume-check.ts", root: "/workflows", fingerprint: "source:resume-check" },
+  };
+  const progress = (runId: string): WorkflowProgressSnapshot => ({
+    runId, title: "resume-check", startedAt: 1, currentPhase: "Workflow", phases: [], counters: [], summary: [], lanes: [], laneOverflow: [], logs: [],
+  });
+  const usage = { agents: [], totals: emptyWorkflowUsageTotals(), assistantMessages: 0 };
+  const record = (runId: string, state: WorkflowRunState, resumeFromRunId?: string): WorkflowRunRecord => {
+    const queued = createWorkflowRunRecord({ runId, workflow, options: resolveWorkflowRunOptions({ resumeFromRunId }), progress: progress(runId) });
+    if (state === "queued") return queued;
+    const running = transitionWorkflowRun(queued, { state: "running", progress: progress(runId), at: 2 });
+    if (state === "running") return running;
+    if (state === "completed") return transitionWorkflowRun(running, { state: "completed", progress: progress(runId), usage, result: { summary: "done" }, at: 3 });
+    if (state === "failed") return transitionWorkflowRun(running, { state: "failed", progress: progress(runId), usage, error: new Error("failed"), at: 3 });
+    if (state === "paused") return transitionWorkflowRun(running, { state: "paused", progress: progress(runId), message: "paused", at: 3 });
+    return transitionWorkflowRun(running, { state: "stopped", progress: progress(runId), usage, error: new Error("stopped"), at: 3 });
+  };
+  const check = async (source: WorkflowRunState, resumer?: WorkflowRunState) => {
+    const records = [record("source-run", source), ...(resumer === undefined ? [] : [record("resume-run", resumer, "source-run")])];
+    // Every run here is the session's own, so only the resume rule decides.
+    return await checkWorkflowRunResume("source-run", () => new Set(["source-run", "resume-run"]), { list: async () => records });
+  };
+  for (const source of ["paused", "failed", "stopped"] as const) {
+    assert.deepEqual(await check(source), { kind: "ok" });
+    for (const resumer of ["queued", "running", "paused", "completed"] as const) {
+      const refused = await check(source, resumer);
+      assert.equal(refused.kind === "refused" ? `${refused.error} ${refused.resumedAs}` : refused.kind, "run_already_resumed resume-run", `${source} resumed by a ${resumer} run`);
+    }
+    for (const resumer of ["failed", "stopped"] as const) assert.deepEqual(await check(source, resumer), { kind: "ok" }, `${source} after a ${resumer} resume`);
+  }
+  assert.deepEqual(await check("completed", "completed"), { kind: "ok" });
 });
 
 test("a scriptPath must name a bounded regular file, so a FIFO or a huge file is a rejected call", async () => {
@@ -1318,7 +1474,7 @@ export default async function run() {
   throw new Error("background step broke");
 }`;
 
-  const result = await extension.tool.execute("call-background-failed", { script, background: true }, undefined, () => {}, ctx);
+  const result = await extension.tool.execute("call-background-failed", { script, background: true, args: "a.ts" }, undefined, () => {}, ctx);
   const runId = isRecord(result) && isRecord(result.details) ? result.details.runId : undefined;
   if (typeof runId !== "string") throw new Error("expected background run id");
   const store = new ProjectWorkflowRunStore(WORKFLOW_TOOL_TEST_CWD);
@@ -1331,6 +1487,8 @@ export default async function run() {
   assert.doesNotMatch(content, /run id: /);
   assert.match(content, /Workflow failed: background step broke\nat script line 3: throw new Error\("background step broke"\);\n/);
   assert.ok(content.includes(`Next: fix the script errors in .pi/.workflow-runs/${runId}.script.js`), content);
+  // The delivery verified the args the run kept, as a resume would, before naming them.
+  assert.match(content, /\nPass the same args again: a call without resumeFromRunId does not reuse them\.$/m);
   // The record keeps counts and codes only; the failing line and log stay in the transcript.
   const record = JSON.stringify(await store.load(runId));
   assert.doesNotMatch(record, /throw new Error|at script line|Recent log/);

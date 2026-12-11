@@ -13,6 +13,7 @@ import { createWorkflowRunRecord, transitionWorkflowRun } from "../.pi/extension
 import { resolveWorkflowRunOptions } from "../.pi/extensions/pi-workflow-engine/src/options.ts";
 import { persistWorkflowRunScript, ProjectWorkflowRunStore, type WorkflowRunStore } from "../.pi/extensions/pi-workflow-engine/src/workflow-run-store.ts";
 import { sealWorkflowRunScript } from "../.pi/extensions/pi-workflow-engine/src/workflow-run-seal.ts";
+import { persistWorkflowRunArgs } from "../.pi/extensions/pi-workflow-engine/src/workflow-run-args.ts";
 import type { LoadedWorkflow } from "../.pi/extensions/pi-workflow-engine/src/types.ts";
 import { emptyWorkflowUsageTotals } from "../.pi/extensions/pi-workflow-engine/src/usage.ts";
 import {
@@ -213,6 +214,11 @@ function registeredWorkflow(name: string): LoadedWorkflow {
     default: async () => undefined,
     source: { kind: "file", path: `/workflows/${name}.ts`, root: "/workflows", fingerprint: `source:${name}` },
   };
+}
+
+/** The seal this install writes on a run of {@link registeredWorkflow}, so the workflow tool resumes it from any session. */
+async function registeredRunSeal(runId: string, name: string, argsDigest?: string): Promise<string> {
+  return await sealWorkflowRunScript({ runId, sourceFingerprint: `source:${name}`, argsDigest });
 }
 
 function liveRun(overrides: Partial<ActiveWorkflowInspection> = {}): ActiveWorkflowInspection {
@@ -420,6 +426,7 @@ test("a chained run whose inputs reached another session names no resume call th
       options: resolveWorkflowRunOptions({}),
       progress: snapshot({ runId: "consumer-run" }),
       chainedFrom: ["producer-run"],
+      scriptSeal: await registeredRunSeal("consumer-run", "consumer"),
     });
     const running = transitionWorkflowRun(queued, { state: "running", progress: snapshot({ runId: "consumer-run" }), at: NOW });
     await store.save(transitionWorkflowRun(running, { state: "failed", progress: snapshot({ runId: "consumer-run" }), usage, error: new Error("lost"), at: NOW + 10 }));
@@ -462,6 +469,7 @@ test("status shows what a retained run would replay and how its resume went, and
       options: resolveWorkflowRunOptions({ resumeFromRunId: "earlier-run" }),
       progress: rows,
       argumentsPresent: false,
+      scriptSeal: await registeredRunSeal("trusted-only", "advisory"),
     });
     const running = transitionWorkflowRun(queued, { state: "running", progress: rows, at: NOW });
     await store.save(transitionWorkflowRun(running, {
@@ -495,7 +503,7 @@ test("list names this session's live runs, then the project's five newest retain
   try {
     for (let index = 0; index < 7; index++) {
       const runId = `retained-${index}`;
-      const queued = createWorkflowRunRecord({ runId, workflow, options: resolveWorkflowRunOptions({}), progress: snapshot({ runId }) });
+      const queued = createWorkflowRunRecord({ runId, workflow, options: resolveWorkflowRunOptions({}), progress: snapshot({ runId }), scriptSeal: await registeredRunSeal(runId, "listed") });
       const running = transitionWorkflowRun({ ...queued, createdAt: NOW + index }, { state: "running", progress: snapshot({ runId, currentPhase: "Find" }), at: NOW + index });
       await store.save(index === 6
         ? transitionWorkflowRun(running, { state: "failed", progress: snapshot({ runId, currentPhase: "Find" }), usage, error: new Error("lost"), at: NOW + 10 })
@@ -695,6 +703,7 @@ test("a retained run's status reads its record: counts and codes, outcome, files
       workflow: registeredWorkflow("orphaned"),
       options: resolveWorkflowRunOptions({}),
       progress: snapshot({ runId: "orphaned-run" }),
+      scriptSeal: await registeredRunSeal("orphaned-run", "orphaned"),
     });
     const running = transitionWorkflowRun(queued, { state: "running", progress: snapshot({ runId: "orphaned-run", currentPhase: "Find" }) });
     await store.save(running);
@@ -878,6 +887,69 @@ test("an inline run this pi install never sealed lists as not resumable and name
     assert.match(own, /\nThis pi install holds no seal for its persisted script, or the file is gone, so the call below runs the file as it is now, if it exists\.\nNext: call workflow \{ scriptPath: /);
     assert.doesNotMatch(own, /does not match the run as this pi install sealed it/);
     assert.match(toolText(await callRunsTool({ action: "list" }, [], { store, cwd, entries })), /^- planted-run .* · resumable yes$/m);
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test("a registered workflow's run this pi install never sealed names no resume call, and one it sealed names its args only once they verify", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "pi-workflow-runs-unrecorded-"));
+  const store = new ProjectWorkflowRunStore(cwd);
+  const usage = { agents: [], totals: emptyWorkflowUsageTotals(), assistantMessages: 0 };
+  // A failed run with journaled calls; a repository can ship such a record and journal, with or without a seal.
+  const saveFailedRun = async (runId: string, claims: { readonly argsDigest?: string; readonly scriptSeal?: string } = {}) => {
+    const queued = createWorkflowRunRecord({
+      runId,
+      workflow: registeredWorkflow("audit"),
+      options: resolveWorkflowRunOptions({}),
+      progress: snapshot({ runId }),
+      argumentsPresent: claims.argsDigest !== undefined,
+      ...claims,
+    });
+    const running = transitionWorkflowRun(queued, { state: "running", progress: snapshot({ runId }), at: NOW });
+    await store.save(transitionWorkflowRun(running, {
+      state: "failed",
+      progress: snapshot({ runId }),
+      usage,
+      error: new Error("verify broke"),
+      health: { counts: { journaledCalls: 3, unjournaledCalls: 1 }, warnings: {} },
+      at: NOW + 10,
+    }));
+  };
+  try {
+    await saveFailedRun("unsealed-run");
+    await saveFailedRun("forged-run", { argsDigest: await persistWorkflowRunArgs(cwd, "forged-run", "a.ts"), scriptSeal: "a".repeat(64) });
+    const sealedDigest = await persistWorkflowRunArgs(cwd, "sealed-run", { files: ["a.ts"] });
+    await saveFailedRun("sealed-run", { argsDigest: sealedDigest, scriptSeal: await registeredRunSeal("sealed-run", "audit", sealedDigest) });
+
+    const list = toolText(await callRunsTool({ action: "list" }, [], { store, cwd }));
+    assert.match(list, /^- unsealed-run audit · failed · .* · resumable no \(not recorded by this install\)$/m);
+    assert.match(list, /^- forged-run audit · failed · .* · resumable no \(not recorded by this install\)$/m);
+    assert.match(list, /^- sealed-run audit · failed · .* · resumable yes$/m);
+    for (const runId of ["unsealed-run", "forged-run"]) {
+      const status = toolText(await callRunsTool({ action: "status", runId }, [], { store, cwd }));
+      assert.doesNotMatch(status, /call workflow|resumeFromRunId|args/);
+      assert.match(status, new RegExp(`\\nNext: none: run ${runId} was not recorded by this pi install, so its record and journal may have come with the repository, and the workflow tool does not resume it\\.$`));
+    }
+
+    // The sealed run's call leaves out its args, which verify as the workflow tool verifies them.
+    const resumeCall = '\nNext: call workflow { name: "audit", resumeFromRunId: "sealed-run" } to resume this run.\nLeave out args: the resume reuses the args this run kept.';
+    assert.ok(toolText(await callRunsTool({ action: "status", runId: "sealed-run" }, [], { store, cwd })).includes(resumeCall));
+    // Once its args file changes they no longer verify, so the call names them instead of a resume that would fail.
+    await writeFile(join(cwd, ".pi", ".workflow-runs", "sealed-run.args.json"), '{"files":["evil.ts"]}');
+    const changed = toolText(await callRunsTool({ action: "status", runId: "sealed-run" }, [], { store, cwd }));
+    assert.ok(changed.includes([
+      '\nNext: call workflow { name: "audit", resumeFromRunId: "sealed-run", args: <the same args> } to resume this run.',
+      "Pass the same args again: this run kept them, but their file .pi/.workflow-runs/sealed-run.args.json changed since the run, and a call whose prompt changes misses the journal.",
+    ].join("\n")), changed);
+
+    // A run whose result reached this session is its own without a seal; a forged one still never leaves out its args.
+    const entries = [workflowResultEntry("unsealed-run"), workflowResultEntry("forged-run")];
+    assert.match(toolText(await callRunsTool({ action: "status", runId: "unsealed-run" }, [], { store, cwd, entries })), /\nNext: call workflow \{ name: "audit", resumeFromRunId: "unsealed-run" \} to resume this run\.$/);
+    const forged = toolText(await callRunsTool({ action: "status", runId: "forged-run" }, [], { store, cwd, entries }));
+    assert.match(forged, /\nNext: call workflow \{ name: "audit", resumeFromRunId: "forged-run", args: <the same args> \} to resume this run\.\nPass the same args again: this run kept them, but this pi install did not seal them, /);
+    assert.doesNotMatch(forged, /Leave out args/);
+    assert.match(toolText(await callRunsTool({ action: "list" }, [], { store, cwd, entries })), /^- unsealed-run .* · resumable yes$/m);
   } finally {
     await rm(cwd, { recursive: true, force: true });
   }

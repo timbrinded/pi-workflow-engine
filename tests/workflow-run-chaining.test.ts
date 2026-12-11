@@ -120,6 +120,9 @@ test("a refused workflow call never adds the run id it names; only a run that fa
     // A refusal echoing the host's resumeFromRunId, in the old and the current form: it may name a planted record.
     toolError("workflow", { error: "unverified_resume_args", runId: "run-planted", reason: "the run did not keep them" }, "e1"),
     toolError("workflow", { error: "unverified_resume_args", resumeFromRunId: "run-planted", reason: "the run did not keep them" }, "e2"),
+    // A refused resume names the host's id, and the run that already resumed it, which a planted record may also name.
+    toolError("workflow", { error: "unrecorded_resume_run", resumeFromRunId: "run-planted" }, "e2a"),
+    toolError("workflow", { error: "run_already_resumed", resumeFromRunId: "run-planted", resumedAs: "run-planted-resume" }, "e2b"),
     toolError("workflow", { error: "some_future_refusal", runId: "run-echoed", name: "echo" }, "e3"),
     // The engine created these ids for runs it started.
     toolError("workflow", { error: "workflow_failed", name: "broken", message: "boom", runId: "run-failed", resumedFromRunId: "run-planted" }, "e4"),
@@ -268,7 +271,7 @@ export default async function run() {
   }
 });
 
-test("a refused args-reuse resume of a planted record does not make it a run of this session, so inputFromRun still refuses it", async () => {
+test("a refused resume of a planted record does not make it a run of this session, so inputFromRun still refuses it", async () => {
   const cwd = await mkdtemp(join(tmpdir(), "pi-workflow-chaining-planted-resume-"));
   const runtime = globalThis as typeof globalThis & { __piWorkflowPlantedResumeRan?: boolean };
   try {
@@ -286,13 +289,18 @@ test("a refused args-reuse resume of a planted record does not make it a run of 
     const ctx = headlessContext(cwd, entries);
     const { tool, runsTool } = captureWorkflowExtension();
 
-    // The host saw the run listed and resumes it without args.
+    // The host saw the run listed and resumes it, with or without args: this install never recorded it.
+    for (const args of [undefined, "a.ts"]) {
+      const resumed = await tool.execute("call-planted-resume", { name: "chain-probe", resumeFromRunId: "planted-run", ...(args === undefined ? {} : { args }) }, undefined, () => {}, ctx);
+      assert.ok(isRecord(resumed) && isRecord(resumed.details));
+      assert.equal(resumed.isError, true);
+      assert.equal(resumed.details.error, "unrecorded_resume_run");
+      assert.equal(resumed.details.runId, undefined, "the host's id is never reported as a run of this session");
+      assert.equal(resumed.details.resumeFromRunId, "planted-run");
+      assert.match(toolText(resumed), /^Cannot resume run planted-run: it was not recorded by this pi install, so its record and journal may have come with the repository/);
+    }
     const resumed = await tool.execute("call-planted-resume", { name: "chain-probe", resumeFromRunId: "planted-run" }, undefined, () => {}, ctx);
     assert.ok(isRecord(resumed) && isRecord(resumed.details));
-    assert.equal(resumed.isError, true);
-    assert.equal(resumed.details.error, "unverified_resume_args");
-    assert.equal(resumed.details.runId, undefined, "the host's id is never reported as a run of this session");
-    assert.equal(resumed.details.resumeFromRunId, "planted-run");
     // pi keeps a failed tool result's details in the session too.
     entries.push(toolError("workflow", JSON.parse(JSON.stringify(resumed.details)), "planted-resume-result"));
     assert.equal(sessionWorkflowRunIds(entries).has("planted-run"), false);

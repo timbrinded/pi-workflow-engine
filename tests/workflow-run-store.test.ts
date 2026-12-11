@@ -18,6 +18,7 @@ import {
 import {
   DurableWorkflowRun,
   ProjectWorkflowRunStore,
+  isSealedByThisInstall,
   readSealedWorkflowRunScript,
   workflowRunRecordPath,
   workflowRunScriptPath,
@@ -928,8 +929,15 @@ test("a run's args persist beside its record only when present, and pruning the 
     assert.deepEqual(record && await readSealedWorkflowRunArgs(cwd, record), { kind: "sealed", input: { files: ["a.ts"] } });
     const bare = await store.load("no-args-run");
     assert.equal(bare?.argsDigest, undefined);
-    assert.equal(bare?.scriptSeal, undefined, "a run with neither a script nor args has nothing to seal");
+    assert.equal(bare?.scriptSeal, undefined, "an inline run with neither its script nor args kept has nothing to seal");
     await assert.rejects(() => stat(workflowRunArgsPath(cwd, "no-args-run")));
+    // A registered workflow's run is sealed without args too, so the workflow tool resumes it from a later session.
+    const registered: LoadedWorkflow = { ...workflow("registered"), source: { kind: "file", path: "/workflows/registered.ts", root: "/workflows", fingerprint: "source:registered" } };
+    await runWorkflow(fakeContext(cwd), registered, "", { runId: "registered-run" });
+    const sealed = await store.load("registered-run");
+    assert.equal(sealed?.argsDigest, undefined);
+    assert.equal(sealed && await isSealedByThisInstall(sealed), true);
+    assert.equal(bare && await isSealedByThisInstall(bare), false);
 
     await store.prune(0);
     await assert.rejects(() => stat(workflowRunArgsPath(cwd, "args-run")));

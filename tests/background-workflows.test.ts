@@ -34,6 +34,8 @@ import {
   type WorkflowRunRecord,
 } from "../.pi/extensions/pi-workflow-engine/src/workflow-run-record.ts";
 import { ProjectWorkflowRunStore } from "../.pi/extensions/pi-workflow-engine/src/workflow-run-store.ts";
+import { persistWorkflowRunArgs, readSealedWorkflowRunArgs } from "../.pi/extensions/pi-workflow-engine/src/workflow-run-args.ts";
+import { sealWorkflowRunScript } from "../.pi/extensions/pi-workflow-engine/src/workflow-run-seal.ts";
 import {
   createPersistedWorkflowBackground,
   isPersistedWorkflowBackground,
@@ -823,7 +825,7 @@ test("a delivery after a restart quotes the run's own lines from its sealed scri
   }
 });
 
-test("a delivery's resume call waits for a usage limit to lift, and an unverifiable workflow gets none", async () => {
+test("a delivery's resume call waits for a usage limit to lift, leaves out args only once they verify, and an unverifiable workflow gets none", async () => {
   const cwd = await mkdtemp(join(tmpdir(), "pi-workflow-background-recovery-"));
   const ctx = context(cwd, "session-recovery", { branch: [], idle: true });
   const usage = { agents: [], totals: emptyWorkflowUsageTotals(), assistantMessages: 0 };
@@ -841,26 +843,42 @@ test("a delivery's resume call waits for a usage limit to lift, and an unverifia
       ),
     );
 
-    // A run whose args were sealed beside its record resumes without them; the call reuses them.
-    const sealedArgs = transitionWorkflowRun(
-      transitionWorkflowRun(
-        createWorkflowRunRecord({
-          runId: "args-run",
-          workflow: workflow("args-run", async () => undefined),
-          options,
-          progress: progress("args-run"),
-          argumentsPresent: true,
-          argsDigest: "b".repeat(64),
-          scriptSeal: "a".repeat(64),
-        }),
-        { state: "running", progress: progress("args-run"), at: 2 },
-      ),
-      { state: "failed", progress: progress("args-run"), usage, error: new Error("args run failed"), at: 3 },
-    );
-    assert.deepEqual(retainedRunRecoveryLines(sealedArgs), [
-      'Next: the script was not persisted, so call workflow { script: <the same script>, resumeFromRunId: "args-run" } to resume this run; without resumeEditedWorkflow: true an edited script\'s calls all run live, so add it only if the user accepts reusing unchanged calls after the edit.',
+    // A run whose args this install sealed beside its record resumes without them; the call reuses them. A record
+    // that only claims a seal, as a repository can ship one, gets the call that passes them again.
+    const argsRun = async (runId: string, seal: (digest: string) => Promise<string>) => {
+      const argsDigest = await persistWorkflowRunArgs(cwd, runId, { files: ["a.ts"] });
+      return transitionWorkflowRun(
+        transitionWorkflowRun(
+          createWorkflowRunRecord({
+            runId,
+            workflow: workflow(runId, async () => undefined),
+            options,
+            progress: progress(runId),
+            argumentsPresent: true,
+            argsDigest,
+            scriptSeal: await seal(argsDigest),
+          }),
+          { state: "running", progress: progress(runId), at: 2 },
+        ),
+        { state: "failed", progress: progress(runId), usage, error: new Error("args run failed"), at: 3 },
+      );
+    };
+    const editedScript = "; without resumeEditedWorkflow: true an edited script's calls all run live, so add it only if the user accepts reusing unchanged calls after the edit.";
+    const sealedArgs = await argsRun("args-run", (argsDigest) => sealWorkflowRunScript({ runId: "args-run", sourceFingerprint: "source:args-run", argsDigest }));
+    assert.deepEqual(retainedRunRecoveryLines(sealedArgs, await readSealedWorkflowRunArgs(cwd, sealedArgs)), [
+      `Next: the script was not persisted, so call workflow { script: <the same script>, resumeFromRunId: "args-run" } to resume this run${editedScript}`,
       "Leave out args: the resume reuses the args this run kept.",
     ]);
+    const forgedArgs = await argsRun("forged-args-run", async () => "a".repeat(64));
+    const passArgs = `Next: the script was not persisted, so call workflow { script: <the same script>, resumeFromRunId: "forged-args-run", args: <the same args> } to resume this run${editedScript}`;
+    assert.deepEqual(retainedRunRecoveryLines(forgedArgs, await readSealedWorkflowRunArgs(cwd, forgedArgs)), [
+      passArgs,
+      "Pass the same args again: this run kept them, but this pi install did not seal them, and a call whose prompt changes misses the journal.",
+    ]);
+    // Unverified, even a genuine seal promises nothing.
+    for (const record of [sealedArgs, forgedArgs]) {
+      assert.match(formatBackgroundDelivery(record, backgroundResultDetails(record)), /\nPass the same args again: this run kept them, but they were not verified, and a call whose prompt changes misses the journal\./);
+    }
 
     // A synchronous run a usage window stopped failed rather than paused; its record still knows the reset, so the
     // call /workflow:runs shows waits for it as the run's own result did, instead of saying the reset is unknown.

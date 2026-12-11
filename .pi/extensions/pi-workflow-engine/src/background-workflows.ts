@@ -14,6 +14,7 @@ import {
   type WorkflowRunState,
 } from "./workflow-run-record.ts";
 import { updateWorkflowRunDelivery, type WorkflowRunDelivery } from "./workflow-run-background.ts";
+import { readSealedWorkflowRunArgs, type KeptWorkflowRunArgs } from "./workflow-run-args.ts";
 import {
   availableWorkflowRunActions,
   isInlineWorkflowRun,
@@ -593,7 +594,13 @@ export class BackgroundWorkflowCoordinator {
     const transcript = this.transcripts.get(record.runId);
     // After a restart only the record remains, and it keeps script error lines, never their text.
     const script = transcript === undefined ? await readQuotableRunScript(ctx.cwd, record, this.readRunScript) : undefined;
-    return formatBackgroundDelivery(record, backgroundResultDetails(record, format.resumedAs), transcript, script, format);
+    // The resume call leaves out args only when they verify, as the workflow tool verifies them.
+    const recovers = format.resumedAs === undefined && format.compact !== true && offersRetainedRunRecovery(record);
+    const keptArgs = recovers ? await readSealedWorkflowRunArgs(ctx.cwd, record) : undefined;
+    return formatBackgroundDelivery(record, backgroundResultDetails(record, format.resumedAs), transcript, script, {
+      ...format,
+      ...(keptArgs === undefined ? {} : { keptArgs }),
+    });
   }
 
   private send(
@@ -715,6 +722,8 @@ export interface BackgroundDeliveryFormat {
   readonly stillRunning?: readonly string[];
   /** The run that already resumed this one (see {@link supersedingRuns}), named in place of a resume call. */
   readonly resumedAs?: string;
+  /** The run's args as {@link readSealedWorkflowRunArgs} read them; without them the resume call asks for them again. */
+  readonly keptArgs?: KeptWorkflowRunArgs;
   /**
    * Only the run's headline: its state, Health line, summary, note and record, for a wake group member whose
    * group's final delivery carries the rest, so the host does not read the same block twice.
@@ -769,7 +778,7 @@ export function formatBackgroundDelivery(
     ...(format.note === undefined ? [] : [format.note]),
     "",
     ...backgroundRunFileLines(record),
-    ...(format.resumedAs === undefined ? retainedRunRecoveryLines(record) : [`Resumed as: ${format.resumedAs}; check that run instead.`]),
+    ...(format.resumedAs === undefined ? retainedRunRecoveryLines(record, format.keptArgs) : [`Resumed as: ${format.resumedAs}; check that run instead.`]),
     ...(usage === undefined ? [] : [usage]),
     ...(stillRunning.length === 0 ? [] : ["", ...stillRunning]),
   ].join("\n");
@@ -787,15 +796,27 @@ export function formatWakeGroupDelivery(group: string, members: readonly string[
 }
 
 /**
- * The exact call that resumes a run that failed, paused or lost coverage, from its record. A run the user
- * stopped gets none, nor one still in flight or whose automatic resume is already scheduled.
+ * Whether a retained run gets a recovery call: one that failed, paused or lost coverage. A run the user stopped
+ * gets none, nor one still in flight or whose automatic resume is already scheduled.
  */
-export function retainedRunRecoveryLines(record: WorkflowRunRecord): string[] {
-  if (record.state === "stopped" || record.state === "queued" || record.state === "running") return [];
-  if (record.state === "paused" && record.pause?.autoResume === true) return [];
-  if (record.state === "completed" && !isRunHealthDegraded(record.progress, record.health)) return [];
+export function offersRetainedRunRecovery(record: WorkflowRunRecord): boolean {
+  if (record.state === "stopped" || record.state === "queued" || record.state === "running") return false;
+  if (record.state === "paused" && record.pause?.autoResume === true) return false;
+  if (record.state === "completed" && !isRunHealthDegraded(record.progress, record.health)) return false;
   // A workflow whose source is unverifiable replays nothing, and an internal one no name resolves to.
-  if (record.workflow.sourceKind === "unverifiable") return [];
+  return record.workflow.sourceKind !== "unverifiable";
+}
+
+/** Args a recovery call has not verified: it never promises their reuse. */
+const UNVERIFIED_ARGS: KeptWorkflowRunArgs = { kind: "unverified", reason: "they were not verified" };
+
+/**
+ * The exact call that resumes a run {@link offersRetainedRunRecovery} offers one for, from its record. It leaves
+ * out args only when `keptArgs`, the run's args as {@link readSealedWorkflowRunArgs} read them, verified: the
+ * record's own claim to have sealed them may be a repository's.
+ */
+export function retainedRunRecoveryLines(record: WorkflowRunRecord, keptArgs: KeptWorkflowRunArgs = UNVERIFIED_ARGS): string[] {
+  if (!offersRetainedRunRecovery(record)) return [];
   return formatRecoveryHint(
     {
       runId: record.runId,
@@ -803,7 +824,8 @@ export function retainedRunRecoveryLines(record: WorkflowRunRecord): string[] {
       inline: isInlineWorkflowRun(record),
       scriptPersisted: record.scriptFile !== undefined,
       argumentsPresent: record.options.argumentsPresent,
-      argumentsSealed: retainsSealedArgs(record),
+      argumentsSealed: keptArgs.kind === "sealed",
+      ...(keptArgs.kind === "unverified" && retainsSealedArgs(record) ? { argumentsUnverified: keptArgs.reason } : {}),
       chainedFrom: record.chainedFrom,
     },
     record.health?.counts,

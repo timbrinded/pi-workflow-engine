@@ -1,6 +1,7 @@
 import { join } from "node:path";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
+  offersRetainedRunRecovery,
   readQuotableRunScript,
   recordScriptExcerpts,
   retainedRunRecoveryLines,
@@ -21,8 +22,10 @@ import { formatWorkflowUsageLine } from "./usage.ts";
 import { workflowResultSummary, type WorkflowRunReport } from "./workflow-execution.ts";
 import type { ActiveWorkflowInspection, LiveWorkflowRuns } from "./workflow-inspections.ts";
 import { formatResultForContext, formatWorkflowRunFileLines } from "./workflow-result-context.ts";
-import { formatWorkflowRunDuration, supersedingRuns, workflowRunDisplayName } from "./workflow-run-history.ts";
+import { formatWorkflowRunDuration, isInlineWorkflowRun, supersedingRuns, workflowRunDisplayName } from "./workflow-run-history.ts";
+import { readSealedWorkflowRunArgs } from "./workflow-run-args.ts";
 import { workflowRunScriptFile, type WorkflowRunRecord, type WorkflowRunState } from "./workflow-run-record.ts";
+import { isOwnWorkflowRun } from "./workflow-run-resume.ts";
 import { ProjectWorkflowRunStore, type WorkflowRunStore } from "./workflow-run-store.ts";
 
 export const WORKFLOW_RUNS_WAIT_DEFAULT_MS = 60_000;
@@ -245,19 +248,20 @@ class WorkflowRunsView {
   }
 
   /**
-   * The call that resumes a retained run, as this session can make it. A chained run's resume passes the same
-   * `inputFromRun`, which takes only runs whose results this session received, so elsewhere it names none. An
-   * inline run's call runs its persisted script, so a run this pi install did not record names none either: a
-   * repository can ship a record and script of its own (see {@link runScriptProvenance}).
+   * The call that resumes a retained run, as this session can make it. A run this pi install did not record names
+   * none: a repository can ship a record, script and journal of its own, and the workflow tool refuses to resume it
+   * (see {@link isOwnWorkflowRun}). A chained run's resume passes the same `inputFromRun`, which takes only runs
+   * whose results this session received, so elsewhere it names none either. The call reuses the run's args only
+   * when they verify as the tool verifies them.
    */
   private async recoveryLines(record: WorkflowRunRecord): Promise<string[]> {
-    const lines = retainedRunRecoveryLines(record);
-    if (lines.length === 0) return lines;
-    const provenance = await this.scriptProvenance(record);
-    if (provenance === "foreign") {
+    if (!offersRetainedRunRecovery(record)) return [];
+    if (!(await this.ownRun(record))) {
       const script = join(WORKFLOW_RUNS_DIR, workflowRunScriptFile(record.runId));
       return [
-        `Next: none: run ${record.runId} was not recorded by this pi install, so its script ${script} may have come with the repository; read it, and ask the user, before running anything from it.`,
+        isInlineWorkflowRun(record) && record.scriptFile !== undefined
+          ? `Next: none: run ${record.runId} was not recorded by this pi install, so its script ${script} may have come with the repository; read it, and ask the user, before running anything from it.`
+          : `Next: none: run ${record.runId} was not recorded by this pi install, so its record and journal may have come with the repository, and the workflow tool does not resume it.`,
       ];
     }
     const missing = (record.chainedFrom ?? []).filter((runId) => !this.sessionRuns().has(runId));
@@ -266,6 +270,8 @@ class WorkflowRunsView {
         `Next: none from this session: a resume passes inputFromRun ${missing.join(", ")} again, which takes only runs whose results reached the session; resume it from the session that started it.`,
       ];
     }
+    const lines = retainedRunRecoveryLines(record, await readSealedWorkflowRunArgs(this.ctx.cwd, record));
+    const provenance = await this.scriptProvenance(record);
     if (provenance === "edited") {
       return ["Its persisted script does not match the run as this pi install sealed it, so the call below runs the file as it is now.", ...lines];
     }
@@ -280,8 +286,8 @@ class WorkflowRunsView {
    * chained run resumes only from the session that started it.
    */
   private async resumable(record: WorkflowRunRecord, resumedAs: string | undefined): Promise<string> {
-    if (resumedAs !== undefined || retainedRunRecoveryLines(record).length === 0) return "no";
-    if (await this.scriptProvenance(record) === "foreign") return "no (not recorded by this install)";
+    if (resumedAs !== undefined || !offersRetainedRunRecovery(record)) return "no";
+    if (!(await this.ownRun(record))) return "no (not recorded by this install)";
     const replay = resumeReplay(record.health?.counts);
     if (replay === "none") return "no (nothing journaled)";
     if (!(record.chainedFrom ?? []).every((runId) => this.sessionRuns().has(runId))) return "only from the session that started it";
@@ -289,13 +295,18 @@ class WorkflowRunsView {
   }
 
   /**
-   * How this install stands to the persisted script an inline run's recovery call runs. A run whose result or
-   * receipt reached this session is its own even when its seal could not be written or its script is gone:
-   * `unsealed`, not `foreign`.
+   * How this install stands to the persisted script an inline run's recovery call runs, for a run it can vouch
+   * for: one whose result or receipt reached this session is its own even when its seal could not be written or
+   * its script is gone, so `foreign` reads `unsealed` here.
    */
   private async scriptProvenance(record: WorkflowRunRecord): Promise<RunScriptProvenance | "unsealed" | undefined> {
     const provenance = await runScriptProvenance(this.ctx.cwd, record);
-    return provenance === "foreign" && this.sessionRuns().has(record.runId) ? "unsealed" : provenance;
+    return provenance === "foreign" ? "unsealed" : provenance;
+  }
+
+  /** Whether this install can vouch for the run, so the workflow tool resumes it (see {@link isOwnWorkflowRun}). */
+  private async ownRun(record: WorkflowRunRecord): Promise<boolean> {
+    return await isOwnWorkflowRun(record.runId, record, () => this.sessionRuns());
   }
 
   /** Runs this session received a result, receipt or delivery for; read once per call, and only when needed. */

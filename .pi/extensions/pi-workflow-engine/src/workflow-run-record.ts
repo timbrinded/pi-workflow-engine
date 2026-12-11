@@ -173,8 +173,9 @@ interface WorkflowRunRecordBase {
   readonly scriptFile?: string;
   /**
    * This install's HMAC over the run id and source fingerprint, and `argsDigest` when present, proving the
-   * engine recorded the script and args rather than a repository shipping them. A run of an inline or saved
-   * script, or one with args, relaunches from `/workflow:runs` only with one.
+   * engine recorded the run, its script and its args rather than a repository shipping them. A run of an inline or
+   * saved script, or one with args, relaunches from `/workflow:runs` only with one, and the `workflow` tool resumes
+   * a run only with one, or when the run's result reached the session.
    */
   readonly scriptSeal?: string;
   /**
@@ -696,7 +697,7 @@ export function isWorkflowRunRecord(value: unknown): value is WorkflowRunRecord 
   if (!isPersistedWorkflowIdentity(value.workflow) || !isPersistedWorkflowRunOptions(value.options)) return false;
   if (value.journalFile !== `${value.runId}.jsonl`) return false;
   if (value.scriptFile !== undefined && value.scriptFile !== workflowRunScriptFile(value.runId)) return false;
-  // A seal covers an inline run's persisted script, a saved script, which resolves again by name, or kept args.
+  // A seal covers an inline run's persisted script, a registered or saved workflow, which resolves again by name, or kept args.
   if (
     value.scriptSeal !== undefined
     && (!isWorkflowRunScriptSeal(value.scriptSeal) || (value.scriptFile === undefined && value.workflow.sourceKind !== "file" && value.argsDigest === undefined))

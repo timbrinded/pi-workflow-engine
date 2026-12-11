@@ -513,8 +513,13 @@ export interface WorkflowRecoveryTarget {
   readonly scriptPersisted: boolean;
   /** Whether the run had args; undefined when a record written before it was kept does not say. */
   readonly argumentsPresent?: boolean;
-  /** The run kept its args beside its record under its seal, so a resume that passes none reuses them. */
+  /**
+   * The run's args verified as a resume verifies them: kept beside its record under this install's seal and
+   * unchanged since, so a resume that passes none reuses them.
+   */
   readonly argumentsSealed?: boolean;
+  /** Why args the run's record says it kept did not verify, as `readSealedWorkflowRunArgs` words it; absent otherwise. */
+  readonly argumentsUnverified?: string;
   /** Runs whose results the run read through `inputFromRun`, which the call passes again. */
   readonly chainedFrom?: readonly string[];
 }
@@ -617,7 +622,9 @@ export function formatRecoveryHint(
     lines.push(`Add resumeTrust: "unchanged-workspace" only if the user accepts reusing results the engine cannot verify: without it, ${plural(unverified, "unverified call")} ${unverified === 1 ? "runs" : "run"} live, and calls whose prompts embed their results usually miss the journal too.`);
   }
   if (passArgs) {
-    const why = target.argumentsSealed === true ? "a call without resumeFromRunId does not reuse them" : "this run did not keep them";
+    const why = target.argumentsSealed === true
+      ? "a call without resumeFromRunId does not reuse them"
+      : target.argumentsUnverified === undefined ? "this run did not keep them" : `this run kept them, but ${target.argumentsUnverified}`;
     lines.push(`Pass the same args again: ${why}${resuming ? ", and a call whose prompt changes misses the journal" : ""}.`);
   } else if (reusesArgs) {
     lines.push("Leave out args: the resume reuses the args this run kept.");

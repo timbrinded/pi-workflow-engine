@@ -88,6 +88,7 @@ import { isWakeGroup } from "./src/workflow-run-background.ts";
 import { sessionWorkflowRunIds, WORKFLOW_FAILED_ERROR, WORKFLOW_RESULT_CUSTOM_TYPE } from "./src/session-workflow-runs.ts";
 import { loadResumeArgs } from "./src/workflow-run-args.ts";
 import { resolveWorkflowRunInputs } from "./src/workflow-run-inputs.ts";
+import { checkWorkflowRunResume } from "./src/workflow-run-resume.ts";
 import { registerWorkflowLedger } from "./src/workflow-ledger.ts";
 import { ProjectWorkflowRunStore } from "./src/workflow-run-store.ts";
 import { formatWorkflowCapacityLine, resolveWorkflowCapacity } from "./src/workflow-capacity.ts";
@@ -870,14 +871,24 @@ function registerWorkflowTool(
       const turnBudget = dynamax.turnBudget(ctx);
       const budget = resolveTurnBudget(turnBudget, { min: WORKFLOW_BUDGET_MIN, max: WORKFLOW_BUDGET_MAX });
       if (budget.kind === "spent") return turnBudgetSpentResult(budget.total, budget.running);
+      let sessionRunIds: ReadonlySet<string> | undefined;
+      const sessionRuns = () => (sessionRunIds ??= sessionWorkflowRunIds(ctx.sessionManager.getEntries()));
+      if (resumeFromRunId !== undefined) {
+        // Before anything is read from the run: its record, script and journal may have come with the repository.
+        const check = await checkWorkflowRunResume(resumeFromRunId, sessionRuns, new ProjectWorkflowRunStore(ctx.cwd));
+        if (check.kind === "refused") {
+          // Never under runId: the session's run list reads that key, and the id the host passed may name a planted record.
+          return workflowToolError(check.message, {
+            error: check.error,
+            resumeFromRunId,
+            ...(check.resumedAs === undefined ? {} : { resumedAs: check.resumedAs }),
+          });
+        }
+      }
       let fromRuns: readonly WorkflowRunInput[] | undefined;
       if (params.inputFromRun !== undefined) {
         // Only runs this session received a result for: a run id read from elsewhere may name a planted record.
-        const inputs = await resolveWorkflowRunInputs(
-          params.inputFromRun,
-          sessionWorkflowRunIds(ctx.sessionManager.getEntries()),
-          new ProjectWorkflowRunStore(ctx.cwd),
-        );
+        const inputs = await resolveWorkflowRunInputs(params.inputFromRun, sessionRuns(), new ProjectWorkflowRunStore(ctx.cwd));
         if (inputs.kind === "error") return workflowToolError(inputs.message, { error: "invalid_input_from_run", runIds: inputs.runIds });
         fromRuns = inputs.runs;
       }

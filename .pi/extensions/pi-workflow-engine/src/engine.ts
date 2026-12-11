@@ -333,11 +333,11 @@ export async function runResolvedWorkflow(
 }
 
 /**
- * Seal a run whose code came from a script, or that had args, for this install, so a repository cannot ship a
- * run record whose relaunch runs its own code or steers prompts with its own args. An inline run's script and
- * any run's args are also written beside its record; a saved script resolves again by name, and the seal pins
- * the content that ran. A failed write or seal only costs the run its relaunch from `/workflow:runs`, and a
- * resume its args.
+ * Seal every run whose source is verifiable for this install, so a repository cannot ship a run record whose
+ * relaunch runs its own code or steers prompts with its own args, or whose journal a `workflow` tool resume from
+ * another session replays. An inline run's script and any run's args are also written beside its record; a saved
+ * script resolves again by name, and the seal pins the content that ran. A failed write or seal only costs the run
+ * its relaunch from `/workflow:runs`, a resume its args, and a resume outside this session the run itself.
  */
 async function sealRunScript(
   cwd: string,
@@ -349,7 +349,6 @@ async function sealRunScript(
   const { source } = mod;
   // Nothing relaunches or resumes a workflow whose source is unverifiable, so it keeps nothing to seal.
   if (source.kind === "unverifiable") return {};
-  const savedScript = source.kind === "file" && source.selfContained === true;
   let path: string | undefined;
   if (mod.inlineScript !== undefined && source.kind === "fingerprint") {
     try {
@@ -369,11 +368,12 @@ async function sealRunScript(
       diagnostics.warn("args_persist_failed");
     }
   }
-  if (path === undefined && !savedScript && argsDigest === undefined) return {};
+  // An inline run that kept neither its script nor its args has nothing a seal could cover.
+  if (source.kind === "fingerprint" && path === undefined && argsDigest === undefined) return {};
   try {
     return { path, argsDigest, seal: await sealWorkflowRunScript({ runId, sourceFingerprint: source.fingerprint, argsDigest }) };
   } catch (error) {
-    process.stderr.write(`[${mod.meta.name}] script seal failed, so /workflow:runs cannot relaunch this run: ${unknownErrorMessage(error)}\n`);
+    process.stderr.write(`[${mod.meta.name}] run seal failed, so only this session can resume this run and /workflow:runs may not relaunch it: ${unknownErrorMessage(error)}\n`);
     diagnostics.warn("seal_failed");
     return { path, argsDigest };
   }
