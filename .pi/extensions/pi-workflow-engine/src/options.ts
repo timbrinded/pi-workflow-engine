@@ -52,11 +52,16 @@ export function defaultConcurrency(cpuCount = cpus().length): number {
   return Math.min(8, Math.max(2, cpuCount));
 }
 
+/** The cap a run gets when its call sets no `concurrency`: the user's PI_WORKFLOW_CONCURRENCY, else the default. */
+export function configuredConcurrency(env: Record<string, string | undefined> = process.env): number {
+  return clampInteger(parseWorkflowIntegerString(env.PI_WORKFLOW_CONCURRENCY), 1, 64, defaultConcurrency());
+}
+
 export function resolveWorkflowRunOptions(
   input: WorkflowRunOptions = {},
   env: Record<string, string | undefined> = process.env,
 ): ResolvedWorkflowRunOptions {
-  const concurrency = clampInteger(input.concurrency ?? parseWorkflowIntegerString(env.PI_WORKFLOW_CONCURRENCY), 1, 64, defaultConcurrency());
+  const concurrency = input.concurrency === undefined ? configuredConcurrency(env) : clampInteger(input.concurrency, 1, 64, defaultConcurrency());
   const parallelSubmissionLimit = optionalClampedInteger(
     input.parallelSubmissionLimit ?? parseWorkflowIntegerString(env.PI_WORKFLOW_PARALLEL_SUBMISSION_LIMIT),
     1,

@@ -94,6 +94,7 @@ test("pi DefaultResourceLoader loads the package directory as one workflow exten
   assert.equal(extension.commands.has("workflow-inspector"), false, "extension must not register ungrouped /workflow-inspector");
   assert.equal(extension.commands.has("dynamax"), false, "extension must not register ungrouped /dynamax");
   assert.ok(extension.tools.has("workflow"), "extension must register workflow tool");
+  assert.ok(extension.tools.has("workflow_runs"), "extension must register workflow_runs tool");
 });
 
 test("npm package contains the extension tree, manifest resources, and linked docs", async () => {

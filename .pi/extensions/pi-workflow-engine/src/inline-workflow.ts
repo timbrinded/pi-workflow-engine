@@ -53,6 +53,30 @@ const ASYNC_FUNCTION_HEADER_LINES = 2;
 const WRAPPER_LINES = 2;
 
 export function compileInlineWorkflow(source: string): LoadedWorkflow {
+  const { workflow, lint } = compileLinted(source);
+  rejectLintErrors(lint.errors);
+  return workflow;
+}
+
+/** What `validateOnly` reports about a script that compiles but for its lint errors, which it lists instead of throwing. */
+export interface InlineWorkflowPreflight {
+  readonly meta: WorkflowMeta;
+  readonly lint: ScriptLintResult;
+  /** `agent(` calls in the code, strings and comments excluded: a static count, so a call in a loop counts once. */
+  readonly agentCallSites: number;
+}
+
+/**
+ * Compile a script without running it and report what a run would reject or warn about. Throws
+ * `InlineWorkflowCompileError` for every failure but a lint error, as `compileInlineWorkflow` does.
+ */
+export function preflightInlineWorkflow(source: string): InlineWorkflowPreflight {
+  const { workflow, lint, code } = compileLinted(source);
+  return { meta: workflow.meta, lint, agentCallSites: [...code.matchAll(AGENT_CALL)].length };
+}
+
+/** Every compile step, the lint included, leaving its errors to the caller. */
+function compileLinted(source: string): { readonly workflow: LoadedWorkflow; readonly lint: ScriptLintResult; readonly code: string } {
   const code = maskNonCode(source);
   rejectImportSyntax(code);
   const metaLiteral = extractMetaLiteral(source);
@@ -64,9 +88,8 @@ export function compileInlineWorkflow(source: string): LoadedWorkflow {
   const expression = extractDefaultWorkflowExpression(source, code, metaLiteral.endOffset, url);
   const { executor, position } = compileExecutor(source, expression, url);
   const lint = lintMaskedScript(source, code);
-  rejectLintErrors(lint.errors);
   const locate = (error: unknown) => locateScriptError(error, position);
-  return {
+  const workflow: LoadedWorkflow = {
     meta: parsedMeta.meta,
     default: async (api) => {
       try {
@@ -82,6 +105,7 @@ export function compileInlineWorkflow(source: string): LoadedWorkflow {
     quoteScriptLine: (location, script) => formatScriptLineExcerpt(source, location, script),
     lintWarnings: lint.warnings,
   };
+  return { workflow, lint, code };
 }
 
 /** A compiled script can import nothing, so the hash of its source is its whole identity. */
@@ -151,6 +175,7 @@ const ORCHESTRATION_CALL = /(?<![\w$])(?:agent|workflow)\s*\(/g;
 const API_FAN_OUT_CALL = /(?<![\w$])(?:parallel|pipeline)\s*\(/g;
 const FAN_OUT_CALL = /(?<![\w$])(?:parallel|pipeline)\s*\(|\.\s*map\s*\(/g;
 const PHASE_CALL = /(?<![\w$])phase\s*\(/g;
+const AGENT_CALL = /(?<![\w$])agent\s*\(/g;
 
 /** Why each combinator loses work over agents, and the api call that does not. */
 const PROMISE_COMBINATOR_FIXES: Readonly<Record<string, string | undefined>> = {

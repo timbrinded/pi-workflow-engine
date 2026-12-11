@@ -1,4 +1,4 @@
-import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext, ToolInfo } from "@earendil-works/pi-coding-agent";
 import type { AutocompleteItem, KeyId } from "@earendil-works/pi-tui";
 import workflowEngine from "../.pi/extensions/pi-workflow-engine/index.ts";
 import { isRecord } from "../.pi/extensions/pi-workflow-engine/src/guards.ts";
@@ -24,6 +24,30 @@ export interface CapturedTool {
       resumeFromRunId?: string;
       resumeEditedWorkflow?: boolean;
       background?: boolean;
+      wakeGroup?: string;
+      inputFromRun?: string | readonly string[];
+      validateOnly?: boolean;
+    },
+    signal: AbortSignal | undefined,
+    onUpdate: () => void,
+    ctx: ExtensionContext,
+  ): Promise<unknown>;
+}
+
+export interface CapturedRunsTool {
+  readonly name: string;
+  readonly description: string;
+  readonly exposure?: string;
+  readonly promptGuidelines?: readonly string[];
+  readonly parameters: { readonly properties: Readonly<Record<string, unknown>> };
+  readonly reachesTools?: (input: Record<string, unknown>) => "all" | readonly string[];
+  execute(
+    toolCallId: string,
+    params: {
+      action: "list" | "status" | "wait" | "stop";
+      runId?: string;
+      waitMs?: number;
+      until?: "settled" | "phase";
     },
     signal: AbortSignal | undefined,
     onUpdate: () => void,
@@ -54,6 +78,7 @@ export interface CapturedPromptOptions {
 
 export interface CapturedWorkflowExtension {
   readonly tool: CapturedTool;
+  readonly runsTool: CapturedRunsTool;
   readonly shortcuts: readonly CapturedShortcut[];
   readonly commands: ReadonlyMap<string, CapturedCommand>;
   readonly handlers: ReadonlyMap<string, readonly CapturedHandler[]>;
@@ -69,14 +94,22 @@ export interface CapturedWorkflowExtension {
   ): Promise<CapturedPromptOptions>;
 }
 
+/** What the no-op pi host reports beyond the extension's own registrations. */
+export interface CapturedHost {
+  /** `pi.getAllTools()`: the tools installed in the host session. */
+  readonly tools?: readonly ToolInfo[];
+}
+
 /** Register the full extension against a no-op pi host and expose its public surfaces. */
 export function captureWorkflowExtension(
   shortcuts: DynamaxShortcuts = {
     inspector: DEFAULT_DYNAMAX_INSPECTOR_SHORTCUT,
     results: DEFAULT_REVIEW_RESULTS_SHORTCUT,
   },
+  host: CapturedHost = {},
 ): CapturedWorkflowExtension {
   let capturedTool: CapturedTool | undefined;
+  let capturedRunsTool: CapturedRunsTool | undefined;
   const capturedShortcuts: CapturedShortcut[] = [];
   const capturedCommands = new Map<string, CapturedCommand>();
   const sentMessages: unknown[] = [];
@@ -97,6 +130,7 @@ export function captureWorkflowExtension(
     registerTool: (tool: unknown) => {
       const candidate = tool as CapturedTool;
       if (candidate.name === "workflow") capturedTool = candidate;
+      if (candidate.name === "workflow_runs") capturedRunsTool = tool as CapturedRunsTool;
     },
     sendMessage: (message: unknown, options?: unknown) => {
       sentMessages.push(message);
@@ -105,9 +139,11 @@ export function captureWorkflowExtension(
     sendUserMessage: (content: unknown) => {
       sentUserMessages.push(content);
     },
+    getAllTools: () => [...(host.tools ?? [])],
   } as unknown as ExtensionAPI;
   workflowEngine(fakePi, shortcuts);
   if (!capturedTool) throw new Error("workflow tool was not registered");
+  if (!capturedRunsTool) throw new Error("workflow_runs tool was not registered");
   async function beforeAgentStart(
     options: CapturedPromptOptions,
     ctx: ExtensionContext,
@@ -121,6 +157,7 @@ export function captureWorkflowExtension(
   }
   return {
     tool: capturedTool,
+    runsTool: capturedRunsTool,
     shortcuts: capturedShortcuts,
     commands: capturedCommands,
     handlers,

@@ -60,6 +60,7 @@ function scriptedApi(responses: readonly unknown[], args: string): ScriptedApi {
     progress: (event) => events.push(event),
     args,
     input: args,
+    fromRuns: {},
     cwd: process.cwd(),
     budget: { total: null, spent: () => 0, remaining: () => Infinity },
     agents: { max: 64, remaining: () => 64 },

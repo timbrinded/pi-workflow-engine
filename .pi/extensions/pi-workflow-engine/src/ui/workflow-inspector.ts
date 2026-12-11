@@ -36,6 +36,8 @@ export interface WorkflowInspectorOutcome {
   readonly text?: string;
   /** Lifecycle state when known. Without it a finished snapshot reads as plain "done". */
   readonly state?: WorkflowRunState;
+  /** Runs whose results this run read through `inputFromRun`, shown in the header after its own run id. */
+  readonly chainedFrom?: readonly string[];
 }
 
 type OutcomeSource = WorkflowInspectorOutcome | (() => WorkflowInspectorOutcome | undefined);
@@ -199,7 +201,7 @@ export class WorkflowInspector {
       [tabLine, "", ...visible, ...Array.from({ length: viewRows - visible.length }, () => "")],
       width,
       this.theme,
-      { title, right: this.headerStatus(snapshot, status, rightRoom), footer: this.footer(active, rows, viewRows, offset, below, width, skippable) },
+      { title, right: this.headerStatus(snapshot, status, rightRoom, outcome?.chainedFrom), footer: this.footer(active, rows, viewRows, offset, below, width, skippable) },
     );
   }
 
@@ -339,8 +341,8 @@ export class WorkflowInspector {
     };
   }
 
-  /** State first; lower-priority parts (run id, then elapsed) drop whole rather than truncating. */
-  private headerStatus(snapshot: WorkflowProgressSnapshot, status: RunStatus, room: number): string {
+  /** State first; lower-priority parts (lineage, run id, then elapsed) drop whole rather than truncating. */
+  private headerStatus(snapshot: WorkflowProgressSnapshot, status: RunStatus, room: number, chainedFrom: readonly string[] = []): string {
     const th = this.theme;
     const counts = countAgents(snapshot.phases);
     // A run that finished around failed or skipped agents is complete but not clean.
@@ -349,12 +351,13 @@ export class WorkflowInspector {
     const failures = counts.failed > 0 ? th.fg("error", `${counts.failed} failed`) : undefined;
     const skips = counts.skipped > 0 ? th.fg("warning", `${counts.skipped} skipped`) : undefined;
     const runId = th.fg("dim", `run ${snapshot.runId.slice(0, 8)}`);
+    const lineage = chainedFrom.length > 0 ? th.fg("dim", `from ${chainedFrom.map((id) => id.slice(0, 8)).join(", ")}`) : undefined;
     if (status.live) {
       const progress = counts.total > 0 ? `${snapshot.currentPhase} ${finishedAgents(counts)}/${counts.total}` : snapshot.currentPhase;
-      return fitParts([state, th.fg("muted", progress), failures, skips, th.fg("muted", formatDuration(Date.now() - snapshot.startedAt)), runId], room, th);
+      return fitParts([state, th.fg("muted", progress), failures, skips, th.fg("muted", formatDuration(Date.now() - snapshot.startedAt)), runId, lineage], room, th);
     }
     const elapsed = snapshot.doneAt !== undefined ? th.fg("muted", formatDuration(snapshot.doneAt - snapshot.startedAt)) : undefined;
-    return fitParts([state, failures, skips, elapsed, runId], room, th);
+    return fitParts([state, failures, skips, elapsed, runId, lineage], room, th);
   }
 
   private footer(tab: TabId, rows: readonly Row[], viewRows: number, offset: number, below: number, width: number, skippable: boolean): string {

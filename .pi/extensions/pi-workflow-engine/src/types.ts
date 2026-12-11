@@ -7,6 +7,8 @@ import type { PerfSink, PerfSnapshot } from "./perf.ts";
 
 /** The host-facing tool this extension registers; subagents also load extensions, so it is withheld from them. */
 export const WORKFLOW_TOOL_NAME = "workflow";
+/** The host-facing run control tool (list, status, wait, stop); withheld from subagents like the workflow tool. */
+export const WORKFLOW_RUNS_TOOL_NAME = "workflow_runs";
 import type { WorkflowLaneItemStatus, WorkflowProgressSnapshot } from "./progress-types.ts";
 import type { WorkflowUsageSnapshot } from "./usage.ts";
 import type { WorktreeBaseline } from "./worktree.ts";
@@ -52,6 +54,15 @@ export interface WorkflowRunMetadata {
   readonly recordPath: string;
   /** The inline run's persisted script; absent for registered workflows or when the write failed. */
   readonly scriptPath?: string;
+  /** Runs whose results the run read as `api.fromRuns`, in the order the call named them; absent when none. */
+  readonly chainedFrom?: readonly string[];
+}
+
+/** A completed run's full result, handed to a later run as `api.fromRuns[runId]`. */
+export interface WorkflowRunInput {
+  readonly runId: string;
+  /** The result value the run's record keeps, uncut. */
+  readonly value: unknown;
 }
 
 export interface WorkflowBackgroundOrigin {
@@ -60,6 +71,18 @@ export interface WorkflowBackgroundOrigin {
   readonly requestedAt: number;
   /** Deliver the completion with a new agent turn, because Dynamax was active when the run started. */
   readonly wakeOnComplete?: boolean;
+  /**
+   * A label the session's runs share to wake the agent once: each member delivers silently until the
+   * group's last run settles, whose delivery carries every member's result.
+   */
+  readonly wakeGroup?: string;
+  /** Started under Dynamax, so the turn its completion wakes continues that Dynamax request. */
+  readonly dynamaxContinuation?: boolean;
+  /**
+   * Output tokens the Dynamax turn pool had left when the run started; absent when the turn set none. The
+   * run's own spend is subtracted when its wake recreates the pool.
+   */
+  readonly turnBudgetRemaining?: number;
 }
 
 export interface WorkflowRunOptions {
@@ -91,6 +114,11 @@ export interface WorkflowRunOptions {
   resumeFromRunId?: string;
   /** Explicitly allow resume to ignore only a workflow-source fingerprint mismatch. */
   resumeEditedWorkflow?: boolean;
+  /**
+   * Completed runs' results the run reads as `api.fromRuns`, loaded by the caller from their records; the record
+   * keeps their run ids as `chainedFrom`, never the values.
+   */
+  fromRuns?: readonly WorkflowRunInput[];
   resultViewer?: "open" | "skip";
   /** Additional abort signal to compose with the host context signal. */
   signal?: AbortSignal;
@@ -120,6 +148,8 @@ export interface WorkflowProgressSource {
   readonly state?: () => WorkflowRunState;
   /** Skip one running agent by its progress row id; false when it is no longer running. */
   readonly skipAgent?: (agentId: number) => boolean;
+  /** The run's failure attribution, counters and timing so far: transcript material, never persisted as is. */
+  readonly diagnostics?: () => RunDiagnosticsSnapshot;
 }
 
 /** Options for a single `agent()` call. */
@@ -276,6 +306,11 @@ export interface WorkflowApi {
   args: string;
   /** The invocation's arguments verbatim: the slash command's string, or the tool or `workflow()` JSON value. */
   input: unknown;
+  /**
+   * The full results of the earlier completed runs the tool call named with `inputFromRun`, keyed by run id: each
+   * the value its run record keeps, uncut. `{}` when the call named none, and in a sub-workflow.
+   */
+  fromRuns: Readonly<Record<string, unknown>>;
   /** Working directory of the host session (typically the repo root). */
   cwd: string;
   /**

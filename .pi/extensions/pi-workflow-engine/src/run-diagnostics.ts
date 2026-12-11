@@ -143,6 +143,8 @@ export interface RunTimingSnapshot {
   readonly concurrencyCap: number;
   /** 95th-percentile wait for a concurrency slot (agents and classifier calls); 0 before the first. */
   readonly queueWaitP95Ms: number;
+  /** Summed wait for a concurrency slot; absent on records written before it was kept. */
+  readonly queueWaitMs?: number;
   /** The slowest agents by slot time, slowest first. */
   readonly slowestAgents: readonly AgentTiming[];
 }
@@ -170,6 +172,13 @@ export interface RunDiagnosticsOptions {
   /** Wall clock for run duration; defaults to `Date.now`. */
   readonly now?: () => number;
 }
+
+/**
+ * How two of the engine's own progress log lines begin, beside the script's log() lines: the run's id, and an
+ * authoring warning's first sighting. A live digest that already shows both leaves these lines out.
+ */
+export const RUN_ID_LOG_PREFIX = "run id: ";
+export const AUTHORING_WARNING_LOG_PREFIX = "authoring warning ";
 
 const MAX_SCRIPT_ERROR_EXAMPLES = 3;
 /** Slot indexes a script error example names; its count covers the rest. */
@@ -271,7 +280,7 @@ export class RunDiagnostics {
     tally.seen.add(example);
     if (tally.examples.length >= MAX_AUTHORING_EXAMPLES) return;
     tally.examples.push(example);
-    out.log(`authoring warning ${kind} (${example}): ${AUTHORING_WARNING_FIXES[kind]}`);
+    out.log(`${AUTHORING_WARNING_LOG_PREFIX}${kind} (${example}): ${AUTHORING_WARNING_FIXES[kind]}`);
   }
 
   /**
@@ -401,6 +410,7 @@ export class RunDiagnostics {
         peakConcurrency: semaphore.peakActive,
         concurrencyCap: semaphore.capacity,
         queueWaitP95Ms: queueWaits.length > 0 ? percentile(queueWaits, 0.95) : 0,
+        queueWaitMs: queueWaits.reduce((sum, wait) => sum + wait, 0),
         slowestAgents: this.slowestAgents.map((agent) => ({ ...agent })),
       },
     };

@@ -111,6 +111,28 @@ test("runAgent records usage before disposing a successful subagent session", as
   assert.equal(snapshot.totals.cost.total, 0.0125);
 });
 
+test("runAgent marks the usage of an agent no model or profile routed as a host-model fallback", async () => {
+  const usage = createWorkflowUsageRecorder();
+  const createSession: CreateAgentSession = async () => ({
+    session: createAgentRunnerSession({
+      messages: [usageAssistant(10, 5, 0.001)],
+      async prompt() {},
+      getLastAssistantText: () => "done",
+      subscribe() {
+        return () => {};
+      },
+      dispose() {},
+      async abort() {},
+    }),
+  });
+  const rc = createRunContext({ createSession, usage });
+
+  await runAgent(rc, "hello", { label: "unrouted" });
+  await runAgent(rc, "hello", { label: "profiled", profile: "small" });
+
+  assert.deepEqual(usage.snapshot().agents.map((agent) => [agent.label, agent.hostFallback]), [["unrouted", true], ["profiled", undefined]]);
+});
+
 test("runAgent records usage before disposing a failed subagent session", async () => {
   const perf = new PerfRecorder();
   const usage = createWorkflowUsageRecorder();

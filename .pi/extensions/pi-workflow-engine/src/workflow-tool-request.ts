@@ -35,6 +35,8 @@ const SUB_WORKFLOW_CALL = /\bworkflow\s*\(/;
  * returned word contains, or for all of them on `"all"`. Without that wait a synchronous run early in a
  * session can start before MCP tools register, and agents that name them then fail at the host-tools bridge.
  *
+ * - A `validateOnly` call runs nothing, but it reports which installed tools match each `toolHints` category, MCP
+ *   tools included, so it reaches `"all"` to see every server that connects. Each server's readiness settles once.
  * - A background run never gets the bridge, so it reaches nothing.
  * - A named workflow is opaque, so it reaches `"all"`. Each server's readiness settles once, so this
  *   costs at most one wait at session start.
@@ -45,8 +47,9 @@ const SUB_WORKFLOW_CALL = /\bworkflow\s*\(/;
  * - An invalid call fails before running anything, so it reaches nothing.
  */
 export function workflowToolReach(input: Record<string, unknown>): "all" | readonly string[] {
-  if (input.background === true) return [];
   const request = normalizeWorkflowToolRequest({ name: text(input.name), script: text(input.script), scriptPath: text(input.scriptPath) });
+  if (input.validateOnly === true) return request.kind === "error" ? [] : "all";
+  if (input.background === true) return [];
   if (request.kind === "inline") return scriptReach(request.script);
   return request.kind === "error" ? [] : "all";
 }

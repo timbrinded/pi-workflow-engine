@@ -84,6 +84,8 @@ export interface WorkflowStatusCounts {
 interface WorkflowInspectionSource {
   readonly name: string;
   readonly snapshot: WorkflowProgressSnapshot | (() => WorkflowProgressSnapshot);
+  /** Runs whose results the run read through `inputFromRun`. */
+  readonly chainedFrom?: readonly string[];
 }
 
 export function workflowInspectionSnapshot(inspection: WorkflowInspectionSource): WorkflowProgressSnapshot {
@@ -96,6 +98,7 @@ export function formatWorkflowInspection(inspection: WorkflowInspectionSource): 
   const lines = [
     `Workflow inspector: ${inspection.name}`,
     `Run: ${snapshot.runId}`,
+    ...(inspection.chainedFrom && inspection.chainedFrom.length > 0 ? [`Chained from: ${inspection.chainedFrom.join(", ")}`] : []),
     `Phase: ${snapshot.currentPhase}`,
     `Agents: ${counts.running} running, ${counts.queued} queued, ${counts.done} done, ${counts.failed} failed${counts.skipped > 0 ? `, ${counts.skipped} skipped` : ""}`,
   ];

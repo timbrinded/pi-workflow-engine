@@ -159,6 +159,8 @@ interface WorkflowRunRecordBase {
   readonly background?: PersistedWorkflowBackground;
   /** Set once the run settles; absent on records written before it existed. */
   readonly health?: WorkflowRunHealthRecord;
+  /** Runs whose results this run read as `api.fromRuns` (`inputFromRun`), by run id only; absent when none. */
+  readonly chainedFrom?: readonly string[];
 }
 
 export type WorkflowRunRecord = WorkflowRunRecordBase & (
@@ -186,6 +188,8 @@ export function createWorkflowRunRecord(input: {
   readonly scriptPersisted?: boolean;
   /** The run's script seal; see {@link WorkflowRunRecordBase.scriptSeal}. */
   readonly scriptSeal?: string;
+  /** See {@link WorkflowRunRecordBase.chainedFrom}. */
+  readonly chainedFrom?: readonly string[];
 }): WorkflowRunRecord {
   const runId = validateWorkflowRunId(input.runId);
   assertMatchingRun(runId, input.progress.runId);
@@ -202,6 +206,9 @@ export function createWorkflowRunRecord(input: {
     updatedAt: input.progress.startedAt,
     progress: compactWorkflowProgress(input.progress),
     background: createPersistedWorkflowBackground(input.options.background),
+    ...(input.chainedFrom === undefined || input.chainedFrom.length === 0
+      ? {}
+      : { chainedFrom: input.chainedFrom.map(validateWorkflowRunId) }),
   };
 }
 
@@ -246,6 +253,7 @@ export function transitionWorkflowRun(record: WorkflowRunRecord, transition: Wor
     usage: progress.usage ?? record.usage,
     background: record.background,
     health: "health" in transition && transition.health !== undefined ? compactRunHealth(transition.health) : record.health,
+    chainedFrom: record.chainedFrom,
   };
 
   switch (transition.state) {
@@ -393,6 +401,7 @@ function compactWorkflowUsage(snapshot: WorkflowUsageSnapshot): WorkflowUsageSna
       phase: agent.phase === undefined ? undefined : boundedText(agent.phase),
       provider: agent.provider === undefined ? undefined : boundedText(agent.provider),
       model: agent.model === undefined ? undefined : boundedText(agent.model),
+      ...(agent.hostFallback === true ? { hostFallback: true } : {}),
       assistantMessages: agent.assistantMessages,
       usage: {
         ...agent.usage,
@@ -440,6 +449,7 @@ function compactRunHealth(health: RunHealthDiagnostics): WorkflowRunHealthRecord
       peakConcurrency: timing.peakConcurrency,
       concurrencyCap: timing.concurrencyCap,
       queueWaitP95Ms: timing.queueWaitP95Ms,
+      ...(isFiniteNumber(timing.queueWaitMs) ? { queueWaitMs: timing.queueWaitMs } : {}),
       slowestAgents: timing.slowestAgents.slice(0, MAX_PERSISTED_SLOWEST_AGENTS).map((agent) => ({
         label: boundedText(agent.label),
         durationMs: agent.durationMs,
@@ -612,6 +622,7 @@ export function isWorkflowRunRecord(value: unknown): value is WorkflowRunRecord 
   if (value.pause !== undefined && !isWorkflowRunPause(value.pause)) return false;
   if (value.background !== undefined && !isPersistedWorkflowBackground(value.background)) return false;
   if (value.health !== undefined && !isWorkflowRunHealthRecord(value.health)) return false;
+  if (value.chainedFrom !== undefined && !(Array.isArray(value.chainedFrom) && value.chainedFrom.every(isValidRunId))) return false;
   switch (value.state) {
     case "queued":
       return value.endedAt === undefined && value.result === undefined && value.message === undefined && value.pause === undefined;
@@ -744,6 +755,7 @@ export function dropUnknownRunRecordVocabulary(value: unknown): void {
 function isRunTimingSnapshot(value: unknown): value is RunTimingSnapshot {
   if (!isRecord(value)) return false;
   if (![value.wallMs, value.agentMs, value.peakConcurrency, value.concurrencyCap, value.queueWaitP95Ms].every(isFiniteNumber)) return false;
+  if (value.queueWaitMs !== undefined && !isFiniteNumber(value.queueWaitMs)) return false;
   return Array.isArray(value.slowestAgents) && value.slowestAgents.every(isAgentTiming);
 }
 

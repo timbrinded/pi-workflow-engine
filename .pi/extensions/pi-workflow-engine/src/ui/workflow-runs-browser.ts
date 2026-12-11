@@ -7,6 +7,7 @@ import {
   canRelaunchWorkflowRun,
   formatWorkflowRunDuration,
   hasRelaunchableWorkflowSource,
+  isChainedWorkflowRun,
   isInlineWorkflowRun,
   type WorkflowRunActionContext,
   type WorkflowRunLifecycleAction,
@@ -273,6 +274,7 @@ export class WorkflowRunsBrowser implements Component {
       resumedFrom ? muted(`from ${shortId(resumedFrom)}`) : undefined,
       resumedAs ? muted(`superseded by ${shortId(resumedAs)}`) : undefined,
     ], theme));
+    push("Chained", record.chainedFrom && muted(`from ${record.chainedFrom.map(shortId).join(", ")}`));
 
     if (record.state === "paused" && record.pause) {
       const pause = record.pause;
@@ -460,7 +462,8 @@ function relaunchBlocker(record: WorkflowRunRecord): string | undefined {
     if (record.scriptFile === undefined) return "its inline script was not retained";
     return "its inline script has no seal from this pi install";
   }
-  return record.options.argumentsPresent !== false ? "its arguments were not retained" : undefined;
+  if (record.options.argumentsPresent !== false) return "its arguments were not retained";
+  return isChainedWorkflowRun(record) ? "a relaunch does not pass the results it chained from" : undefined;
 }
 
 function unavailableReason(action: WorkflowRunLifecycleAction, record: WorkflowRunRecord, runs: WorkflowRunActionContext): string {

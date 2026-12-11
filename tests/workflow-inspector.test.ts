@@ -331,6 +331,13 @@ test("the header reports live progress, failures and the lifecycle state without
   assert.match(header, /⚠ completed · 1 failed ─╮$/, "low-priority parts drop whole instead of truncating");
 });
 
+test("the header names the runs a chained run read, after its own run id, and drops that first when narrow", () => {
+  const chained = createInspector(() => completedReview(), { outcome: { state: "completed", chainedFrom: ["9a8b7c6d-1111-2222-3333-444455556666"] } });
+  assert.match(chained.text(140).split("\n")[0] ?? "", /⚠ completed · 1 failed · 4s · run 3cfb22c2 · from 9a8b7c6d ─╮$/);
+  assert.doesNotMatch(chained.text(140), /9a8b7c6d-1111/, "full run ids never render");
+  assert.match(chained.text(64).split("\n")[0] ?? "", /run 3cfb22c2 ─╮$/);
+});
+
 test("the overview hides zero counters, lower-cases verdicts and does not repeat counted summaries", () => {
   const { text } = createInspector(() => completedReview());
   const overview = text(120);
