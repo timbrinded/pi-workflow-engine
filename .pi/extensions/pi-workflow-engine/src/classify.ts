@@ -3,7 +3,7 @@ import type { ModelRegistry } from "@earendil-works/pi-coding-agent";
 import type { RunContext } from "./agent-runner-types.ts";
 import { parseAgentModelRef } from "./model-ref.ts";
 import { assertWorkflowBudgetAvailable } from "./budget.ts";
-import { throwIfAborted } from "./cancellation.ts";
+import { isFatalWorkflowError, throwIfAborted } from "./cancellation.ts";
 import type { ClassifyOptions } from "./types.ts";
 
 type ClassifierRegistry = Pick<ModelRegistry, "classify" | "getAvailableOfType" | "getModelOfType">;
@@ -37,6 +37,23 @@ export async function runClassifier(
   rc: RunContext,
   context: ClassifierContext,
   opts: ClassifyOptions = {},
+): Promise<Record<string, ClassifierAnswer>> {
+  try {
+    return await classifyWithinRun(rc, context, opts);
+  } catch (error) {
+    // Attributed here, so a fallback inside `parallel` is not mistaken for a script error and is still counted.
+    if (!rc.diagnostics.recordRefusal(error, rc.progress) && !isFatalWorkflowError(error, rc.signal)) {
+      rc.diagnostics.recordClassifierFailure(error, rc.progress);
+    }
+    rc.diagnostics.markReported(error);
+    throw error;
+  }
+}
+
+async function classifyWithinRun(
+  rc: RunContext,
+  context: ClassifierContext,
+  opts: ClassifyOptions,
 ): Promise<Record<string, ClassifierAnswer>> {
   const registry = rc.modelRegistry;
   return await rc.semaphore.run(async () => {

@@ -176,19 +176,17 @@ test("runAgent retries a transient provider failure in the same progress row", a
   const delays: number[] = [];
   const progress = createProgress();
   const usage = createWorkflowUsageRecorder();
-  const result = await runAgent(
-    createRunContext({
-      createSession: sessions.createSession,
-      agentRetries: 1,
-      retryScheduler: immediateScheduler(delays),
-      progress,
-      usage,
-    }),
-    "hello",
-    { label: "retrying", phase: "Find" },
-  );
+  const rc = createRunContext({
+    createSession: sessions.createSession,
+    agentRetries: 1,
+    retryScheduler: immediateScheduler(delays),
+    progress,
+    usage,
+  });
+  const result = await runAgent(rc, "hello", { label: "retrying", phase: "Find" });
 
   assert.equal(result, "recovered");
+  assert.deepEqual(rc.diagnostics.snapshot().warnings, { provider_retry: 1 });
   assert.deepEqual(delays, [1_000]);
   assert.equal(sessions.sessionsCreated(), 2);
   assert.equal(sessions.promptCalls(), 2);
@@ -216,13 +214,11 @@ test("runAgent logs pi's in-session turn retries and records the dropped failed 
   ]);
   const progress = createProgress();
   const usage = createWorkflowUsageRecorder();
-  const result = await runAgent(
-    createRunContext({ createSession: sessions.createSession, progress, usage }),
-    "hello",
-    { label: "turn-retry", phase: "Find" },
-  );
+  const rc = createRunContext({ createSession: sessions.createSession, progress, usage });
+  const result = await runAgent(rc, "hello", { label: "turn-retry", phase: "Find" });
 
   assert.equal(result, "recovered");
+  assert.deepEqual(rc.diagnostics.snapshot().warnings, { turn_retry: 1 });
   assert.ok(progress.events.includes(
     "log:turn-retry: transient provider failure (404 Provider returned error); retrying turn 1/3 in 2000ms",
   ));

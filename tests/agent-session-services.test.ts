@@ -31,6 +31,7 @@ import {
   DEFAULT_WORKFLOW_MAX_AGENTS,
 } from "../.pi/extensions/pi-workflow-engine/src/options.ts";
 import { PerfRecorder } from "../.pi/extensions/pi-workflow-engine/src/perf.ts";
+import { RunDiagnostics } from "../.pi/extensions/pi-workflow-engine/src/run-diagnostics.ts";
 import { createWorkflowUsageRecorder } from "../.pi/extensions/pi-workflow-engine/src/usage.ts";
 import { WorktreeRegistry } from "../.pi/extensions/pi-workflow-engine/src/worktree.ts";
 import { createProgress } from "./agent-runner-fixtures.ts";
@@ -190,11 +191,12 @@ test("production session services load skills, tools, host runtime providers, an
     assert.equal(hostRegistry.isUsingOAuth(oauthModel), true);
     const usage = createWorkflowUsageRecorder();
     const progress = createProgress();
+    const semaphore = new Semaphore(1);
     const rc: RunContext = {
       cwd,
       hostModel: model,
       modelRegistry: hostRegistry,
-      semaphore: new Semaphore(1),
+      semaphore,
       agentLimiter: new WorkflowAgentLimiter(DEFAULT_WORKFLOW_MAX_AGENTS),
       agentTimeoutMs: DEFAULT_WORKFLOW_AGENT_TIMEOUT_MS,
       agentRetries: DEFAULT_WORKFLOW_AGENT_RETRIES,
@@ -207,6 +209,7 @@ test("production session services load skills, tools, host runtime providers, an
       budget: createBudget(null, usage),
       journal: createMemoryBackedJournal(),
       worktrees: new WorktreeRegistry(cwd),
+      diagnostics: new RunDiagnostics({ semaphore }),
     };
 
     const openSession = (selectedModel: typeof model, label: string) =>

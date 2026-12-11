@@ -4,7 +4,7 @@ import type {
   ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import type { AutocompleteItem } from "@earendil-works/pi-tui";
-import { BackgroundWorkflowCoordinator } from "./background-workflows.ts";
+import { BackgroundWorkflowCoordinator, type BackgroundRunTranscript } from "./background-workflows.ts";
 import { backgroundUnavailableResult, startBackgroundWorkflowTool } from "./background-workflow-tool.ts";
 import { validateWorkflowRunId, WORKFLOW_RUNS_DIR } from "./journal.ts";
 import { resolveWorkflowRunOptions, type ResolvedWorkflowRunOptions } from "./options.ts";
@@ -50,6 +50,7 @@ interface WorkflowRunControllerDependencies {
     name: string,
     workflow: LoadedWorkflow,
     options: ResolvedWorkflowRunOptions,
+    remember: (transcript: BackgroundRunTranscript) => void,
   ) => Promise<void>;
   readonly storeForCwd?: (cwd: string) => WorkflowRunStore;
   readonly schedulerClock?: WorkflowUsageLimitSchedulerClock;
@@ -267,8 +268,8 @@ export class WorkflowRunController {
       options,
       // A relaunch continues the original run, so it delivers the way that run would have.
       wakeOnComplete: record.background?.origin.wakeOnComplete === true,
-      execute: (backgroundCtx, backgroundOptions) =>
-        this.dependencies.execute(backgroundCtx, workflow.meta.name, workflow, backgroundOptions),
+      execute: (backgroundCtx, backgroundOptions, remember) =>
+        this.dependencies.execute(backgroundCtx, workflow.meta.name, workflow, backgroundOptions, remember),
     });
     const message = result.content[0].text;
     if (typeof result.details.error === "string") throw new Error(message);

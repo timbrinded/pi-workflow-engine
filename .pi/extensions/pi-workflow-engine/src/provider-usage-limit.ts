@@ -95,10 +95,13 @@ export function createProviderUsageLimitPauseRecord(
   const autoResume = options.autoResumeOnUsageLimit
     && attempt < options.usageLimitMaxAttempts
     && replayableInvocation;
+  const nextEligibleAt = now + delayMs;
+  // The ISO time rides in the message, so every surface that shows it, a background delivery included, says when.
+  const eligible = new Date(nextEligibleAt).toISOString();
   return {
     message: autoResume
-      ? `Provider usage limit paused this run; automatic attempt ${attempt + 1}/${options.usageLimitMaxAttempts} is scheduled.`
-      : `Provider usage limit paused this run at attempt ${attempt}/${options.usageLimitMaxAttempts}.`,
+      ? `Provider usage limit paused this run; automatic attempt ${attempt + 1}/${options.usageLimitMaxAttempts} is scheduled for ${eligible}.`
+      : `Provider usage limit paused this run at attempt ${attempt}/${options.usageLimitMaxAttempts}; it can resume from ${eligible}.`,
     pause: {
       kind: "provider_usage_limit",
       reason: "provider_usage_limit",
@@ -108,7 +111,7 @@ export function createProviderUsageLimitPauseRecord(
       api: error.details.api,
       resetHint: error.details.resetHint,
       attempt,
-      nextEligibleAt: now + delayMs,
+      nextEligibleAt,
       autoResume,
       maxAttempts: options.usageLimitMaxAttempts,
     },

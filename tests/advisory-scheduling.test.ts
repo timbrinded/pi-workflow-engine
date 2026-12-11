@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import { test } from "bun:test";
 import { Value } from "typebox/value";
 import type { AdvisoryCandidate } from "../.pi/extensions/pi-workflow-engine/src/advisory-schema.ts";
-import { bindParallel } from "../.pi/extensions/pi-workflow-engine/src/concurrency.ts";
+import { bindParallel, Semaphore } from "../.pi/extensions/pi-workflow-engine/src/concurrency.ts";
+import { RunDiagnostics } from "../.pi/extensions/pi-workflow-engine/src/run-diagnostics.ts";
 import { runLensVerificationPipeline, type AdvisoryLens } from "../.pi/extensions/pi-workflow-engine/src/workflow-advisory-utils.ts";
 import type { AgentOptions, WorkflowApi, WorkflowProgressEvent } from "../.pi/extensions/pi-workflow-engine/src/types.ts";
 import { WorkflowClassifierUnavailableError } from "../.pi/extensions/pi-workflow-engine/src/classify.ts";
@@ -150,9 +151,19 @@ test("an agent limit short of one verifier per candidate batches them and keeps 
     return judged;
   }) as WorkflowApi["agent"];
   const logs: string[] = [];
+  const diagnostics = new RunDiagnostics({ semaphore: new Semaphore(4) });
+  const log = (line: string) => logs.push(line);
   const result = await runLensVerificationPipeline({
     // Four admissions: two finders, then two left — one verifier and one kept for synthesis.
-    api: { agent, agents: { max: 4, remaining: () => 4 - admitted }, classify: noClassifier, parallel: bindParallel({}), phase() {}, progress() {}, log: (line) => logs.push(line) },
+    api: {
+      agent,
+      agents: { max: 4, remaining: () => 4 - admitted },
+      classify: noClassifier,
+      parallel: bindParallel({ reportFanOut: (call) => diagnostics.openFanOut(call, { log }) }),
+      phase() {},
+      progress() {},
+      log,
+    },
     lenses, perLens: 3,
     verifierCategories: ["bug", "cleanup"],
     finderPrompt: () => "find", verifierPrompt: (candidates) => `verify ${candidates.length}`,
@@ -168,6 +179,9 @@ test("an agent limit short of one verifier per candidate batches them and keeps 
     ["candidate three", "The batch verifier returned no verdict for this candidate."],
     ["candidate two", "The batch verifier returned 2 verdicts for this candidate."],
   ]);
+  // An unjudged candidate is the verifier's gap, not a bug in the workflow's script.
+  assert.equal(diagnostics.snapshot().counts.scriptErrors, 0);
+  assert.ok(!logs.some((line) => line.includes("threw")), logs.join("\n"));
 });
 
 test("a failed batch verifier leaves every candidate it held in the coverage", async () => {

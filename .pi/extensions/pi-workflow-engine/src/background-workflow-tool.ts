@@ -1,6 +1,6 @@
 import { join } from "node:path";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { BackgroundWorkflowCoordinator, backgroundOrigin } from "./background-workflows.ts";
+import { BackgroundWorkflowCoordinator, backgroundOrigin, type BackgroundRunTranscript } from "./background-workflows.ts";
 import { createWorkflowRunId, WORKFLOW_RUNS_DIR } from "./journal.ts";
 import type { ResolvedWorkflowRunOptions } from "./options.ts";
 import { unknownErrorMessage } from "./unknown-error.ts";
@@ -19,7 +19,12 @@ export interface BackgroundWorkflowToolStartInput {
   readonly options: ResolvedWorkflowRunOptions;
   /** Deliver the completion with a new agent turn instead of silently. */
   readonly wakeOnComplete?: boolean;
-  readonly execute: (ctx: ExtensionContext, options: ResolvedWorkflowRunOptions) => Promise<void>;
+  /** `remember` hands the settled run's transcript text to its delivery. */
+  readonly execute: (
+    ctx: ExtensionContext,
+    options: ResolvedWorkflowRunOptions,
+    remember: (transcript: BackgroundRunTranscript) => void,
+  ) => Promise<void>;
 }
 
 export function backgroundUnavailableResult(mode: ExtensionContext["mode"]): BackgroundWorkflowToolResult | undefined {
@@ -63,6 +68,7 @@ export async function startBackgroundWorkflowTool(
               return backgroundOptions.onRunMetadata?.(metadata);
             },
           },
+          (transcript) => input.coordinator.rememberTranscript(runId, transcript),
         );
       },
     });

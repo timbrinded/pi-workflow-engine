@@ -6,7 +6,7 @@ import { captureEffectiveAgentSessionIdentity } from "./agent-session-identity.t
 import { isRecord } from "./guards.ts";
 import { FINAL_TOOL } from "./agent-session.ts";
 import type { AgentWorkspace, IsolatedAgentWorkspace } from "./agent-workspace.ts";
-import { captureAgentJournalKey } from "./journal.ts";
+import { captureAgentJournalKey, type JournalEntryLabel } from "./journal.ts";
 import { unknownErrorMessage } from "./unknown-error.ts";
 import {
   captureRepositoryMutationGuard,
@@ -164,11 +164,13 @@ export async function validateReplayIdentity(input: {
 export async function settleAgentAttempt(input: {
   readonly rc: RunContext;
   readonly label: string;
+  readonly phase: string;
   readonly outcome: AgentAttemptResult;
 }): Promise<AgentAttemptSettlement> {
-  const { rc, label, outcome } = input;
+  const { rc, label, phase, outcome } = input;
   if (outcome.kind === "live-unrecordable") {
     recordAgentResultSource(rc, "live");
+    rc.diagnostics.recordCompletedCall(false);
     return { kind: "done", result: outcome.result };
   }
 
@@ -177,13 +179,16 @@ export async function settleAgentAttempt(input: {
   if (!repository.ok) {
     if (outcome.kind === "cache-hit") {
       rc.progress.log(`${label}: cached result invalidated after cleanup (${repository.reason})`);
+      rc.diagnostics.warn("replay_invalidated");
       return { kind: "retry-live" };
     }
     rc.progress.log(`${label}: read-only resume contract was not recorded (${repository.reason})`);
+    rc.diagnostics.warn("replay_unrecorded");
+    rc.diagnostics.recordCompletedCall(false);
     return { kind: "done", result: outcome.result };
   }
 
-  await recordJournalResult(rc, label, contract.key, outcome.result, contract.identity);
+  rc.diagnostics.recordCompletedCall(await recordJournalResult(rc, { label, phase }, contract.key, outcome.result, contract.identity));
   if (outcome.kind === "cache-hit") {
     rc.progress.log(`${label}: using cached result from workflow journal`);
     rc.perf.counter("agent.cache_hit");
@@ -332,21 +337,23 @@ async function captureCurrentRepository(
   return await captureIsolatedRepositoryContext(workspace.cwd, workspace.baselineOid, rc.signal);
 }
 
+/** Whether the result reached the journal, so a resume from this run replays it. */
 async function recordJournalResult(
   rc: RunContext,
-  label: string,
+  call: JournalEntryLabel,
   key: string,
   result: unknown,
   identity: AgentResumeContext,
-): Promise<void> {
+): Promise<boolean> {
   try {
-    const recorded = await rc.journal.record(key, result, identity);
-    if (!recorded.ok) {
-      rc.progress.log(`${label}: workflow journal write failed (${recorded.error}); future resume may be incomplete`);
-    }
+    const recorded = await rc.journal.record(key, result, identity, call);
+    if (recorded.ok) return true;
+    rc.progress.log(`${call.label}: workflow journal write failed (${recorded.error}); future resume may be incomplete`);
   } catch (error) {
-    rc.progress.log(`${label}: workflow journal write failed (${unknownErrorMessage(error)}); future resume may be incomplete`);
+    rc.progress.log(`${call.label}: workflow journal write failed (${unknownErrorMessage(error)}); future resume may be incomplete`);
   }
+  rc.diagnostics.warn("journal_write_failed");
+  return false;
 }
 
 function declaresNoWorkspaceCapability(prompt: string, opts: AgentExecutionOptions): boolean {

@@ -233,7 +233,7 @@ const GapAnalysis = Type.Object({
 });
 const gaps = await api.agent(
   `Identify only material gaps that require another agent:\n${JSON.stringify(firstPass)}`,
-  { schema: GapAnalysis, profile: "small" },
+  { schema: GapAnalysis, profile: "small", tools: [] },
 );
 
 const followUpItems = gaps?.items.slice(0, MAX_FOLLOW_UPS) ?? [];
@@ -242,6 +242,7 @@ const followUps = followUpItems.length
       followUpItems.map((item) => () =>
         api.agent(`Resolve this gap and cite evidence: ${JSON.stringify(item)}`, {
           profile: "small",
+          tools: ["read", "grep", "find", "ls"],
         }),
       ),
     )).filter((result) => result !== null)
@@ -249,7 +250,7 @@ const followUps = followUpItems.length
 
 return api.agent(
   `Synthesize the first pass and any follow-ups:\n${JSON.stringify({ firstPass, followUps })}`,
-  { profile: "medium" },
+  { profile: "medium", tools: [] },
 );
 ```
 
@@ -277,23 +278,59 @@ The inspector has Overview, Agents, Findings, and Logs sections, plus Result for
 
 While a run is live, `s` on the Agents tab skips the selected running agent: press it twice on the same agent (like stopping a run in the runs browser); the key is listed in the footer only while the selection can take it. Skipping aborts only that agent's session; the run and its sibling agents carry on. The skipped `agent()` call rejects with a recoverable `WorkflowAgentSkippedError` (code `WORKFLOW_AGENT_SKIPPED`), so `parallel()` and `pipeline()` turn it into a `null` slot while a direct `await` sees the error. A skipped agent is never restarted by `agentRetries` and never written to the replay journal, so a resumed run asks it again; the tokens it already spent still count toward usage and the budget. The widget, inspector and run record show the agent as `skipped`. Skipping works for a background run too when you open its live inspector with `/workflow:inspector` or the shortcut; a retained run opened from `/workflow:runs` is read-only.
 
+### Run health
+
+Every result the host agent reads opens with a Health block: a synchronous result, a failed run's error, and a background delivery. Its first line names every non-zero outcome, so a run that returned normally but lost coverage never reads as clean; a clean run reads `Health: 30/30 agents ok`.
+
+```text
+Health: 27/30 agents ok · 2 failed (WORKFLOW_AGENT_TIMEOUT ×1, WORKFLOW_STRUCTURED_OUTPUT_NONCOMPLIANCE ×1) · 4 refused (budget) · 3 script errors · 5 null slots
+- verify:db [Verify] WORKFLOW_AGENT_TIMEOUT: Workflow agent "verify:db" exceeded its 1800000ms duration limit.
+- pipeline item 3 stage 2 threw TypeError: Cannot read properties of undefined (reading 'map')
+  at script line 41: const ids = found.findings.map((finding) => finding.id);
+Warnings: schema_reprompt ×2, provider_retry ×1
+Authoring warnings:
+- default_tools ×12 (find:#): no tools and no isolation, so it got pi's default tools (edit and write included) in the shared checkout; pass tools, or isolation: "worktree" for an agent that edits
+Time: 4m 12s wall · 38m agent-time · peak 8/8 concurrent · queue wait p95 2m 10s · slowest: synth 3m 2s
+```
+
+- **Outcomes.** Agents ok out of all agent rows; failed agents grouped by error code; skipped, stopped (cut off when the run stopped or paused), unfinished, and refused agents (the output budget or the live-agent limit, logged once per run rather than once per call); script errors; `null` and `undefined` fan-out slots; failed `classify()` calls; and failed `workflow()` sub-steps. Any of these but `undefined` slots makes the run degraded; `undefined` slots are only a hint, because a thunk run for its side effects returns nothing.
+- **Failures.** Up to five failed agents as `label [phase] code: message`.
+- **Script errors.** `parallel()` and `pipeline()` still turn a recoverable failure into a `null` slot, but never silently. An agent failure fails its row with a code. An error the script's own code throws inside a thunk or stage (a misnamed schema field, a `TypeError`) is counted as a script error and logged with its slot, pipeline stage, and script line when the fan-out settles, identical errors once with every slot that threw them (`pipeline items 0, 1, 2 stage 2`); the Health block quotes the first few with their source line. A sub-workflow's script errors are prefixed with its name and quote its own script (`at child script line 5`). An error that escapes the script and fails the run counts as a script error too, unless the engine already reported it (a failed agent, a refusal, a failed sub-workflow). A thunk or pipeline item that resolves to `undefined`, usually a missing `return`, is counted and logged with a hint.
+- **Warnings.** Engine warnings otherwise seen only in the log, on stderr, or in `--perf` counters, as counts: `schema_reprompt`, `schema_exhausted`, `turn_retry`, `provider_retry`, `auto_retry_disabled`, `classifier_unavailable` (a `classify()` call found no classifier model with working credentials, which never degrades a run: workflows probe for one and fall back), `replay_disabled`, `replay_invalidated`, `replay_unrecorded`, `journal_write_failed`, `worktree_cleanup_failed`, `record_write_failed`, `script_persist_failed`, and `seal_failed`. Then the authoring warnings (see [Author an inline workflow](#author-an-inline-workflow)), each with up to three examples and its fix.
+- **Time.** Wall time, summed agent time, peak concurrency against the cap, the 95th-percentile wait for a concurrency slot, and the three slowest agents.
+- **Recent log.** A failed or degraded run adds its last eight log lines.
+
+An agent row's error code is the engine's own code: `WORKFLOW_AGENT_TIMEOUT`, `WORKFLOW_AGENT_LIMIT_EXCEEDED`, `WORKFLOW_AGENT_SKIPPED`, `WORKFLOW_BUDGET_EXCEEDED`, `WORKFLOW_STRUCTURED_OUTPUT_NONCOMPLIANCE`, `WORKFLOW_CLASSIFIER_UNAVAILABLE`, `WORKFLOW_CLASSIFIER_FAILED`, `WORKFLOW_PROVIDER_ERROR`, `WORKFLOW_PROVIDER_USAGE_LIMIT`, `WORKFLOW_HOST_TOOL_UNAVAILABLE`, or `WORKFLOW_TOOL_HINT_UNAVAILABLE`; `script` for a script bug such as a non-string prompt; `stopped` for an agent cut off because its run stopped or paused, which is counted apart from failures; otherwise `error`. A thrown value's own `name` or `code` never becomes a row code. The inspector shows the code beside each failed agent, and `/workflow:runs inspect` lists it per agent.
+
+Errors point at the script's own lines. A script that does not compile names the line (`inline workflow syntax error at script line 12: ...`, an unclosed or extra bracket included, or a lint error), and a run that throws quotes the line it escaped from (`at script line 41: <source line>`), a nested `scriptPath` child's line included. The quoted source line appears only in text handed to the host agent, never in an error message or a run record: a background delivery made after a restart quotes it from the run's sealed `<run-id>.script.js`, and only while the seal and the script's fingerprint still match.
+
+A failed run, or one that completed with lost coverage, also ends with the exact call that resumes it, what to do first, and how many completed agent calls the journal holds:
+
+```text
+Next: fix the script errors in .pi/.workflow-runs/<run-id>.script.js (or the sub-workflow script they name), then call workflow { scriptPath: ".pi/.workflow-runs/<run-id>.script.js", resumeFromRunId: "<run-id>", args: <the same args> } to resume this run.
+Pass the same args again: no run keeps them, and a call whose prompt changes misses the journal.
+Replay: 12 completed calls are journaled and will replay; 3 are not journaled and will run again.
+```
+
+A registered workflow's call is `workflow { name, resumeFromRunId, args }`. The `Next:` line follows the cause: it asks for a script fix only after a script error, adds `maxAgents` after agent-limit refusals and a line asking the user for a larger budget after budget refusals, and after a provider usage-limit pause names the ISO time the limit lifts. A run you stopped gets no resume call, nor does a paused run whose automatic resume is already scheduled, nor a workflow whose source cannot be verified (a resume could replay nothing).
+
 ### Durable run records
 
-Every workflow run writes a versioned project-local record to `.pi/.workflow-runs/<run-id>.run.json`; its agent replay journal remains `.pi/.workflow-runs/<run-id>.jsonl`. The same run ID appears in execution metadata, progress snapshots, result details, and both filenames. Records distinguish `queued`, `running`, `completed`, `failed`, `stopped`, and `paused` lifecycle states and retain resolved scalar options, timestamps, compact progress, summary usage, and the final result or error.
+Every workflow run writes a versioned project-local record to `.pi/.workflow-runs/<run-id>.run.json`; its agent replay journal remains `.pi/.workflow-runs/<run-id>.jsonl`. The same run ID appears in execution metadata, progress snapshots, result details, and both filenames. Records distinguish `queued`, `running`, `completed`, `failed`, `stopped`, and `paused` lifecycle states and retain resolved scalar options, timestamps, compact progress with each agent's status and error code, summary usage, the run's health (the Health block's counts, engine and authoring warning counts, journaled and unjournaled call counts, timing, and the slots and script lines of the first few script errors and of the run's failure, without their messages), and the final result or error. A record a later version wrote still loads: an agent error code or script error site this version does not know is dropped.
 
 Record replacement is atomic, corrupt or unsupported-version files are ignored independently, and the newest 50 run records are retained. Journal retention remains 50 files. Both record and journal files are excluded from repository resume fingerprints, so checkpoint writes do not invalidate replay.
 
-Persistence is intentionally bounded and private by default. Raw workflow args, prompts, subagent transcripts, progress logs, lane details, agent errors, environment data, credentials, and tool-output-shaped fields are not stored. Final results are limited to bounded plain JSON; credential- and transcript-shaped fields are redacted, and unsupported or cyclic results are marked unavailable instead of executing accessors or breaking the workflow. Loading history only parses these data files and never imports or executes workflow code.
+Persistence is intentionally bounded and private by default. Raw workflow args, prompts, subagent transcripts, progress logs, lane details, agent error messages, script errors and their source lines, environment data, credentials, and tool-output-shaped fields are not stored; agent failures keep only their fixed-vocabulary error code. Final results are limited to bounded plain JSON; credential- and transcript-shaped fields are redacted, and unsupported or cyclic results are marked unavailable instead of executing accessors or breaking the workflow. Loading history only parses these data files and never imports or executes workflow code.
 
 An inline run (a tool `script` or `scriptPath`) also saves its script to `.pi/.workflow-runs/<run-id>.script.js`, a separate file the record only references, because the record never holds prompts. The script holds nothing new: pi's session transcript already contains it as the tool call's arguments. A pruned record takes its script with it. Whenever the engine creates `.pi/.workflow-runs/`, it adds a `.gitignore` containing `*` so run files stay out of the project's git history; an existing `.gitignore` there is never replaced.
 
-The result handed to the host agent names the run's files after the run ID: `Record:` (which holds the full result when the text is truncated), `Script:` for an inline run, and `Journal:` with a reminder to read the journal before diagnosing an empty or unexpected result. A failed run lists the same lines after its error, a background start names the script too, and a background delivery names the same files (see [Background workflows](#background-workflows)). A review result also lists the verified candidates that no reported finding draws on, with their verdicts and candidate IDs, so the host can resolve the IDs a synthesis summary cites when it explains what it left out. To iterate, edit the script and rerun it with `scriptPath` (see [Author an inline workflow](#author-an-inline-workflow)).
+The result handed to the host agent names the run's files after the run ID: `Record:` (which holds the full result when the text is truncated, and each agent's status and error code), `Script:` for an inline run, and `Journal:`, then a line telling the host to read the Health block first and the record next, because the journal holds only the results a resume can replay (`resume: "read-only"` and isolated calls). Each journal line also names its call's label and phase. A failed run lists the same lines after its error, a background start names the script too, and a background delivery names the same files (see [Background workflows](#background-workflows)). A review result also lists the verified candidates that no reported finding draws on, with their verdicts and candidate IDs, so the host can resolve the IDs a synthesis summary cites when it explains what it left out. To iterate, edit the script and rerun it with `scriptPath` (see [Author an inline workflow](#author-an-inline-workflow)).
 
 ### Background workflows
 
 The host-facing `workflow` tool accepts `background: true`. It returns as soon as the run ID and origin metadata are durably recorded, while the normal workflow engine continues in-process with the same concurrency, budget, worktree, progress, usage, and resume rules. Synchronous execution remains the default, and the `/workflow` slash command remains synchronous.
 
-Background runs are detached from the initiating tool-call signal, so the host agent can finish that turn and continue the conversation. While one runs, it shows a single line above the editor (`◆ background · code-review 56b57550 · Find 6/10 · 12s`) instead of the full live widget. When the run completes or fails, the extension waits for the originating session to become idle and inserts one concise `workflow-result` message containing the run ID, terminal state, and summary, followed by the run's files: `Record:`, `Script:` for an inline run, and `Journal:` with the reminder to read it before diagnosing an empty or unexpected result, so a later turn knows where the retained result lives. Delivery state is stored with the run record; on reload, the extension checks both that state and the session message history before retrying, which suppresses duplicates even if persistence failed immediately after message insertion.
+Background runs are detached from the initiating tool-call signal, so the host agent can finish that turn and continue the conversation. While one runs, it shows a single line above the editor (`◆ background · code-review 56b57550 · Find 6/10 · 12s`) instead of the full live widget. When the run completes or fails, the extension waits for the originating session to become idle and inserts one concise `workflow-result` message containing the run ID, terminal state, the run's Health block, and summary, followed by the run's files (`Record:`, `Script:` for an inline run, and `Journal:` with the diagnosis line) and, for a failed, paused, or degraded run, the resume call, so a later turn knows where the retained result lives. A delivery from the process that ran the workflow carries its full Health block and the script line a failure escaped from; after a restart, the Health block is rebuilt from the counts and codes the record kept. Delivery state is stored with the run record; on reload, the extension checks both that state and the session message history before retrying, which suppresses duplicates even if persistence failed immediately after message insertion.
 
 If Dynamax was active when the host agent started the run (sticky mode, or the turn a `dynamax` one-shot covered), the delivery also starts a new agent turn, so the agent wakes to read the result and choose its next step without waiting for you; with sticky mode on, that turn carries the sticky `<dynamax>` section. pi gives the model only a message's text, so a waking delivery carries the full result in place of the summary, rendered and bounded exactly as a synchronous `workflow` call returns it (a review's findings, every other result field, and the usage line), or the full retained message of a failed, stopped, or paused run, before the same file lines. The run record keeps this as `background.origin.wakeOnComplete`, so a delivery after a restart, including the notice for a run paused by shutdown, still wakes the agent, and a resume, restart, or provider-limit auto-resume of that run wakes it too. A run you stopped does not wake the agent, nor does a provider-limit pause whose automatic resume is scheduled: that resume's own delivery wakes it. Other background runs keep the silent delivery above. There is no separate flag: Dynamax being active is the signal that the agent is orchestrating.
 
@@ -437,7 +474,7 @@ Core primitives:
 | Primitive | What it does |
 | --- | --- |
 | `agent(prompt, opts)` | Runs one isolated subagent. With `schema`, returns validated structured data. |
-| `parallel(thunks)` | Runs thunks concurrently and waits for all; recoverable failures become `null` slots. |
+| `parallel(thunks)` | Runs thunks concurrently and waits for all; recoverable failures become `null` slots, each reported in the [Health block](#run-health). |
 | `parallel(thunks, { settled: true })` | Retains each success or recoverable failure as a serialisable discriminated result. |
 | `pipeline(items, ...stages)` | Runs each item through stages independently; a failed item becomes `null`. |
 | `phase(title)` / `log(message)` | Updates workflow progress UI. |
@@ -470,7 +507,7 @@ Set a model `profile` on each stage so users can tune workflow routing centrally
 Use explicit `model` or `thinkingLevel` only when that one call intentionally
 overrides its profile.
 
-`tools` is a strict allowlist. If you set `tools: ["read", "bash"]`, extension tools such as `ast-grep`, `mgrep`, `fffind`, or `ffgrep` are hidden from that subagent. Add `toolHints: ["search"]` to dynamically expose installed grep/find/search-like tools while keeping the concrete base allowlist portable. Use `toolHints: ["external-search"]` for installed web search, browsing, and URL-extraction tools; `requireToolHints: true` fails before prompting unless each requested capability matched. The built-in advisory workflows use `tools: ["read", "bash", "grep", "find", "ls"]` plus `toolHints: ["search"]`.
+`tools` is a strict allowlist; with no `tools`, `toolHints`, or isolation, a subagent gets pi's default tools, `edit` and `write` included, in the shared checkout, and the run warns (`default_tools`). If you set `tools: ["read", "bash"]`, extension tools such as `ast-grep`, `mgrep`, `fffind`, or `ffgrep` are hidden from that subagent. Add `toolHints: ["search"]` to dynamically expose installed grep/find/search-like tools while keeping the concrete base allowlist portable. Use `toolHints: ["external-search"]` for installed web search, browsing, and URL-extraction tools; `requireToolHints: true` fails before prompting unless each requested capability matched. The built-in advisory workflows use `tools: ["read", "bash", "grep", "find", "ls"]` plus `toolHints: ["search"]`.
 
 Subagents are SDK sessions, so pi's built-in codemode and MCP extensions do not load in them. Two opt-ins cover that:
 
@@ -514,7 +551,7 @@ export default async function run({ workflow }: WorkflowApi) {
 }
 ```
 
-A `scriptPath` is resolved against the workflow cwd and must name a regular file of at most 1 MiB; the file follows the [inline workflow rules](#author-an-inline-workflow) and is fingerprinted by content like an inline script. Nesting is one level only: calling `workflow()` from inside a sub-workflow rejects. Resolution throws on an unknown name, an unreadable `scriptPath`, or a script that does not compile. Inside `parallel()` or `pipeline()`, recoverable branch errors become `null` results, so filter nulls before synthesis; a genuine run abort still rejects.
+A `scriptPath` is resolved against the workflow cwd and must name a regular file of at most 1 MiB; the file follows the [inline workflow rules](#author-an-inline-workflow) and is fingerprinted by content like an inline script. Nesting is one level only: calling `workflow()` from inside a sub-workflow rejects. Resolution throws on an unknown name, an unreadable `scriptPath`, or a script that does not compile. Inside `parallel()` or `pipeline()`, recoverable branch errors become `null` results, so filter nulls before synthesis; a genuine run abort still rejects. A failed sub-step is logged as `workflow <name> failed: ...` and counted as a sub-workflow failure, not as a script error of the parent.
 
 ### Classify between stages
 
@@ -548,7 +585,7 @@ Saved scripts are workflows in the [inline script format](#author-an-inline-work
 - `<project>/.pi/workflows/*.js`: project workflows, shared through the repository.
 - `~/.pi/agent/workflows/*.js` (pi's configured agent directory): user workflows, next to the `.ts` drop-ins.
 
-They compile like an inline `script`, with the injected `Type` and no imports, so they share pi's typebox, unlike `.ts` drop-ins, and they are fingerprinted by content, so `--resume` and `/workflow:runs` resume and restart them like built-ins. Project scripts load only when pi reports the project as trusted (`ctx.isProjectTrusted()`). pi itself does not ask for trust because of `.pi/workflows` alone, so a folder with no other protected project resources counts as trusted; review a repository's `.pi/workflows` before running them. Files starting with `_` or `.` and scripts that do not compile are skipped with a stderr note.
+They compile like an inline `script`, with the injected `Type` and no imports, so they share pi's typebox, unlike `.ts` drop-ins, and they are fingerprinted by content, so `--resume` and `/workflow:runs` resume and restart them like built-ins. Project scripts load only when pi reports the project as trusted (`ctx.isProjectTrusted()`). pi itself does not ask for trust because of `.pi/workflows` alone, so a folder with no other protected project resources counts as trusted; review a repository's `.pi/workflows` before running them. Files starting with `_` or `.` and scripts that do not compile, lint errors included, are skipped with a stderr note.
 
 Drop-in workflows are also discovered best-effort from:
 
@@ -570,9 +607,10 @@ export const meta = {
 export default async function run({ agent, parallel, phase, args }) {
   phase("Find");
   const Finding = Type.Object({ summary: Type.String() });
+  const tools = ["read", "grep", "find", "ls"];
   const findings = await parallel([
-    () => agent(`Find correctness issues: ${args}`, { schema: Finding, profile: "small" }),
-    () => agent(`Find edge cases: ${args}`, { schema: Finding, profile: "small" }),
+    () => agent(`Find correctness issues: ${args}`, { schema: Finding, profile: "small", tools }),
+    () => agent(`Find edge cases: ${args}`, { schema: Finding, profile: "small", tools }),
   ]);
   return { summary: JSON.stringify(findings) };
 }
@@ -587,7 +625,16 @@ Inline rules:
 - use the injected `Type` object for schemas;
 - request `profile: "small"`, `"medium"`, or `"big"` instead of hard-coding provider models when the stage is portable;
 - add `skills: ["skill-name"]` per `agent()` call when a subagent should use a pi skill; no skills are exposed by default;
-- no extra exports or code after the default export.
+- no extra exports or code after the default export;
+- fan out with `parallel()` or `pipeline()`, never `Promise.all`, `Promise.allSettled`, or `Promise.race` over `agent()` or `workflow()` calls.
+
+The compiler lints the script's code (not its strings or comments). It rejects `Promise.all`, `Promise.allSettled`, or `Promise.race` whose argument calls `agent(` or `workflow(`, with the line and the `parallel()`/`pipeline()` call to use instead: those combinators discard sibling results on the first failure, bypass the submission limit, or leave losing agents running. Calls inside a nested `parallel(` or `pipeline(` do not count, so running two fan-outs at once with `Promise.all` compiles. It warns, without rejecting, about `phase(` inside a `parallel(`, `pipeline(`, or `.map(` callback, where concurrent branches race on the one shared phase (`phase_in_fan_out`). The lint applies to every compiled script: a tool `script` or `scriptPath`, a saved `.js` workflow, a `workflow({ scriptPath })` child, and a `/workflow:runs` relaunch.
+
+Every run, saved TypeScript workflows included, also checks each `agent()` call's options and reports three authoring warnings, each logged once per label pattern (digits as `#`, at most three per kind) and summarized in the Health block:
+
+- `default_tools`: no `tools`, `toolHints`, or isolation, so the agent got pi's default tools, `edit` and `write` included, in the shared checkout;
+- `no_model_route`: no `model`, `profile`, or phase profile, so the agent ran on the host model;
+- `undeclared_phase`: a `phase` option that is not a `meta.phases` title (checked only when `meta.phases` is declared), so no phase profile applied.
 
 Inline workflows run in-process with extension permissions, so treat them as trusted task automation.
 
@@ -673,7 +720,8 @@ that setting is in effect; remove it unless you disabled retry on purpose.
 ## Common fixes
 
 - **Unknown workflow**: confirm the extension is loaded with `pi list`; use `--refresh` for new drop-ins.
-- **Inline compile error**: check the inline rules above.
+- **Inline compile error**: the message names the script line and the tool result quotes it; check the inline rules above.
+- **Null slots or script errors in the Health block**: fix the script line it names, then make the `Next:` call it ends with to resume the run.
 - **Slow run**: lower fan-out, set `thinkingLevel`, or reduce `--concurrency`.
 - **Budget exhausted**: narrow the target, raise `--budget`, reduce fan-out/concurrency, or guard custom loops with `api.budget.remaining()`.
 - **Duplicate command/tool warnings while developing**: avoid loading both the global package and the working copy.
