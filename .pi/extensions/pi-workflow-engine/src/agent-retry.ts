@@ -1,17 +1,17 @@
-import { isRetryableAssistantError, type AssistantMessage } from "@earendil-works/pi-ai";
 import { abortReason, throwIfAborted } from "./cancellation.ts";
-import {
-  lastAssistantError,
-  providerUsageLimitFromMessages,
-  type WorkflowProviderUsageLimitError,
-} from "./provider-usage-limit.ts";
+import { isRetryableProviderError, lastAssistantError } from "./provider-usage-limit.ts";
 
 export const AGENT_RETRY_BASE_DELAY_MS = 1_000;
 export const AGENT_RETRY_MAX_DELAY_MS = 30_000;
 export const WORKFLOW_PROVIDER_ERROR_CODE = "WORKFLOW_PROVIDER_ERROR";
 
+/** The timing the engine's retry and cooldown paths use, injectable so tests run them deterministically. */
 export interface AgentRetryScheduler {
   sleep(delayMs: number, signal: AbortSignal | undefined): Promise<void>;
+  /** Wall clock for provider reset hints and cooldowns; `Date.now` when absent. */
+  now?(): number;
+  /** Uniform in [0, 1): the jitter behind retry and cooldown delays; `Math.random` when absent. */
+  random?(): number;
 }
 
 export interface ProviderErrorDetails {
@@ -68,25 +68,35 @@ export const defaultAgentRetryScheduler: AgentRetryScheduler = {
   },
 };
 
-export function agentRetryDelayMs(retryAttempt: number): number {
-  return Math.min(AGENT_RETRY_MAX_DELAY_MS, AGENT_RETRY_BASE_DELAY_MS * 2 ** Math.max(0, retryAttempt - 1));
+export function retryClockNow(scheduler: AgentRetryScheduler): number {
+  return scheduler.now?.() ?? Date.now();
 }
 
-export function providerErrorFromMessages(
-  messages: readonly unknown[],
-  options: { readonly pauseOnUsageLimit?: boolean } = {},
-): WorkflowProviderError | WorkflowProviderUsageLimitError | undefined {
-  if (options.pauseOnUsageLimit) {
-    const usageLimit = providerUsageLimitFromMessages(messages);
-    if (usageLimit) return usageLimit;
-  }
+export function retryJitter(scheduler: AgentRetryScheduler): number {
+  return scheduler.random?.() ?? Math.random();
+}
+
+/**
+ * Full-jitter backoff for a whole-agent restart: uniform up to the capped exponential delay, so agents that failed
+ * together do not all retry together. `random` is uniform in [0, 1).
+ */
+export function agentRetryDelayMs(retryAttempt: number, random: () => number = Math.random): number {
+  const ceiling = Math.min(AGENT_RETRY_MAX_DELAY_MS, AGENT_RETRY_BASE_DELAY_MS * 2 ** Math.max(0, retryAttempt - 1));
+  return Math.round(ceiling * Math.min(1, Math.max(0, random())));
+}
+
+/**
+ * The provider failure the last assistant message ended on, as a provider error that pi-ai's classification marks
+ * retryable or not. A usage window the run acts on is classified before this (see `agent-session.ts`).
+ */
+export function providerErrorFromMessages(messages: readonly unknown[]): WorkflowProviderError | undefined {
   const failure = lastAssistantError(messages);
   if (!failure) return undefined;
   return new WorkflowProviderError(
     failure.errorMessage || "Provider session ended with an unspecified error.",
     {
       stopReason: "error",
-      retryable: isRetryableAssistantError(failure.message as AssistantMessage),
+      retryable: isRetryableProviderError(failure.errorMessage),
       ...failure.details,
     },
   );

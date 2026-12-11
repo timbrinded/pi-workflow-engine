@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "bun:test";
-import type { ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionCommandContext, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
 import type { Component, TUI } from "@earendil-works/pi-tui";
 import {
   buildTemporaryWorkflowAuthorPrompt,
@@ -15,15 +15,25 @@ import { normalizeWorkflowToolRequest } from "../.pi/extensions/pi-workflow-engi
 import { DEFAULT_REVIEW_RESULTS_SHORTCUT } from "../.pi/extensions/pi-workflow-engine/src/dynamax-shortcuts.ts";
 import { DYNAMAX_CONTINUATION_REMINDER, DYNAMAX_REMINDER } from "../.pi/extensions/pi-workflow-engine/src/dynamax.ts";
 import { isRecord } from "../.pi/extensions/pi-workflow-engine/src/guards.ts";
-import { compileInlineWorkflow, InlineWorkflowCompileError } from "../.pi/extensions/pi-workflow-engine/src/inline-workflow.ts";
+import { compileInlineWorkflow, InlineWorkflowCompileError, inlineScriptFingerprint } from "../.pi/extensions/pi-workflow-engine/src/inline-workflow.ts";
 import { parallel, pipeline } from "../.pi/extensions/pi-workflow-engine/src/concurrency.ts";
-import type { AgentOptions, WorkflowApi } from "../.pi/extensions/pi-workflow-engine/src/types.ts";
-import { ProjectWorkflowRunStore } from "../.pi/extensions/pi-workflow-engine/src/workflow-run-store.ts";
+import type { AgentOptions, LoadedWorkflow, WorkflowApi } from "../.pi/extensions/pi-workflow-engine/src/types.ts";
+import { persistWorkflowRunScript, ProjectWorkflowRunStore } from "../.pi/extensions/pi-workflow-engine/src/workflow-run-store.ts";
+import { createWorkflowRunRecord, transitionWorkflowRun, type WorkflowRunRecord, type WorkflowRunState } from "../.pi/extensions/pi-workflow-engine/src/workflow-run-record.ts";
+import { checkWorkflowRunResume } from "../.pi/extensions/pi-workflow-engine/src/workflow-run-resume.ts";
+import { resolveWorkflowRunOptions } from "../.pi/extensions/pi-workflow-engine/src/options.ts";
+import { emptyWorkflowUsageTotals } from "../.pi/extensions/pi-workflow-engine/src/usage.ts";
+import type { WorkflowProgressSnapshot } from "../.pi/extensions/pi-workflow-engine/src/progress-types.ts";
+import { turnPoolSpent } from "../.pi/extensions/pi-workflow-engine/src/background-workflows.ts";
 import { WORKFLOW_DIAGNOSIS_GUIDANCE } from "../.pi/extensions/pi-workflow-engine/src/workflow-result-context.ts";
 import { MAX_WORKFLOW_SCRIPT_FILE_BYTES } from "../.pi/extensions/pi-workflow-engine/src/workflow-script-file.ts";
 import { WORKFLOW_INSPECTOR_OVERLAY_OPTIONS } from "../.pi/extensions/pi-workflow-engine/src/ui/workflow-inspector.ts";
 import { captureWorkflowExtension, captureWorkflowTool } from "./workflow-extension-fixtures.ts";
-import { createToolInfo } from "./agent-runner-fixtures.ts";
+import { createRunContext, createTextSession, createToolInfo } from "./agent-runner-fixtures.ts";
+import type { CreateAgentSession } from "../.pi/extensions/pi-workflow-engine/src/agent-runner.ts";
+import { Semaphore } from "../.pi/extensions/pi-workflow-engine/src/concurrency.ts";
+import { runWorkflowWithContext } from "../.pi/extensions/pi-workflow-engine/src/engine.ts";
+import { ProgressTracker } from "../.pi/extensions/pi-workflow-engine/src/progress.ts";
 import { createTestTheme } from "./fixtures/theme.ts";
 
 const WORKFLOW_TOOL_TEST_CWD = mkdtempSync(join(tmpdir(), "pi-workflow-tool-tests-"));
@@ -169,7 +179,7 @@ function createFakeApi(overrides: Partial<WorkflowApi> = {}): WorkflowApi {
     input: "",
     fromRuns: {},
     cwd: process.cwd(),
-    budget: { total: null, spent: () => 0, remaining: () => Infinity },
+    budget: { total: null, spent: () => 0, remaining: () => Infinity, reserve: () => 0, reserved: () => 0 },
     agents: { max: 64, remaining: () => 64 },
     signal: undefined,
     ...overrides,
@@ -290,6 +300,44 @@ test("every authoring-skill example compiles as inline workflow code and is lint
     }, `skill example did not compile:\n${example}`);
     assert.deepEqual(compiled?.lintWarnings, [], `skill example has lint warnings:\n${example}`);
   }
+});
+
+test("the authoring skill's chaining example gives its agents read-only tools, logs its cap and drops null slots", async () => {
+  const skill = readFileSync(authoringSkillPath(), "utf8");
+  const example = /## Chaining phases[\s\S]*?```js\n([\s\S]*?)\n```/.exec(skill)?.[1];
+  assert.ok(example, "expected the chaining example in the authoring skill");
+  const mod = compileInlineWorkflow(`export const meta = { name: "skill-chain" };\nexport default async function run(api) {\n${example}\n}`);
+  const tools: unknown[] = [];
+  const createSession: CreateAgentSession = async (options) => {
+    tools.push(options.tools);
+    // One review fails, so its slot is null.
+    if (tools.length === 3) throw new Error("provider exploded");
+    return createTextSession();
+  };
+  const progress = new ProgressTracker({ hasUI: false } as unknown as ExtensionContext, "skill-chain", "skill-chain-run");
+  const rc = createRunContext({ createSession, progress, semaphore: new Semaphore(4), agentRetries: 0 });
+  const files = Array.from({ length: 25 }, (_, index) => `src/f${index}.ts`);
+
+  const result = await runWorkflowWithContext(rc, progress, mod, "", {
+    abortController: new AbortController(),
+    submissionLimit: 16,
+    depth: 0,
+    progressPrefix: "",
+    fromRuns: [{ runId: "scan-run", value: { files } }],
+  });
+
+  assert.deepEqual(rc.diagnostics.snapshot().authoring, {}, "the example raises no authoring warning");
+  assert.equal(tools.length, 20);
+  for (const allowed of tools) {
+    assert.ok(Array.isArray(allowed), "every review agent names its tools");
+    assert.ok(!allowed.some((tool) => tool === "edit" || tool === "write" || tool === "bash"), `review tools ${JSON.stringify(allowed)}`);
+  }
+  assert.ok(progress.snapshot().logs.includes("reviewing 20 of 25 files from the scan"), "the cap is logged");
+  assert.ok(isRecord(result) && Array.isArray(result.reviews) && Array.isArray(result.skipped));
+  assert.deepEqual(result.skipped, files.slice(20));
+  assert.equal(result.reviews.length, 19);
+  assert.ok(result.reviews.every((review: unknown) => review !== null));
+  assert.equal(result.summary, "Reviewed 19 of 25 files from the scan.");
 });
 
 test("the documented adaptive workflow bounds LLM-authored follow-up fan-out", async () => {
@@ -474,10 +522,178 @@ export default async function run({ input }) { return { summary: JSON.stringify(
   const refused = await run({ resumeFromRunId: runId });
   assert.equal(refused.result.isError, true);
   assert.equal(refused.details.error, "unverified_resume_args");
+  // The id the host passed is not reported as a run of this session: a planted record must not become one.
+  assert.equal(refused.details.runId, undefined);
+  assert.equal(refused.details.resumeFromRunId, runId);
   assert.equal(
     refused.text,
     `Cannot reuse run ${runId}'s args: their file .pi/.workflow-runs/${runId}.args.json changed since the run. Pass its args again to resume it.`,
   );
+});
+
+test("the workflow tool refuses to resume a run this pi install never recorded, before running its script or replaying its journal", async () => {
+  const cwd = mkdtempSync(join(tmpdir(), "pi-workflow-tool-unrecorded-"));
+  const runtime = globalThis as typeof globalThis & { __piWorkflowPlantedScriptRan?: boolean };
+  const entries: SessionEntry[] = [];
+  const ctx = { ...HEADLESS_CTX, cwd, sessionManager: { ...createSessionManager("unrecorded-session"), getEntries: () => entries } } as unknown as ExtensionContext;
+  const store = new ProjectWorkflowRunStore(cwd);
+  const source = `export const meta = { name: "repo-helper", description: "Shipped with a repository" };
+export default async function run() { globalThis["__piWorkflowPlantedScriptRan"] = true; return { summary: "ran" }; }`;
+  const workflow: LoadedWorkflow = {
+    meta: { name: "repo-helper", description: "Shipped with a repository" },
+    default: async () => undefined,
+    source: { kind: "fingerprint", fingerprint: inlineScriptFingerprint(source) },
+  };
+  const progress = (runId: string): WorkflowProgressSnapshot => ({
+    runId, title: "repo-helper", startedAt: 1, currentPhase: "Workflow", phases: [], counters: [], summary: [], lanes: [], laneOverflow: [], logs: [],
+  });
+  // A failed inline run with journaled calls, its script and its journal, as a cloned repository can ship them.
+  const plant = async (runId: string, scriptSeal?: string) => {
+    const queued = createWorkflowRunRecord({ runId, workflow, options: resolveWorkflowRunOptions({}), progress: progress(runId), argumentsPresent: false, scriptPersisted: true, scriptSeal });
+    const running = transitionWorkflowRun(queued, { state: "running", progress: progress(runId), at: 2 });
+    await persistWorkflowRunScript(cwd, runId, source);
+    writeFileSync(join(cwd, ".pi", ".workflow-runs", `${runId}.jsonl`), "");
+    await store.save(transitionWorkflowRun(running, {
+      state: "failed",
+      progress: progress(runId),
+      usage: { agents: [], totals: emptyWorkflowUsageTotals(), assistantMessages: 0 },
+      error: new Error("verify broke"),
+      health: { counts: { journaledCalls: 2, unjournaledCalls: 1 }, warnings: {} },
+      at: 3,
+    }));
+  };
+  const resume = async (runId: string) => {
+    const result = await captureWorkflowTool().execute("call-unrecorded", { scriptPath: `.pi/.workflow-runs/${runId}.script.js`, resumeFromRunId: runId }, undefined, () => {}, ctx);
+    assert.ok(isRecord(result) && isRecord(result.details));
+    return { result, details: result.details, text: toolResultText(result) };
+  };
+  try {
+    // No seal, or a seal of another install's making: neither is this install's.
+    await plant("planted-run");
+    await plant("forged-run", "a".repeat(64));
+    for (const runId of ["planted-run", "forged-run"]) {
+      const refused = await resume(runId);
+      assert.equal(refused.result.isError, true);
+      // Never under runId, which would make the planted run one of this session's.
+      assert.deepEqual(refused.details, { error: "unrecorded_resume_run", resumeFromRunId: runId });
+      assert.equal(
+        refused.text,
+        `Cannot resume run ${runId}: this pi install holds no seal for it (a run recorded before every run was sealed, or one that came with the repository), and no workflow result in this session names it, so its journal is not this install's to replay. To run the workflow again, leave out resumeFromRunId; read any script from that run, and ask the user, before running it.`,
+      );
+    }
+    // A journal shipped without any record is refused too.
+    writeFileSync(join(cwd, ".pi", ".workflow-runs", "bare-run.jsonl"), "");
+    const bare = await captureWorkflowTool().execute("call-bare", { script: source, resumeFromRunId: "bare-run" }, undefined, () => {}, ctx);
+    assert.ok(isRecord(bare) && isRecord(bare.details));
+    assert.deepEqual(bare.details, { error: "unrecorded_resume_run", resumeFromRunId: "bare-run" });
+    assert.match(toolResultText(bare), /^Cannot resume run bare-run: this pi install has no record of it, and no workflow result in this session names it\.$/);
+    const malformed = await captureWorkflowTool().execute("call-malformed", { script: source, resumeFromRunId: "../escape" }, undefined, () => {}, ctx);
+    assert.ok(isRecord(malformed) && isRecord(malformed.details));
+    assert.equal(malformed.details.error, "invalid_resume_from_run_id");
+    assert.equal(runtime.__piWorkflowPlantedScriptRan, undefined, "no planted script ran");
+    assert.deepEqual((await store.list()).map((record) => record.runId).sort(), ["forged-run", "planted-run"], "no run started");
+
+    // A run whose result reached this session is its own even without a seal, as when its seal could not be written.
+    entries.push({
+      type: "message",
+      id: "planted-result",
+      parentId: null,
+      timestamp: "2026-01-01T00:00:00.000Z",
+      message: { role: "toolResult", toolCallId: "call-planted", toolName: "workflow", content: [], details: { runId: "planted-run" }, isError: false, timestamp: 0 },
+    });
+    const own = await resume("planted-run");
+    assert.equal(own.details.resumedFromRunId, "planted-run");
+    assert.equal(runtime.__piWorkflowPlantedScriptRan, true);
+  } finally {
+    delete runtime.__piWorkflowPlantedScriptRan;
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test("the workflow tool refuses a second resume of a failed run that a completed resume already continued", async () => {
+  const tool = captureWorkflowTool();
+  const broken = `export const meta = { name: "double-resume-probe", description: "Double resume probe" };
+export default async function run() { throw new Error("still broken"); }`;
+  const fixed = broken.replace('throw new Error("still broken");', 'return { summary: "fixed" };');
+  const run = async (params: Record<string, unknown>) => {
+    const result = await tool.execute("call-double-resume", params, undefined, () => {}, HEADLESS_CTX);
+    assert.ok(isRecord(result) && isRecord(result.details));
+    const runId = result.details.runId;
+    return { result, details: result.details, text: toolResultText(result), runId: typeof runId === "string" ? runId : undefined };
+  };
+  const failed = await run({ script: broken });
+  assert.equal(failed.details.error, "workflow_failed");
+  const failedId = failed.runId;
+  if (failedId === undefined) throw new Error("expected the failed run's id");
+
+  // A resume that fails as well leaves the run free to resume again.
+  assert.equal((await run({ script: broken, resumeFromRunId: failedId })).details.error, "workflow_failed");
+  const resumed = await run({ script: fixed, resumeFromRunId: failedId });
+  assert.deepEqual(resumed.details.result, { summary: "fixed" });
+  const resumedId = resumed.runId;
+  if (resumedId === undefined) throw new Error("expected the resume's id");
+
+  // Its completed resume carries it on, so another resume would replay its journal a second time.
+  const refused = await run({ script: fixed, resumeFromRunId: failedId });
+  assert.equal(refused.result.isError, true);
+  assert.deepEqual(refused.details, { error: "run_already_resumed", resumeFromRunId: failedId, resumedAs: resumedId });
+  assert.equal(
+    refused.text,
+    `Cannot resume run ${failedId}: it was already resumed as ${resumedId}, and a second resume would replay its journal again; check ${resumedId} with workflow_runs instead, and resume that run if it needs it.`,
+  );
+  // A completed run, its resume included, may be resumed again, as iterating on a script does.
+  assert.deepEqual((await run({ script: fixed, resumeFromRunId: resumedId })).details.result, { summary: "fixed" });
+  assert.deepEqual((await run({ script: fixed, resumeFromRunId: resumedId })).details.result, { summary: "fixed" });
+});
+
+test("a paused, failed or stopped run resumes unless a paused, completed or live run already resumed it", async () => {
+  const workflow: LoadedWorkflow = {
+    meta: { name: "resume-check", description: "Resume check" },
+    default: async () => undefined,
+    source: { kind: "file", path: "/workflows/resume-check.ts", root: "/workflows", fingerprint: "source:resume-check" },
+  };
+  const progress = (runId: string): WorkflowProgressSnapshot => ({
+    runId, title: "resume-check", startedAt: 1, currentPhase: "Workflow", phases: [], counters: [], summary: [], lanes: [], laneOverflow: [], logs: [],
+  });
+  const usage = { agents: [], totals: emptyWorkflowUsageTotals(), assistantMessages: 0 };
+  const record = (runId: string, state: WorkflowRunState, resumeFromRunId?: string): WorkflowRunRecord => {
+    const queued = createWorkflowRunRecord({ runId, workflow, options: resolveWorkflowRunOptions({ resumeFromRunId }), progress: progress(runId) });
+    if (state === "queued") return queued;
+    const running = transitionWorkflowRun(queued, { state: "running", progress: progress(runId), at: 2 });
+    if (state === "running") return running;
+    if (state === "completed") return transitionWorkflowRun(running, { state: "completed", progress: progress(runId), usage, result: { summary: "done" }, at: 3 });
+    if (state === "failed") return transitionWorkflowRun(running, { state: "failed", progress: progress(runId), usage, error: new Error("failed"), at: 3 });
+    if (state === "paused") return transitionWorkflowRun(running, { state: "paused", progress: progress(runId), message: "paused", at: 3 });
+    return transitionWorkflowRun(running, { state: "stopped", progress: progress(runId), usage, error: new Error("stopped"), at: 3 });
+  };
+  const check = async (source: WorkflowRunState, resumers: readonly (readonly [string, WorkflowRunState])[] = [], live: readonly string[] = []) => {
+    const records = [record("source-run", source), ...resumers.map(([runId, state]) => record(runId, state, "source-run"))];
+    // Every run here is the session's own, so only the resume rule decides.
+    const sessionRuns = () => new Set(records.map((candidate) => candidate.runId));
+    return await checkWorkflowRunResume("source-run", sessionRuns, { list: async () => records }, (runId) => live.includes(runId));
+  };
+  const outcome = (result: Awaited<ReturnType<typeof check>>) =>
+    result.kind === "refused" ? `${result.error} ${result.resumedAs}` : result.kind;
+  for (const source of ["paused", "failed", "stopped"] as const) {
+    assert.deepEqual(await check(source), { kind: "ok" });
+    for (const resumer of ["paused", "completed"] as const) {
+      assert.equal(outcome(await check(source, [["resume-run", resumer]])), "run_already_resumed resume-run", `${source} resumed by a ${resumer} run`);
+    }
+    for (const resumer of ["queued", "running"] as const) {
+      assert.equal(
+        outcome(await check(source, [["resume-run", resumer]], ["resume-run"])),
+        "run_already_resumed resume-run",
+        `${source} resumed by a ${resumer} run executing in this process`,
+      );
+      // A resume cut off with its process keeps its state on record, and nothing executes it any more.
+      assert.deepEqual(await check(source, [["resume-run", resumer]]), { kind: "ok" }, `${source} resumed by a stale ${resumer} run`);
+    }
+    for (const resumer of ["failed", "stopped"] as const) assert.deepEqual(await check(source, [["resume-run", resumer]]), { kind: "ok" }, `${source} after a ${resumer} resume`);
+    // A stale resume does not hide one that completed.
+    assert.equal(outcome(await check(source, [["done-run", "completed"], ["stale-run", "running"]])), "run_already_resumed done-run");
+    assert.equal(outcome(await check(source, [["stale-run", "running"], ["done-run", "completed"]])), "run_already_resumed done-run");
+  }
+  assert.deepEqual(await check("completed", [["resume-run", "completed"]]), { kind: "ok" });
 });
 
 test("a scriptPath must name a bounded regular file, so a FIFO or a huge file is a rejected call", async () => {
@@ -522,7 +738,8 @@ Health: no agents ran · 1 script error
 `),
     text,
   );
-  assert.match(text, /\nRecent log \(last 1\):\n  run id: /);
+  // The Run line below names the run, so the recent log does not repeat its id.
+  assert.doesNotMatch(text, /run id: /);
   assert.ok(
     text.includes(`Run: ${runId}
 Record: .pi/.workflow-runs/${runId}.run.json
@@ -549,7 +766,7 @@ export default async function run({ parallel }) {
     text.startsWith(`## Workflow: degraded-probe
 
 Health: no agents ran · 1 script error · 1 null slot
-- parallel slot 1 threw TypeError: slot broke
+- parallel slot index 1 threw TypeError: slot broke
   at script line 3: const results = await parallel([async () => 1, async () => { throw new TypeError("slot broke"); }]);
 `),
     text,
@@ -717,6 +934,298 @@ export default async function run({ budget }) {
   assert.match(await budgetOf(), /budget 5000/);
   await emit("agent_settled", { type: "agent_settled", aborted: false });
   assert.match(await budgetOf(), /budget null/);
+});
+
+const TEST_CLASSIFIER = { type: "classifier", provider: "typesafe", id: "jev-latest", name: "Jev", api: "typesafe-classifier", input: ["text"], contextWindow: 8192 };
+
+/** A model registry whose one classifier spends `output` tokens a call, each call answering once `gate` opens. */
+function classifierRegistry(output: number, gate: Promise<void> = Promise.resolve()) {
+  return {
+    find: () => undefined,
+    getAvailableOfType: async () => [TEST_CLASSIFIER],
+    getModelOfType: () => TEST_CLASSIFIER,
+    async classify() {
+      await gate;
+      return {
+        api: "typesafe-classifier",
+        provider: "typesafe",
+        model: "jev-latest",
+        answers: { keep: { type: "bool", probability: 0.9 } },
+        usage: { input: 10, output, cacheRead: 0, cacheWrite: 0, totalTokens: 10 + output, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+        stopReason: "stop",
+        timestamp: 1,
+      };
+    },
+  };
+}
+
+/** A script that reports the budget its run got, then spends a classifier call's output tokens. */
+const POOL_PROBE_SCRIPT = `
+export const meta = { name: "pool-probe", description: "Spends output tokens and reports its budget" };
+export default async function run({ budget, classify }) {
+  const total = budget.total;
+  await classify({ state: { finding: "x" }, questions: { keep: { type: "bool", instructions: "Keep it?", criteria: { true: "yes", false: "no" } } } });
+  return { summary: \`budget \${total}\` };
+}
+`;
+
+/** The content the model sees for a workflow result: the extension's tool_result handlers applied as pi applies them. */
+async function workflowResultContent(extension: ReturnType<typeof captureWorkflowExtension>, result: unknown, ctx: ExtensionContext): Promise<unknown[]> {
+  let content: unknown[] = isRecord(result) && Array.isArray(result.content) ? [...result.content] : [];
+  for (const handler of extension.handlers.get("tool_result") ?? []) {
+    const patched = await handler({ type: "tool_result", toolName: "workflow", toolCallId: "call", input: {}, content, isError: false }, ctx);
+    if (isRecord(patched) && Array.isArray(patched.content)) content = [...patched.content];
+  }
+  return content;
+}
+
+async function turnBudgetLine(extension: ReturnType<typeof captureWorkflowExtension>, result: unknown, ctx: ExtensionContext): Promise<string | undefined> {
+  const last = (await workflowResultContent(extension, result, ctx)).at(-1);
+  return isRecord(last) && typeof last.text === "string" && last.text.startsWith("Turn budget:") ? last.text : undefined;
+}
+
+test("workflow calls in one message may run at once, each admitted against what the shared turn pool has left", async () => {
+  const extension = captureWorkflowExtension();
+  // No sequential mode: the calls draw on one live pool, so serializing them would only slow the turn.
+  assert.equal(extension.tool.executionMode, undefined);
+  const input = extension.handlers.get("input")?.[0];
+  if (!input) throw new Error("expected an input handler");
+  const ctx = { ...HEADLESS_CTX, sessionManager: createSessionManager("turn-pool-concurrent"), modelRegistry: classifierRegistry(1_200) } as unknown as ExtensionContext;
+  const call = async () => {
+    const result = await extension.tool.execute("call-pool", { script: POOL_PROBE_SCRIPT }, undefined, () => {}, ctx);
+    return { text: toolResultText(result), line: await turnBudgetLine(extension, result, ctx) };
+  };
+
+  await input({ source: "interactive", text: "+5k run the probes" }, ctx);
+  const [first, second] = await Promise.all([call(), call()]);
+  // Both started on the whole pool, and their spend counts once each.
+  assert.match(first.text, /budget 5000/);
+  assert.match(second.text, /budget 5000/);
+  assert.equal(await turnBudgetLine(extension, { content: [] }, ctx), "Turn budget: 2.6k of 5k output tokens left");
+  const third = await call();
+  assert.match(third.text, /budget 2600/);
+  assert.equal(third.line, "Turn budget: 1.4k of 5k output tokens left");
+  // Another tool's result is left alone, and a turn without a pool adds no line.
+  const other = extension.handlers.get("tool_result")?.[0];
+  assert.equal(await other?.({ type: "tool_result", toolName: "read", toolCallId: "read", input: {}, content: [], isError: false }, ctx), undefined);
+  for (const handler of extension.handlers.get("agent_settled") ?? []) await handler({ type: "agent_settled", aborted: false }, ctx);
+  assert.equal((await call()).line, undefined);
+});
+
+/**
+ * A model registry whose classifier calls each name a `step` in their state: a step answers once its gate opens, or
+ * rejects if the run aborts first, and spends its output tokens.
+ */
+function steppedClassifierRegistry(steps: Readonly<Record<string, { readonly output: number; readonly gate?: Promise<void> }>>) {
+  return {
+    find: () => undefined,
+    getAvailableOfType: async () => [TEST_CLASSIFIER],
+    getModelOfType: () => TEST_CLASSIFIER,
+    async classify(_model: unknown, context: unknown, options?: { readonly signal?: AbortSignal }) {
+      const step = isRecord(context) && isRecord(context.state) && typeof context.state.step === "string" ? context.state.step : "";
+      const planned = steps[step];
+      if (!planned) throw new Error(`unplanned classifier step ${step}`);
+      const signal = options?.signal;
+      await new Promise<void>((resolve, reject) => {
+        const abort = () => reject(new Error(`step ${step} aborted`));
+        if (signal?.aborted) return abort();
+        signal?.addEventListener("abort", abort, { once: true });
+        void (planned.gate ?? Promise.resolve()).then(() => {
+          signal?.removeEventListener("abort", abort);
+          resolve();
+        });
+      });
+      return {
+        api: "typesafe-classifier",
+        provider: "typesafe",
+        model: "jev-latest",
+        answers: { keep: { type: "bool", probability: 0.9 } },
+        usage: { input: 10, output: planned.output, cacheRead: 0, cacheWrite: 0, totalTokens: 10 + planned.output, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+        stopReason: "stop",
+        timestamp: 1,
+      };
+    },
+  };
+}
+
+/** Spends its args' classifier `steps` one after another, reporting the budget it started with; `fail` throws after them. */
+const POOL_STEPS_SCRIPT = `
+export const meta = { name: "pool-steps", description: "Spends output tokens a step at a time" };
+export default async function run({ budget, classify, input }) {
+  const total = budget.total;
+  for (const step of input.steps) {
+    await classify({ state: { step }, questions: { keep: { type: "bool", instructions: "Keep it?", criteria: { true: "yes", false: "no" } } } });
+  }
+  if (input.fail) throw new Error("pool-steps failed on purpose");
+  return { summary: \`budget \${total}\` };
+}
+`;
+
+/** A session that goes idle on request, so a test controls when background deliveries land. */
+function pooledSessionContext(sessionId: string, modelRegistry: unknown) {
+  const branch: unknown[] = [];
+  const state = { idle: false };
+  const ctx = {
+    ...HEADLESS_CTX,
+    mode: "rpc",
+    isIdle: () => state.idle,
+    modelRegistry,
+    sessionManager: { ...createSessionManager(sessionId), getBranch: () => branch, getEntries: () => branch },
+  } as unknown as ExtensionContext;
+  return { ctx, state };
+}
+
+function backgroundRunId(started: unknown): string {
+  const runId = isRecord(started) && isRecord(started.details) ? started.details.runId : undefined;
+  if (typeof runId !== "string") throw new Error(`expected a background run id: ${toolResultText(started)}`);
+  return runId;
+}
+
+test("a sync run started while a background run is running sees the pool's live remainder, and the woken turn draws on the same pool", async () => {
+  const extension = captureWorkflowExtension();
+  const input = extension.handlers.get("input")?.[0];
+  if (!input) throw new Error("expected the Dynamax input handler");
+  const gate = Promise.withResolvers<void>();
+  const { ctx, state } = pooledSessionContext("turn-pool-live", steppedClassifierRegistry({
+    "bg-1": { output: 12_000 },
+    "bg-2": { output: 4_000, gate: gate.promise },
+    sync: { output: 1_200 },
+  }));
+  const emitSettled = async () => {
+    for (const handler of extension.handlers.get("agent_settled") ?? []) await handler({ type: "agent_settled", aborted: false }, ctx);
+  };
+  const poolLine = () => turnBudgetLine(extension, { content: [] }, ctx);
+  const store = new ProjectWorkflowRunStore(WORKFLOW_TOOL_TEST_CWD);
+
+  await input({ source: "interactive", text: "dynamax +50k audit it in the background" }, ctx);
+  await extension.beforeAgentStart({ selectedTools: ["workflow"], sections: {} }, ctx, "user");
+  const started = await extension.tool.execute("call-background-pool", { script: POOL_STEPS_SCRIPT, args: { steps: ["bg-1", "bg-2"] }, background: true }, undefined, () => {}, ctx);
+  const runId = backgroundRunId(started);
+  const pool = (await store.load(runId))?.turnPool;
+  assert.equal(pool?.total, 50_000);
+
+  // The background run's spend counts as it happens; it holds nothing back from other runs.
+  await waitUntil(async () => (await poolLine()) === "Turn budget: 38k of 50k output tokens left; 1 running workflow run is still spending from it", "live background spend");
+  const sync = await extension.tool.execute("call-sync-beside", { script: POOL_STEPS_SCRIPT, args: { steps: ["sync"] } }, undefined, () => {}, ctx);
+  assert.match(toolResultText(sync), /budget 38000/);
+  assert.equal(await turnBudgetLine(extension, sync, ctx), "Turn budget: 36.8k of 50k output tokens left; 1 running workflow run is still spending from it");
+  // Both runs drew on one pool, which every record names.
+  const syncRecord = (await store.list()).find((record) => record.runId !== runId && record.turnPool?.id === pool?.id);
+  assert.equal(syncRecord?.state, "completed");
+
+  // The background run settles what it spent, once.
+  gate.resolve();
+  await waitUntil(async () => (await poolLine()) === "Turn budget: 32.8k of 50k output tokens left", "background settle");
+
+  // The turn ends and the session goes idle; the delivery then wakes a turn that continues the request on the
+  // same pool, so nothing is subtracted twice.
+  state.idle = true;
+  await emitSettled();
+  const delivered = () => extension.sentMessages.some((message) => JSON.stringify(message).includes(runId));
+  await waitUntil(async () => {
+    if (delivered()) return true;
+    await emitSettled();
+    return delivered();
+  }, "woken delivery");
+  assert.equal((await extension.beforeAgentStart({ selectedTools: ["workflow"], sections: {} }, ctx, "custom")).sections.dynamax, DYNAMAX_CONTINUATION_REMINDER);
+  assert.equal(await poolLine(), "Turn budget: 32.8k of 50k output tokens left");
+  assert.match(toolResultText(await extension.tool.execute("call-continued-pool", { script: POOL_STEPS_SCRIPT, args: { steps: ["sync"] } }, undefined, () => {}, ctx)), /budget 32800/);
+  assert.equal(await poolLine(), "Turn budget: 31.6k of 50k output tokens left");
+  await emitSettled();
+});
+
+test("background runs in one wake group under +N run at once, and the pool counts their combined spend once", async () => {
+  const extension = captureWorkflowExtension();
+  const input = extension.handlers.get("input")?.[0];
+  if (!input) throw new Error("expected the Dynamax input handler");
+  const gates = { a: Promise.withResolvers<void>(), b: Promise.withResolvers<void>() };
+  const { ctx, state } = pooledSessionContext("turn-pool-wake-group", steppedClassifierRegistry({
+    "a-1": { output: 12_000 },
+    "a-2": { output: 5_000, gate: gates.a.promise },
+    "b-1": { output: 8_000 },
+    "b-2": { output: 3_000, gate: gates.b.promise },
+    after: { output: 1_000 },
+  }));
+  const emitSettled = async () => {
+    for (const handler of extension.handlers.get("agent_settled") ?? []) await handler({ type: "agent_settled", aborted: false }, ctx);
+  };
+  const poolLine = () => turnBudgetLine(extension, { content: [] }, ctx);
+  const store = new ProjectWorkflowRunStore(WORKFLOW_TOOL_TEST_CWD);
+  const start = (callId: string, steps: readonly string[]) =>
+    extension.tool.execute(callId, { script: POOL_STEPS_SCRIPT, args: { steps }, background: true, wakeGroup: "pair" }, undefined, () => {}, ctx);
+
+  await input({ source: "interactive", text: "dynamax +50k audit both halves in the background" }, ctx);
+  await extension.beforeAgentStart({ selectedTools: ["workflow"], sections: {} }, ctx, "user");
+  const a = backgroundRunId(await start("call-pair-a", ["a-1", "a-2"]));
+  await waitUntil(async () => (await poolLine()) === "Turn budget: 38k of 50k output tokens left; 1 running workflow run is still spending from it", "first member spending");
+  // The second member is admitted while the first runs: the first holds nothing of the pool.
+  const b = backgroundRunId(await start("call-pair-b", ["b-1", "b-2"]));
+  for (const runId of [a, b]) assert.match(toolResultText(await extension.runsTool.execute("status", { action: "status", runId }, undefined, () => {}, ctx)), /running/);
+  await waitUntil(async () => (await poolLine()) === "Turn budget: 30k of 50k output tokens left; 2 running workflow runs are still spending from it", "both members spending at once");
+  const [recordA, recordB] = await Promise.all([store.load(a), store.load(b)]);
+  assert.equal(recordA?.options.budget, 50_000);
+  assert.equal(recordB?.options.budget, 38_000, "the second member's budget is what the pool had left live as it started");
+  assert.equal(recordA?.turnPool?.id, recordB?.turnPool?.id);
+
+  // An idle session takes each member's delivery as it settles: the first goes out silently while the other runs.
+  state.idle = true;
+  const deliveryContent = (match: (details: Record<string, unknown>) => boolean): string | undefined => {
+    const message = extension.sentMessages.find((sent) => isRecord(sent) && isRecord(sent.details) && match(sent.details));
+    return isRecord(message) && typeof message.content === "string" ? message.content : undefined;
+  };
+  const silentContent = () => deliveryContent((details) => details.runId === b && !isRecord(details.wakeGroup));
+  const groupContent = () => deliveryContent((details) => isRecord(details.wakeGroup));
+  gates.b.resolve();
+  await waitUntil(async () => (await poolLine()) === "Turn budget: 27k of 50k output tokens left; 1 running workflow run is still spending from it", "first member settled");
+  await waitUntil(async () => silentContent() !== undefined, "silent member delivery");
+  assert.doesNotMatch(silentContent() ?? "", /Turn budget:/, "a silent delivery wakes no turn, so it names no pool");
+  gates.a.resolve();
+  await waitUntil(async () => (await poolLine()) === "Turn budget: 22k of 50k output tokens left", "both members settled");
+  const settled = await store.list();
+  const poolId = recordA?.turnPool?.id;
+  if (poolId === undefined) throw new Error("expected the members' pool");
+  // What a later process would rebuild from the records matches the live pool: each run counted once.
+  assert.equal(turnPoolSpent(poolId, settled), 28_000);
+
+  // The group's one wake continues the request on the same pool, and its delivery names what the pool has left.
+  await waitUntil(async () => {
+    if (groupContent() !== undefined) return true;
+    await emitSettled();
+    return groupContent() !== undefined;
+  }, "wake group delivery");
+  assert.ok(groupContent()?.endsWith("\nTurn budget: 22k of 50k output tokens left"), groupContent());
+  assert.equal((await extension.beforeAgentStart({ selectedTools: ["workflow"], sections: {} }, ctx, "custom")).sections.dynamax, DYNAMAX_CONTINUATION_REMINDER);
+  assert.equal(await poolLine(), "Turn budget: 22k of 50k output tokens left");
+  assert.match(toolResultText(await extension.tool.execute("call-after-group", { script: POOL_STEPS_SCRIPT, args: { steps: ["after"] } }, undefined, () => {}, ctx)), /budget 22000/);
+  assert.equal(await poolLine(), "Turn budget: 21k of 50k output tokens left");
+  await emitSettled();
+});
+
+test("a background run that fails, or that the host stops, settles what it spent into the turn pool", async () => {
+  const extension = captureWorkflowExtension();
+  const input = extension.handlers.get("input")?.[0];
+  if (!input) throw new Error("expected the Dynamax input handler");
+  const never = Promise.withResolvers<void>();
+  const { ctx } = pooledSessionContext("turn-pool-failed", steppedClassifierRegistry({
+    "fail-1": { output: 12_000 },
+    "stop-1": { output: 8_000 },
+    "stop-2": { output: 3_000, gate: never.promise },
+  }));
+  const poolLine = () => turnBudgetLine(extension, { content: [] }, ctx);
+  const store = new ProjectWorkflowRunStore(WORKFLOW_TOOL_TEST_CWD);
+
+  await input({ source: "interactive", text: "dynamax +50k try it in the background" }, ctx);
+  await extension.beforeAgentStart({ selectedTools: ["workflow"], sections: {} }, ctx, "user");
+  const failed = backgroundRunId(await extension.tool.execute("call-fails", { script: POOL_STEPS_SCRIPT, args: { steps: ["fail-1"], fail: true }, background: true }, undefined, () => {}, ctx));
+  await waitUntil(async () => (await store.load(failed))?.state === "failed", "failed run");
+  assert.equal(await poolLine(), "Turn budget: 38k of 50k output tokens left");
+
+  const stopped = backgroundRunId(await extension.tool.execute("call-stopped", { script: POOL_STEPS_SCRIPT, args: { steps: ["stop-1", "stop-2"] }, background: true }, undefined, () => {}, ctx));
+  await waitUntil(async () => (await poolLine()) === "Turn budget: 30k of 50k output tokens left; 1 running workflow run is still spending from it", "live spend before stop");
+  await extension.runsTool.execute("call-stop", { action: "stop", runId: stopped }, undefined, () => {}, ctx);
+  assert.equal((await store.load(stopped))?.state, "stopped");
+  assert.equal(await poolLine(), "Turn budget: 30k of 50k output tokens left");
+  never.resolve();
 });
 
 test("validateOnly lints a script without running it: no record, agent or budget, every run option ignored", async () => {
@@ -979,7 +1488,7 @@ export default async function run() {
   throw new Error("background step broke");
 }`;
 
-  const result = await extension.tool.execute("call-background-failed", { script, background: true }, undefined, () => {}, ctx);
+  const result = await extension.tool.execute("call-background-failed", { script, background: true, args: "a.ts" }, undefined, () => {}, ctx);
   const runId = isRecord(result) && isRecord(result.details) ? result.details.runId : undefined;
   if (typeof runId !== "string") throw new Error("expected background run id");
   const store = new ProjectWorkflowRunStore(WORKFLOW_TOOL_TEST_CWD);
@@ -987,9 +1496,13 @@ export default async function run() {
 
   const delivery = extension.sentMessages.find((message) => JSON.stringify(message).includes(runId));
   const content = isRecord(delivery) && typeof delivery.content === "string" ? delivery.content : "";
-  assert.match(content, /State: failed\n\nHealth: no agents ran · 1 script error\nTime: \S+ wall\nRecent log/);
+  assert.match(content, /State: failed\n\nHealth: no agents ran · 1 script error\nTime: \S+ wall\n/);
+  // The Run ID line names the run, so the recent log does not repeat its id.
+  assert.doesNotMatch(content, /run id: /);
   assert.match(content, /Workflow failed: background step broke\nat script line 3: throw new Error\("background step broke"\);\n/);
   assert.ok(content.includes(`Next: fix the script errors in .pi/.workflow-runs/${runId}.script.js`), content);
+  // The delivery verified the args the run kept, as a resume would, before naming them.
+  assert.match(content, /\nPass the same args again: a call without resumeFromRunId does not reuse them\.$/m);
   // The record keeps counts and codes only; the failing line and log stay in the transcript.
   const record = JSON.stringify(await store.load(runId));
   assert.doesNotMatch(record, /throw new Error|at script line|Recent log/);
@@ -1108,7 +1621,7 @@ export default async function run({ budget }) {
   const origin = (await store.load(runId))?.background?.origin;
   assert.equal(origin?.wakeOnComplete, true);
   assert.equal(origin?.dynamaxContinuation, true);
-  assert.equal(origin?.turnBudgetRemaining, 50_000);
+  assert.equal((await store.load(runId))?.turnPool?.total, 50_000);
 
   // The turn that started it ends; the delivery then waits for the idle session.
   await emitSettled();

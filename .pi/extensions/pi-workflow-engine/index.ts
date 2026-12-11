@@ -24,7 +24,13 @@ import { showWorkflowInspector } from "./src/ui/workflow-inspector.ts";
 import { WorkflowPicker } from "./src/ui/workflow-picker.ts";
 import type { PerfSink } from "./src/perf.ts";
 import type { DiscoverWorkflowsOptions } from "./src/discovery.ts";
-import { registerDynamax, resolveTurnBudget, type DynamaxHandle } from "./src/dynamax.ts";
+import {
+  formatTurnBudgetLine,
+  registerDynamax,
+  resolveTurnBudget,
+  turnBudgetSpentMessage,
+  type DynamaxHandle,
+} from "./src/dynamax.ts";
 import { resolveDynamaxShortcuts, type DynamaxShortcuts } from "./src/dynamax-shortcuts.ts";
 import { ReviewSessionCoordinator } from "./src/review/review-session-coordinator.ts";
 import { isWorkflowResult, renderWorkflowResult, type WorkflowResultHints } from "./src/ui/workflow-result-renderer.ts";
@@ -47,6 +53,7 @@ import {
   WORKFLOW_USAGE_LIMIT_DELAY_MIN_MS,
 } from "./src/options.ts";
 import { executeWorkflowInvocation, type WorkflowResultEnvelope, type WorkflowRunReport } from "./src/workflow-execution.ts";
+import { SUBAGENT_TURN_RETRIES } from "./src/agent-session.ts";
 import { formatWorkflowFailureForContext, formatWorkflowResultForContext } from "./src/workflow-result-context.ts";
 import { registerWorkflowModelProfileCommand } from "./src/model-profile-command.ts";
 import { BackgroundWorkflowCoordinator } from "./src/background-workflows.ts";
@@ -78,9 +85,10 @@ import {
   WORKFLOW_RUNS_WAIT_MAX_MS,
 } from "./src/workflow-runs-tool.ts";
 import { isWakeGroup } from "./src/workflow-run-background.ts";
-import { sessionWorkflowRunIds, WORKFLOW_RESULT_CUSTOM_TYPE } from "./src/session-workflow-runs.ts";
+import { sessionWorkflowRunIds, WORKFLOW_FAILED_ERROR, WORKFLOW_RESULT_CUSTOM_TYPE } from "./src/session-workflow-runs.ts";
 import { loadResumeArgs } from "./src/workflow-run-args.ts";
 import { resolveWorkflowRunInputs } from "./src/workflow-run-inputs.ts";
+import { checkWorkflowRunResume } from "./src/workflow-run-resume.ts";
 import { registerWorkflowLedger } from "./src/workflow-ledger.ts";
 import { ProjectWorkflowRunStore } from "./src/workflow-run-store.ts";
 import { formatWorkflowCapacityLine, resolveWorkflowCapacity } from "./src/workflow-capacity.ts";
@@ -172,7 +180,7 @@ const WORKFLOW_OPTION_COMPLETIONS = [
   { value: "--no-result-viewer", description: "Skip supported result viewers" },
   { value: "--resume-edited", description: "Allow resume after workflow source edits" },
   { value: "--concurrency=", description: "Set the global subagent concurrency cap" },
-  { value: "--parallel-limit=", description: "Set the parallel submission limit" },
+  { value: "--parallel-limit=", description: "Set the parallel()/pipeline() in-flight limit" },
   { value: "--max-agents=", description: "Set the maximum admitted live agents" },
   { value: "--agent-timeout-ms=", description: "Set the timeout for each agent attempt" },
   { value: "--agent-retries=", description: "Restart an agent after pi's in-session turn retries are exhausted" },
@@ -240,6 +248,14 @@ function inspectionsFor(pi: ExtensionAPI): WorkflowInspections {
   const created = new WorkflowInspections();
   workflowInspections.set(pi, created);
   return created;
+}
+
+/**
+ * Whether a run executes in this process, sync or background, in any session. A run's record cannot say: a run
+ * cut off with its process keeps `queued` or `running` until something reconciles it.
+ */
+function runLiveCheck(pi: ExtensionAPI, backgroundWorkflows: BackgroundWorkflowCoordinator): (runId: string) => boolean {
+  return (runId) => backgroundWorkflows.isActive(runId) || inspectionsFor(pi).isActive(runId);
 }
 
 export async function openWorkflowInspector(ctx: ExtensionContext, inspection: LastWorkflowInspection | ActiveWorkflowInspection): Promise<void> {
@@ -314,6 +330,17 @@ type WorkflowToolErrorDetails =
 
 function workflowToolError<TDetails>(text: string, details: TDetails): WorkflowToolErrorResult<TDetails> {
   return { content: [{ type: "text", text }], details, isError: true };
+}
+
+/** The user's turn pool has less than a run's minimum left; `running` runs still draw on it. */
+function turnBudgetSpentResult(
+  total: number,
+  running: number,
+): WorkflowToolErrorResult<{ readonly error: "turn_budget_spent"; readonly total: number; readonly running?: number }> {
+  return workflowToolError(
+    turnBudgetSpentMessage(total, running),
+    running > 0 ? { error: "turn_budget_spent", total, running } : { error: "turn_budget_spent", total },
+  );
 }
 
 export function invalidWorkflowInvocationResult(): WorkflowToolErrorResult {
@@ -700,6 +727,10 @@ function registerWorkflowTool(
     // run would lose its tool row, hit the script's output cap, and parallel runs would each get their own
     // concurrency cap. It also stays declared under `codemode.mode: "only"`, which hides direct tools.
     exposure: "model-only",
+    // No `executionMode: "sequential"`: a message's workflow calls may run at once. They draw on one live turn
+    // pool, which counts every running run's spend as its agents' turns end, and the process-wide agent cap
+    // bounds their agents together, so serializing them would only slow the turn (and every other tool call in
+    // the message with them).
     reachesTools: workflowToolReach,
     promptGuidelines: [
       "Use workflow only when the user opted into workflow orchestration via `dynamax`, sticky `/workflow:dynamax`, an explicit request to run/author a workflow, or a command/skill instruction.",
@@ -738,7 +769,7 @@ function registerWorkflowTool(
       parallelSubmissionLimit: Type.Optional(
         Type.Number({
           description:
-            "How many parallel() thunks start ahead of a free concurrency slot; default twice the concurrency. Leave unset unless the user asks or a provider rate-limits: the concurrency cap already bounds running agents",
+            "How many parallel() thunks, and pipeline() item chains, each call keeps in flight at once (running or waiting for a concurrency slot); default twice the concurrency. Leave unset unless the user asks or a provider rate-limits: the concurrency cap already bounds running agents",
         }),
       ),
       maxAgents: Type.Optional(
@@ -753,7 +784,7 @@ function registerWorkflowTool(
       ),
       agentRetries: Type.Optional(
         Type.Integer({
-          description: `Whole-agent restarts after a transient provider failure that pi's in-session turn retry (the user's pi retry settings) could not recover; clamped to ${WORKFLOW_AGENT_RETRIES_MIN}-${WORKFLOW_AGENT_RETRIES_MAX}`,
+          description: `Whole-agent restarts, after a jittered backoff, for a transient provider failure that pi's in-session turn retry (the user's pi retry settings, raised to ${SUBAGENT_TURN_RETRIES} retries for subagents unless retry is off) could not recover; clamped to ${WORKFLOW_AGENT_RETRIES_MIN}-${WORKFLOW_AGENT_RETRIES_MAX}`,
         }),
       ),
       autoResumeOnUsageLimit: Type.Optional(
@@ -799,7 +830,7 @@ function registerWorkflowTool(
       inputFromRun: Type.Optional(
         Type.Union([Type.String({ minLength: 1 }), Type.Array(Type.String({ minLength: 1 }), { minItems: 1 })], {
           description:
-            "Run ID, or a list of them, of completed workflow runs whose results this conversation received: the script reads each run's full result, uncut, as `api.fromRuns[runId]`. Use it to hand one phase's result to the next instead of copying it into args or the script",
+            "Run ID, or a list of them, of completed workflow runs whose results this conversation received: the script reads each run's result as its record keeps it, uncut but with keys such as `message`, `prompt` and `env` reading \"[redacted]\", as `api.fromRuns[runId]`. Use it to hand one phase's result to the next instead of copying it into args or the script",
         }),
       ),
       wakeGroup: Type.Optional(
@@ -847,20 +878,30 @@ function registerWorkflowTool(
       }
       const turnBudget = dynamax.turnBudget(ctx);
       const budget = resolveTurnBudget(turnBudget, { min: WORKFLOW_BUDGET_MIN, max: WORKFLOW_BUDGET_MAX });
-      if (budget.kind === "spent") {
-        return workflowToolError(
-          `The user's +${budget.total} output-token budget for this turn is spent by its earlier workflow runs. Do not start another workflow this turn unless the user raises the budget.`,
-          { error: "turn_budget_spent", total: budget.total },
+      if (budget.kind === "spent") return turnBudgetSpentResult(budget.total, budget.running);
+      let sessionRunIds: ReadonlySet<string> | undefined;
+      const sessionRuns = () => (sessionRunIds ??= sessionWorkflowRunIds(ctx.sessionManager.getEntries()));
+      if (resumeFromRunId !== undefined) {
+        // Before anything is read from the run: its record, script and journal may have come with the repository.
+        const check = await checkWorkflowRunResume(
+          resumeFromRunId,
+          sessionRuns,
+          new ProjectWorkflowRunStore(ctx.cwd),
+          runLiveCheck(pi, backgroundWorkflows),
         );
+        if (check.kind === "refused") {
+          // Never under runId: the session's run list reads that key, and the id the host passed may name a planted record.
+          return workflowToolError(check.message, {
+            error: check.error,
+            resumeFromRunId,
+            ...(check.resumedAs === undefined ? {} : { resumedAs: check.resumedAs }),
+          });
+        }
       }
       let fromRuns: readonly WorkflowRunInput[] | undefined;
       if (params.inputFromRun !== undefined) {
         // Only runs this session received a result for: a run id read from elsewhere may name a planted record.
-        const inputs = await resolveWorkflowRunInputs(
-          params.inputFromRun,
-          sessionWorkflowRunIds(ctx.sessionManager.getEntries()),
-          new ProjectWorkflowRunStore(ctx.cwd),
-        );
+        const inputs = await resolveWorkflowRunInputs(params.inputFromRun, sessionRuns(), new ProjectWorkflowRunStore(ctx.cwd));
         if (inputs.kind === "error") return workflowToolError(inputs.message, { error: "invalid_input_from_run", runIds: inputs.runIds });
         fromRuns = inputs.runs;
       }
@@ -873,7 +914,8 @@ function registerWorkflowTool(
         if (kept.kind === "unverified") {
           return workflowToolError(
             `Cannot reuse run ${resumeFromRunId}'s args: ${kept.reason}. Pass its args again to resume it.`,
-            { error: "unverified_resume_args", runId: resumeFromRunId, reason: kept.reason },
+            // Never under runId: the session's run list reads that key, and the id the host passed may name a planted record.
+            { error: "unverified_resume_args", resumeFromRunId, reason: kept.reason },
           );
         }
         if (kept.kind === "sealed") {
@@ -892,6 +934,8 @@ function registerWorkflowTool(
         usageLimitMaxAttempts: params.usageLimitMaxAttempts,
         usageLimitMaxDelayMs: params.usageLimitMaxDelayMs,
         budget: budget.budget,
+        // The run draws on the turn pool live, beside every other run of the turn, sync or background.
+        turnPool: turnBudget,
         perf: params.perf,
         resumeFromRunId,
         fromRuns,
@@ -925,12 +969,11 @@ function registerWorkflowTool(
           name: resultName,
           options: runOptions,
           // Under Dynamax the agent is orchestrating, so its completion starts a turn to act on the result,
-          // and that turn continues this request with what the turn pool has left.
+          // and that turn continues this request on the same turn pool.
           wakeOnComplete: orchestrating,
           delivery: {
             wakeGroup: params.wakeGroup,
             dynamaxContinuation: orchestrating,
-            turnBudgetRemaining: orchestrating ? turnBudget?.remaining() : undefined,
           },
           argsReusedFromRunId,
           async execute(backgroundCtx, backgroundOptions, remember) {
@@ -991,12 +1034,9 @@ function registerWorkflowTool(
           ? {}
           : { runId: run.runId, ...(run.resumedFromRunId === undefined ? {} : { resumedFromRunId: run.resumedFromRunId }) };
         return {
-          ...workflowToolError(text, { error: "workflow_failed", name: resultName, message, ...failedRun }),
+          ...workflowToolError(text, { error: WORKFLOW_FAILED_ERROR, name: resultName, message, ...failedRun }),
           usage: workflowUsageForPi(spent),
         };
-      } finally {
-        // Only synchronous runs draw the turn pool down; a background run's spend lands after the turn.
-        turnBudget?.spend(spent?.totals.output ?? 0);
       }
       reviewSessions.remember(ctx, envelope, runOptions);
       return {
@@ -1006,6 +1046,15 @@ function registerWorkflowTool(
         usage: workflowUsageForPi(envelope.usage),
       };
     },
+  });
+  // Every workflow result, refusals included, and every workflow_runs result ends with what the user's turn pool
+  // has left right now, running runs' spend so far included, so the host sizes its next run from the pool rather
+  // than from the run budgets it saw.
+  pi.on("tool_result", (event, ctx) => {
+    if (event.toolName !== WORKFLOW_TOOL_NAME && event.toolName !== WORKFLOW_RUNS_TOOL_NAME) return undefined;
+    const pool = dynamax.turnBudget(ctx);
+    if (pool === undefined) return undefined;
+    return { content: [...event.content, { type: "text", text: formatTurnBudgetLine(pool) }] };
   });
 }
 
@@ -1018,7 +1067,7 @@ function registerWorkflowRunsTool(pi: ExtensionAPI, backgroundWorkflows: Backgro
     name: WORKFLOW_RUNS_TOOL_NAME,
     label: "Workflow runs",
     description:
-      "List, check, wait on, or stop workflow runs. `list`: this session's active runs and the project's recent runs. `status`: one run's digest (a live run's health so far, phase, running agents and recent log; a finished run's outcome, health and resume call). `wait`: block until the run settles, or with until: \"phase\" until its phase changes, for at most waitMs, then return its digest. `stop`: stop a background run this session started.",
+      "List, check, wait on, or stop workflow runs. `list`: this session's active runs and the project's recent runs. `status`: one run's digest (a live run's health so far, phase, running agents and recent log; a finished run's outcome, health, result (for runs this session started or received) and resume call). `wait`: block until the run settles, or with until: \"phase\" until its phase changes, for at most waitMs, then return its digest. `stop`: stop a background run this session started.",
     promptSnippet: "List, check, wait on, or stop workflow runs",
     // Like the workflow tool, a top-level model action: a wait inside a codemode script would hold one of pi's
     // two script slots for its whole duration.
@@ -1052,6 +1101,7 @@ function registerWorkflowRunsTool(pi: ExtensionAPI, backgroundWorkflows: Backgro
     async execute(_toolCallId, params, signal, _onUpdate, ctx) {
       return await executeWorkflowRunsTool(params, signal, ctx, {
         live: inspectionsFor(pi),
+        isLive: runLiveCheck(pi, backgroundWorkflows),
         stop: (stopCtx, runId) => backgroundWorkflows.stop(stopCtx, runId),
         observe: (observeCtx, runId) => backgroundWorkflows.resultObserved(observeCtx, runId),
       });

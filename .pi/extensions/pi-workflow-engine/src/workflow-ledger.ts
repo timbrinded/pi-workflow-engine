@@ -2,7 +2,7 @@ import type { ExtensionAPI, SessionEntry } from "@earendil-works/pi-coding-agent
 import { sessionWorkflowRuns, type SessionWorkflowRun } from "./session-workflow-runs.ts";
 import { truncateText } from "./text.ts";
 import { workflowResultSummary } from "./workflow-execution.ts";
-import { workflowRunDisplayName } from "./workflow-run-history.ts";
+import { supersedingRuns, workflowRunDisplayName } from "./workflow-run-history.ts";
 import type { WorkflowRunRecord } from "./workflow-run-record.ts";
 import { ProjectWorkflowRunStore, type WorkflowRunStore } from "./workflow-run-store.ts";
 
@@ -48,7 +48,7 @@ export function registerWorkflowLedger(
 
 /**
  * The session's runs, from its own workflow results and deliveries, each with its state and outcome from its
- * record; undefined when the session ran none.
+ * record, and the run that resumed it; undefined when the session ran none.
  */
 export async function buildWorkflowLedger(
   entries: readonly SessionEntry[],
@@ -56,7 +56,10 @@ export async function buildWorkflowLedger(
 ): Promise<WorkflowLedger | undefined> {
   const runs = sessionWorkflowRuns(entries);
   if (runs.length === 0) return undefined;
-  const lines = await Promise.all(runs.map(async (run) => formatLedgerLine(run, await store.load(run.runId))));
+  const records = await Promise.all(runs.map((run) => store.load(run.runId)));
+  // Only the session's own runs say what resumed what: a record shipped with the project cannot mark one superseded.
+  const resumedAs = supersedingRuns(records.filter((record): record is WorkflowRunRecord => record !== undefined));
+  const lines = runs.map((run, index) => formatLedgerLine(run, records[index], resumedAs.get(run.runId)));
   return { text: formatWorkflowLedger(lines), details: { runIds: runs.map((run) => run.runId) } };
 }
 
@@ -75,11 +78,15 @@ export function formatWorkflowLedger(lines: readonly string[]): string {
   return [HEADER, ...(omitted > 0 ? [omittedLine(omitted)] : []), ...kept, FOOTER].join("\n");
 }
 
-/** `- <runId> <name> · completed · <summary>`; a run whose record was pruned says so. */
-function formatLedgerLine(run: SessionWorkflowRun, record: WorkflowRunRecord | undefined): string {
+/**
+ * `- <runId> <name> · failed · resumed as <runId> · <message>`; a run whose record was pruned says so. The resume
+ * comes before the outcome, so a long outcome is cut first.
+ */
+function formatLedgerLine(run: SessionWorkflowRun, record: WorkflowRunRecord | undefined, resumedAs: string | undefined): string {
   const name = record === undefined ? run.name ?? "workflow" : workflowRunDisplayName(record);
   const outcome = record === undefined ? undefined : ledgerOutcome(record);
   const parts = [`${run.runId} ${name}`, record?.state ?? "record no longer retained"];
+  if (resumedAs !== undefined) parts.push(`resumed as ${resumedAs}`);
   if (outcome !== undefined && outcome !== "") parts.push(truncateText((outcome.split(/\r?\n/, 1)[0] ?? "").trim(), OUTCOME_LIMIT));
   return truncateText(`- ${parts.join(" · ")}`, LINE_LIMIT);
 }

@@ -31,6 +31,7 @@ import {
   type ResolvedWorkflowModelProfiles,
 } from "../.pi/extensions/pi-workflow-engine/src/model-profiles.ts";
 import { PerfRecorder, type PerfSink } from "../.pi/extensions/pi-workflow-engine/src/perf.ts";
+import type { ProviderCooldowns } from "../.pi/extensions/pi-workflow-engine/src/provider-cooldown.ts";
 import { createWorkflowUsageRecorder } from "../.pi/extensions/pi-workflow-engine/src/usage.ts";
 import { createBudget, type WorkflowBudget } from "../.pi/extensions/pi-workflow-engine/src/budget.ts";
 import { RunDiagnostics } from "../.pi/extensions/pi-workflow-engine/src/run-diagnostics.ts";
@@ -139,6 +140,11 @@ export function createProgress(): AgentProgress & { readonly events: string[] } 
     agentTool(id, tool) {
       events.push(`tool:${labels.get(id)}:${tool}`);
     },
+    // Every session event reports activity; recording it would drown the events tests assert on.
+    agentActivity() {},
+    agentWaiting(id, waitingFor) {
+      events.push(`waiting:${labels.get(id)}:${waitingFor ?? "none"}`);
+    },
     agentDone(id) {
       events.push(`done:${labels.get(id)}`);
     },
@@ -159,6 +165,7 @@ export function createProgress(): AgentProgress & { readonly events: string[] } 
 
 export function createRunContext(input: {
   readonly createSession: CreateAgentSession;
+  readonly runId?: string;
   readonly hostModel?: Model<Api>;
   readonly modelRegistry?: TestModelRegistry;
   readonly progress?: AgentProgress;
@@ -166,6 +173,7 @@ export function createRunContext(input: {
   readonly semaphore?: Semaphore;
   readonly perf?: PerfSink;
   readonly resumeEditedWorkflow?: boolean;
+  readonly resuming?: boolean;
   readonly replayUnverified?: boolean;
   readonly budget?: WorkflowBudget;
   readonly usage?: ReturnType<typeof createWorkflowUsageRecorder>;
@@ -174,7 +182,8 @@ export function createRunContext(input: {
   readonly agentLimiter?: WorkflowAgentLimiter;
   readonly agentTimeoutMs?: number;
   readonly agentRetries?: number;
-  readonly pauseOnProviderUsageLimit?: boolean;
+  readonly usageLimit?: RunContext["usageLimit"];
+  readonly providerCooldowns?: ProviderCooldowns;
   readonly retryScheduler?: AgentRetryScheduler;
   readonly modelProfiles?: ResolvedWorkflowModelProfiles;
   readonly signal?: AbortSignal;
@@ -185,14 +194,17 @@ export function createRunContext(input: {
   const semaphore = input.semaphore ?? new Semaphore(1);
   return {
     cwd,
+    runId: input.runId,
     hostModel: input.hostModel,
     modelRegistry: input.modelRegistry ?? createRegistry([]),
     semaphore,
     agentLimiter: input.agentLimiter ?? new WorkflowAgentLimiter(DEFAULT_WORKFLOW_MAX_AGENTS),
     agentTimeoutMs: input.agentTimeoutMs ?? DEFAULT_WORKFLOW_AGENT_TIMEOUT_MS,
     agentRetries: input.agentRetries ?? DEFAULT_WORKFLOW_AGENT_RETRIES,
-    pauseOnProviderUsageLimit: input.pauseOnProviderUsageLimit ?? false,
+    usageLimit: input.usageLimit,
+    providerCooldowns: input.providerCooldowns,
     resumeEditedWorkflow: input.resumeEditedWorkflow,
+    resuming: input.resuming,
     replayUnverified: input.replayUnverified,
     retryScheduler: input.retryScheduler ?? defaultAgentRetryScheduler,
     modelProfiles: input.modelProfiles ?? hostWorkflowModelProfiles(input.hostModel),
@@ -240,6 +252,9 @@ export function createAgentRunnerSession(
     model: undefined,
     thinkingLevel: "low",
     async prompt() {},
+    async steer() {
+      return "queued";
+    },
     subscribe: () => () => {},
     dispose() {},
     async abort() {},

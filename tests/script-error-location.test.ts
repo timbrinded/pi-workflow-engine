@@ -3,7 +3,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "bun:test";
-import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { resolveWorkflowRef } from "../.pi/extensions/pi-workflow-engine/index.ts";
 import { runWorkflowWithContext, type WorkflowContextOptions } from "../.pi/extensions/pi-workflow-engine/src/engine.ts";
 import {
@@ -17,9 +17,12 @@ import {
   quoteWorkflowErrorLine,
   scriptErrorLocation,
   scriptSourceUrl,
+  scrubScriptSourceQuotes,
 } from "../.pi/extensions/pi-workflow-engine/src/script-error-location.ts";
 import type { LoadedWorkflow, WorkflowRef } from "../.pi/extensions/pi-workflow-engine/src/types.ts";
+import { ProjectWorkflowRunStore } from "../.pi/extensions/pi-workflow-engine/src/workflow-run-store.ts";
 import { createRunContext } from "./agent-runner-fixtures.ts";
+import { captureWorkflowExtension } from "./workflow-extension-fixtures.ts";
 
 function tracker(): ProgressTracker {
   return new ProgressTracker({ hasUI: false } as unknown as ExtensionContext, "script-lines", "script-lines-run");
@@ -126,7 +129,7 @@ test("a throw inside a parallel thunk logs the slot with its script line", async
 
   const line = lineOf(source, "found.items");
   assert.deepEqual(outcome, { value: ["ok", null] });
-  const logged = progress.snapshot().logs.filter((entry) => entry.startsWith("parallel slot 1 threw TypeError: "));
+  const logged = progress.snapshot().logs.filter((entry) => entry.startsWith("parallel slot index 1 threw TypeError: "));
   assert.equal(logged.length, 1);
   assert.ok(logged[0]?.endsWith(` at script line ${line}`), logged[0]);
   assert.equal(rc.diagnostics.snapshot().scriptErrors[0]?.line, line);
@@ -151,7 +154,7 @@ test("a throw in a pipeline stage logs the item and stage with its script line",
 
   assert.deepEqual(outcome, { value: [2, null] });
   assert.ok(
-    progress.snapshot().logs.includes(`pipeline item 1 stage 2 threw RangeError: too big at script line ${lineOf(source, "too big")}`),
+    progress.snapshot().logs.includes(`pipeline item index 1 stage 2 threw RangeError: too big at script line ${lineOf(source, "too big")}`),
     progress.snapshot().logs.join("\n"),
   );
 });
@@ -204,6 +207,78 @@ test("a bracket closed by the wrong kind or an extra closing brace names its scr
   assert.equal(neverClosedFailure.scriptLocation, undefined);
 });
 
+test("an engine message loses the script literals it quotes, and keeps its identifiers, punctuation and other text", () => {
+  const cases: ReadonlyArray<readonly [string, string]> = [
+    // JavaScriptCore's SyntaxError names the offending literal.
+    [
+      'Unexpected string literal "and list every party involved". Expected \')\' to end an argument list.',
+      "Unexpected string literal. Expected ')' to end an argument list.",
+    ],
+    ["Unexpected string literal 'and list it'. Expected '}' to end an object literal.", "Unexpected string literal. Expected '}' to end an object literal."],
+    ["Unterminated regular expression literal '/the merger plan'", "Unterminated regular expression literal"],
+    // Its TypeError quotes the call, whose callee the sentence before already names.
+    ['api.agnet is not a function. (In \'api.agnet("Summarise the merger", \'b\')\', \'api.agnet\' is undefined)', "api.agnet is not a function."],
+    ["null is not an object (evaluating 'verdict.split')", "null is not an object (evaluating 'verdict.split')"],
+    ["undefined is not an object (evaluating 'o.f('the merger', `plan`)[\"key\"].x')", "undefined is not an object (evaluating 'o.f(<literal>, <literal>)[<literal>].x')"],
+    // Nothing else is touched: tokens, identifiers and a message the script threw itself.
+    ["Unexpected token ')'. Expected '}' to end an object literal.", "Unexpected token ')'. Expected '}' to end an object literal."],
+    ["Unexpected identifier 'bar'. Expected ';' after variable declaration.", "Unexpected identifier 'bar'. Expected ';' after variable declaration."],
+    ['verdict "maybe" is not one of "yes" or "no"', 'verdict "maybe" is not one of "yes" or "no"'],
+  ];
+  for (const [message, scrubbed] of cases) assert.equal(scrubScriptSourceQuotes(message), scrubbed, message);
+});
+
+test("a script's syntax or type error never quotes its prompt text in the run record, a child script's included", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "workflow-script-quotes-"));
+  const prompt = "Summarise the confidential merger plan";
+  const child = [
+    'export const meta = { name: "child", description: "" };',
+    "export default async function run(api) {",
+    `  return await api.agent("${prompt}"`,
+    '    "and list every party involved", { tools: [] });',
+    "}",
+  ].join("\n");
+  const parent = [
+    'export const meta = { name: "parent", description: "" };',
+    'export default async function run(api) { return await api.workflow({ scriptPath: "child.js" }); }',
+  ].join("\n");
+  const typo = [
+    'export const meta = { name: "typo", description: "" };',
+    "export default async function run(api) {",
+    `  return await api.agnet("${prompt}", { tools: [] });`,
+    "}",
+  ].join("\n");
+  const entries: SessionEntry[] = [];
+  const ctx = {
+    cwd,
+    isProjectTrusted: () => true,
+    model: undefined,
+    modelRegistry: { find: () => undefined },
+    sessionManager: { getSessionFile: () => undefined, getSessionId: () => "script-quotes", getEntries: () => entries, getBranch: () => entries },
+    hasUI: false,
+    signal: undefined,
+  } as unknown as ExtensionContext;
+  try {
+    await writeFile(join(cwd, "child.js"), child);
+    const { tool } = captureWorkflowExtension();
+    await tool.execute("call-child-syntax", { script: parent }, undefined, () => {}, ctx);
+    await tool.execute("call-type-error", { script: typo }, undefined, () => {}, ctx);
+
+    const records = await new ProjectWorkflowRunStore(cwd).list();
+    const message = (name: string): string => {
+      const record = records.find((candidate) => candidate.workflow.name === name);
+      return record !== undefined && "message" in record && typeof record.message === "string" ? record.message : "";
+    };
+    assert.match(message("parent"), new RegExp(`script line ${lineOf(child, "every party")}\\b`));
+    assert.match(message("typo"), /api\.agnet is not a function/);
+    for (const name of ["parent", "typo"]) {
+      assert.doesNotMatch(message(name), /merger|every party/, `${name}: ${message(name)}`);
+    }
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
 test("a malformed meta literal names its script line instead of a character offset", () => {
   const failure = compileFailure('export const meta = {\n  name: "bad",\n  owner: someone,\n};\nexport default async () => {}');
 
@@ -241,7 +316,7 @@ test("a nested scriptPath child maps its own errors against its own source", asy
     const logs = progress.snapshot().logs;
     // A child's lines are named as the child's, so they are not read as lines of the run's own script.
     const fanOutLine = lineOf(child, "child fan-out");
-    assert.ok(logs.includes(`child-script: parallel slot 0 threw TypeError: child fan-out at child-script script line ${fanOutLine}`), logs.join("\n"));
+    assert.ok(logs.includes(`child-script: parallel slot index 0 threw TypeError: child fan-out at child-script script line ${fanOutLine}`), logs.join("\n"));
     assert.ok(logs.includes(`workflow child.js failed: TypeError: child top-level at child-script script line ${lineOf(child, "child top-level")}`), logs.join("\n"));
     const diagnostics = rc.diagnostics.snapshot();
     assert.deepEqual(diagnostics.scriptErrors, [{

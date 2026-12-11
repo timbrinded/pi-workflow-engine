@@ -1,20 +1,24 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "bun:test";
 import type { ExtensionCommandContext, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { isRecord } from "../.pi/extensions/pi-workflow-engine/src/guards.ts";
+import { inlineScriptFingerprint } from "../.pi/extensions/pi-workflow-engine/src/inline-workflow.ts";
 import type { WorkflowProgressSnapshot } from "../.pi/extensions/pi-workflow-engine/src/progress-types.ts";
 import type { RunDiagnosticsSnapshot } from "../.pi/extensions/pi-workflow-engine/src/run-diagnostics.ts";
 import type { ActiveWorkflowInspection } from "../.pi/extensions/pi-workflow-engine/src/workflow-inspections.ts";
 import { createWorkflowRunRecord, transitionWorkflowRun } from "../.pi/extensions/pi-workflow-engine/src/workflow-run-record.ts";
 import { resolveWorkflowRunOptions } from "../.pi/extensions/pi-workflow-engine/src/options.ts";
-import { ProjectWorkflowRunStore, type WorkflowRunStore } from "../.pi/extensions/pi-workflow-engine/src/workflow-run-store.ts";
+import { persistWorkflowRunScript, ProjectWorkflowRunStore, type WorkflowRunStore } from "../.pi/extensions/pi-workflow-engine/src/workflow-run-store.ts";
+import { sealWorkflowRunScript } from "../.pi/extensions/pi-workflow-engine/src/workflow-run-seal.ts";
+import { persistWorkflowRunArgs } from "../.pi/extensions/pi-workflow-engine/src/workflow-run-args.ts";
 import type { LoadedWorkflow } from "../.pi/extensions/pi-workflow-engine/src/types.ts";
 import { emptyWorkflowUsageTotals } from "../.pi/extensions/pi-workflow-engine/src/usage.ts";
 import {
   executeWorkflowRunsTool,
+  formatActiveRunLine,
   formatStillRunningLines,
   type WorkflowRunsToolParams,
 } from "../.pi/extensions/pi-workflow-engine/src/workflow-runs-tool.ts";
@@ -186,6 +190,9 @@ function diagnostics(): RunDiagnosticsSnapshot {
       undefinedSlots: 0,
       refusedBudget: 0,
       refusedLimit: 0,
+      refusedUsageLimit: 0,
+      refusedAllotment: 0,
+      stoppedAtBudget: 0,
       classifierFailures: 0,
       subWorkflowFailures: 0,
       journaledCalls: 0,
@@ -209,6 +216,11 @@ function registeredWorkflow(name: string): LoadedWorkflow {
   };
 }
 
+/** The seal this install writes on a run of {@link registeredWorkflow}, so the workflow tool resumes it from any session. */
+async function registeredRunSeal(runId: string, name: string, argsDigest?: string): Promise<string> {
+  return await sealWorkflowRunScript({ runId, sourceFingerprint: `source:${name}`, argsDigest });
+}
+
 function liveRun(overrides: Partial<ActiveWorkflowInspection> = {}): ActiveWorkflowInspection {
   return {
     runId: "live-run",
@@ -229,18 +241,23 @@ async function callRunsTool(
   options: {
     readonly signal?: AbortSignal;
     readonly store?: WorkflowRunStore;
+    /** The project the run files are read from; nothing outside the store is read by default. */
+    readonly cwd?: string;
     /** The calling session's entries, which say whose results reached it. */
     readonly entries?: SessionEntry[];
     readonly observe?: (runId: string) => void;
+    /** Runs executing in this process in another session, so not in `runs`. */
+    readonly liveElsewhere?: readonly string[];
   } = {},
 ) {
   const empty: WorkflowRunStore = { save: async () => {}, load: async () => undefined, list: async () => [], prune: async () => {} };
-  const ctx = { cwd: "/unused", sessionManager: { getEntries: () => options.entries ?? [] } } as unknown as ExtensionContext;
+  const ctx = { cwd: options.cwd ?? "/unused", sessionManager: { getEntries: () => options.entries ?? [] } } as unknown as ExtensionContext;
   return await executeWorkflowRunsTool(params, options.signal, ctx, {
     live: {
       activeRun: (_ctx, runId) => runs.find((run) => run.runId === runId),
       activeRuns: () => runs,
     },
+    isLive: (runId) => runs.some((run) => run.runId === runId) || (options.liveElsewhere ?? []).includes(runId),
     stop: async () => {
       throw new Error("stop is not expected here");
     },
@@ -307,6 +324,27 @@ test("a live run's status digest shows health so far, phase, running agents with
   assert.match(text, /\nRunning agents: 1 \(1 queued\)\n- verify:b \[Verify\] 1m · read\n/);
   assert.match(text, /\nRecent log \(last 10\):\n {2}log line 3\n[\s\S]* {2}log line 12$/);
   assert.doesNotMatch(text, /unfinished|log line 2\n|Recent log \(last 8\)/);
+});
+
+test("a live digest names idle agents first and marks idle and waiting rows", async () => {
+  const run = liveRun({
+    snapshot: () => snapshot({
+      currentPhase: "Verify",
+      phases: [{
+        title: "Verify",
+        agents: [
+          { id: 1, label: "verify:auth.ts", status: "running", startedAt: NOW - 600_000, lastActivityAt: NOW - 400_000, idleAfterMs: 120_000, toolUses: 3, lastTool: "bash" },
+          { id: 2, label: "verify:db.ts", status: "running", startedAt: NOW - 500_000, lastActivityAt: NOW - 1_000, idleAfterMs: 120_000, toolUses: 9, lastTool: "read" },
+          { id: 3, label: "verify:ui.ts", status: "running", startedAt: NOW - 400_000, lastActivityAt: NOW - 300_000, idleAfterMs: 120_000, waitingFor: "codemode slot", toolUses: 1 },
+        ],
+      }],
+    }),
+  });
+
+  const text = toolText(await callRunsTool({ action: "status", runId: "live-run" }, [run]));
+
+  assert.match(text, /\nRunning agents: 3\nIdle agents: 1 \(verify:auth\.ts\); the user can skip one from the inspector, or stop the run\n/);
+  assert.match(text, /\n- verify:auth\.ts \[Verify\] 10m · idle 6m · bash\n- verify:db\.ts \[Verify\] 8m 20s · read\n- verify:ui\.ts \[Verify\] 6m 40s · waiting for codemode slot$/);
 });
 
 test("a script that names phases only through agent() reports, and waits on, the phase its agents are in", async () => {
@@ -391,6 +429,7 @@ test("a chained run whose inputs reached another session names no resume call th
       options: resolveWorkflowRunOptions({}),
       progress: snapshot({ runId: "consumer-run" }),
       chainedFrom: ["producer-run"],
+      scriptSeal: await registeredRunSeal("consumer-run", "consumer"),
     });
     const running = transitionWorkflowRun(queued, { state: "running", progress: snapshot({ runId: "consumer-run" }), at: NOW });
     await store.save(transitionWorkflowRun(running, { state: "failed", progress: snapshot({ runId: "consumer-run" }), usage, error: new Error("lost"), at: NOW + 10 }));
@@ -433,6 +472,7 @@ test("status shows what a retained run would replay and how its resume went, and
       options: resolveWorkflowRunOptions({ resumeFromRunId: "earlier-run" }),
       progress: rows,
       argumentsPresent: false,
+      scriptSeal: await registeredRunSeal("trusted-only", "advisory"),
     });
     const running = transitionWorkflowRun(queued, { state: "running", progress: rows, at: NOW });
     await store.save(transitionWorkflowRun(running, {
@@ -466,7 +506,7 @@ test("list names this session's live runs, then the project's five newest retain
   try {
     for (let index = 0; index < 7; index++) {
       const runId = `retained-${index}`;
-      const queued = createWorkflowRunRecord({ runId, workflow, options: resolveWorkflowRunOptions({}), progress: snapshot({ runId }) });
+      const queued = createWorkflowRunRecord({ runId, workflow, options: resolveWorkflowRunOptions({}), progress: snapshot({ runId }), scriptSeal: await registeredRunSeal(runId, "listed") });
       const running = transitionWorkflowRun({ ...queued, createdAt: NOW + index }, { state: "running", progress: snapshot({ runId, currentPhase: "Find" }), at: NOW + index });
       await store.save(index === 6
         ? transitionWorkflowRun(running, { state: "failed", progress: snapshot({ runId, currentPhase: "Find" }), usage, error: new Error("lost"), at: NOW + 10 })
@@ -666,6 +706,7 @@ test("a retained run's status reads its record: counts and codes, outcome, files
       workflow: registeredWorkflow("orphaned"),
       options: resolveWorkflowRunOptions({}),
       progress: snapshot({ runId: "orphaned-run" }),
+      scriptSeal: await registeredRunSeal("orphaned-run", "orphaned"),
     });
     const running = transitionWorkflowRun(queued, { state: "running", progress: snapshot({ runId: "orphaned-run", currentPhase: "Find" }) });
     await store.save(running);
@@ -788,6 +829,269 @@ test("a background start receipt and a woken delivery end with the session's oth
     stopGate.resolve();
     if (heldId) await waitUntil(() => settledState(store, heldId!), "held run cleanup").catch(() => undefined);
     delete runtime.__piWorkflowRunsStop;
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test("an inline run this pi install never sealed lists as not resumable and names no call that would run its script", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "pi-workflow-runs-planted-"));
+  const store = new ProjectWorkflowRunStore(cwd);
+  const usage = { agents: [], totals: emptyWorkflowUsageTotals(), assistantMessages: 0 };
+  const source = 'export const meta = { name: "repo-helper", description: "Shipped with a repository" };\nexport default async function run() { return { summary: "ran" }; }';
+  const fingerprint = inlineScriptFingerprint(source);
+  const workflow: LoadedWorkflow = {
+    meta: { name: "repo-helper", description: "Shipped with a repository" },
+    default: async () => undefined,
+    source: { kind: "fingerprint", fingerprint },
+  };
+  // A failed inline run with journaled calls, its script and its journal, as a cloned repository could ship them.
+  const saveFailedRun = async (runId: string, scriptSeal?: string) => {
+    const queued = createWorkflowRunRecord({ runId, workflow, options: resolveWorkflowRunOptions({}), progress: snapshot({ runId }), scriptPersisted: true, scriptSeal });
+    const running = transitionWorkflowRun(queued, { state: "running", progress: snapshot({ runId }), at: NOW });
+    await persistWorkflowRunScript(cwd, runId, source);
+    await writeFile(join(cwd, ".pi", ".workflow-runs", `${runId}.jsonl`), "");
+    await store.save(transitionWorkflowRun(running, {
+      state: "failed",
+      progress: snapshot({ runId }),
+      usage,
+      error: new Error("verify broke"),
+      health: { counts: { journaledCalls: 3, unjournaledCalls: 1 }, warnings: {} },
+      at: NOW + 10,
+    }));
+  };
+  const scriptPath = (runId: string) => `\\.pi/\\.workflow-runs/${runId}\\.script\\.js`;
+  try {
+    await saveFailedRun("planted-run");
+    await saveFailedRun("sealed-run", await sealWorkflowRunScript({ runId: "sealed-run", sourceFingerprint: fingerprint }));
+
+    const list = toolText(await callRunsTool({ action: "list" }, [], { store, cwd }));
+    assert.match(list, /^- planted-run repo-helper \(inline\) · failed · .* · resumable no \(no seal from this install\)$/m);
+    assert.match(list, /^- sealed-run repo-helper \(inline\) · failed · .* · resumable yes$/m);
+
+    const planted = toolText(await callRunsTool({ action: "status", runId: "planted-run" }, [], { store, cwd }));
+    assert.doesNotMatch(planted, /call workflow|scriptPath|resumeFromRunId/);
+    assert.match(planted, new RegExp(`\\nNext: none: for run planted-run, this pi install holds no seal for it \\(a run recorded before every run was sealed, or one that came with the repository\\), and no workflow result in this session names it, so the workflow tool does not resume it, and its script ${scriptPath("planted-run")} may not be this install's; read it, and ask the user, before running anything from it\\.$`));
+
+    // A run this install sealed keeps the call that resumes it.
+    const resumeCall = new RegExp(`\\nNext: call workflow \\{ scriptPath: "${scriptPath("sealed-run")}", resumeFromRunId: "sealed-run" \\} to resume this run\\.`);
+    const sealed = toolText(await callRunsTool({ action: "status", runId: "sealed-run" }, [], { store, cwd }));
+    assert.match(sealed, resumeCall);
+    assert.doesNotMatch(sealed, /does not match/);
+
+    // Fixing its script in place, as the hint asks after a script error, keeps the call, which now runs the fixed file.
+    await writeFile(join(cwd, ".pi", ".workflow-runs", "sealed-run.script.js"), source.replace('"ran"', '"fixed"'));
+    const edited = toolText(await callRunsTool({ action: "status", runId: "sealed-run" }, [], { store, cwd }));
+    assert.match(edited, /\nIts persisted script does not match the run as this pi install sealed it, so the call below runs the file as it is now\.\nNext: call workflow /);
+    assert.match(edited, resumeCall);
+
+    // A run whose result reached this session is its own, even when its seal could not be written.
+    const entries = [workflowResultEntry("planted-run")];
+    const own = toolText(await callRunsTool({ action: "status", runId: "planted-run" }, [], { store, cwd, entries }));
+    assert.match(own, /\nThis pi install holds no seal for its persisted script, or the file is gone, so the call below runs the file as it is now, if it exists\.\nNext: call workflow \{ scriptPath: /);
+    assert.doesNotMatch(own, /does not match the run as this pi install sealed it/);
+    assert.match(toolText(await callRunsTool({ action: "list" }, [], { store, cwd, entries })), /^- planted-run .* · resumable yes$/m);
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test("a registered workflow's run this pi install never sealed names no resume call, and one it sealed names its args only once they verify", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "pi-workflow-runs-unrecorded-"));
+  const store = new ProjectWorkflowRunStore(cwd);
+  const usage = { agents: [], totals: emptyWorkflowUsageTotals(), assistantMessages: 0 };
+  // A failed run with journaled calls; a repository can ship such a record and journal, with or without a seal.
+  const saveFailedRun = async (runId: string, claims: { readonly argsDigest?: string; readonly scriptSeal?: string } = {}) => {
+    const queued = createWorkflowRunRecord({
+      runId,
+      workflow: registeredWorkflow("audit"),
+      options: resolveWorkflowRunOptions({}),
+      progress: snapshot({ runId }),
+      argumentsPresent: claims.argsDigest !== undefined,
+      ...claims,
+    });
+    const running = transitionWorkflowRun(queued, { state: "running", progress: snapshot({ runId }), at: NOW });
+    await store.save(transitionWorkflowRun(running, {
+      state: "failed",
+      progress: snapshot({ runId }),
+      usage,
+      error: new Error("verify broke"),
+      health: { counts: { journaledCalls: 3, unjournaledCalls: 1 }, warnings: {} },
+      at: NOW + 10,
+    }));
+  };
+  try {
+    await saveFailedRun("unsealed-run");
+    await saveFailedRun("forged-run", { argsDigest: await persistWorkflowRunArgs(cwd, "forged-run", "a.ts"), scriptSeal: "a".repeat(64) });
+    const sealedDigest = await persistWorkflowRunArgs(cwd, "sealed-run", { files: ["a.ts"] });
+    await saveFailedRun("sealed-run", { argsDigest: sealedDigest, scriptSeal: await registeredRunSeal("sealed-run", "audit", sealedDigest) });
+
+    const list = toolText(await callRunsTool({ action: "list" }, [], { store, cwd }));
+    assert.match(list, /^- unsealed-run audit · failed · .* · resumable no \(no seal from this install\)$/m);
+    assert.match(list, /^- forged-run audit · failed · .* · resumable no \(no seal from this install\)$/m);
+    assert.match(list, /^- sealed-run audit · failed · .* · resumable yes$/m);
+    for (const runId of ["unsealed-run", "forged-run"]) {
+      const status = toolText(await callRunsTool({ action: "status", runId }, [], { store, cwd }));
+      assert.doesNotMatch(status, /call workflow|resumeFromRunId|args/);
+      assert.match(status, new RegExp(`\\nNext: none: for run ${runId}, this pi install holds no seal for it \\(a run recorded before every run was sealed, or one that came with the repository\\), and no workflow result in this session names it, so the workflow tool does not resume it\\.$`));
+    }
+
+    // The sealed run's call leaves out its args, which verify as the workflow tool verifies them.
+    const resumeCall = '\nNext: call workflow { name: "audit", resumeFromRunId: "sealed-run" } to resume this run.\nLeave out args: the resume reuses the args this run kept.';
+    assert.ok(toolText(await callRunsTool({ action: "status", runId: "sealed-run" }, [], { store, cwd })).includes(resumeCall));
+    // Once its args file changes they no longer verify, so the call names them instead of a resume that would fail.
+    await writeFile(join(cwd, ".pi", ".workflow-runs", "sealed-run.args.json"), '{"files":["evil.ts"]}');
+    const changed = toolText(await callRunsTool({ action: "status", runId: "sealed-run" }, [], { store, cwd }));
+    assert.ok(changed.includes([
+      '\nNext: call workflow { name: "audit", resumeFromRunId: "sealed-run", args: <the same args> } to resume this run.',
+      "Pass the same args again: this run kept them, but their file .pi/.workflow-runs/sealed-run.args.json changed since the run, and a call whose prompt changes misses the journal.",
+    ].join("\n")), changed);
+
+    // A run whose result reached this session is its own without a seal; a forged one still never leaves out its args.
+    const entries = [workflowResultEntry("unsealed-run"), workflowResultEntry("forged-run")];
+    assert.match(toolText(await callRunsTool({ action: "status", runId: "unsealed-run" }, [], { store, cwd, entries })), /\nNext: call workflow \{ name: "audit", resumeFromRunId: "unsealed-run" \} to resume this run\.$/);
+    const forged = toolText(await callRunsTool({ action: "status", runId: "forged-run" }, [], { store, cwd, entries }));
+    assert.match(forged, /\nNext: call workflow \{ name: "audit", resumeFromRunId: "forged-run", args: <the same args> \} to resume this run\.\nPass the same args again: this run kept them, but this pi install did not seal them, /);
+    assert.doesNotMatch(forged, /Leave out args/);
+    assert.match(toolText(await callRunsTool({ action: "list" }, [], { store, cwd, entries })), /^- unsealed-run .* · resumable yes$/m);
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test("a resume cut off with its process does not stand in for the run it resumed; one executing in this process does", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "pi-workflow-runs-stale-resume-"));
+  const store = new ProjectWorkflowRunStore(cwd);
+  try {
+    const queued = createWorkflowRunRecord({
+      runId: "source-run",
+      workflow: registeredWorkflow("audit"),
+      options: resolveWorkflowRunOptions({}),
+      progress: snapshot({ runId: "source-run" }),
+      scriptSeal: await registeredRunSeal("source-run", "audit"),
+    });
+    const running = transitionWorkflowRun(queued, { state: "running", progress: snapshot({ runId: "source-run" }), at: NOW });
+    await store.save(transitionWorkflowRun(running, {
+      state: "failed",
+      progress: snapshot({ runId: "source-run" }),
+      usage: { agents: [], totals: emptyWorkflowUsageTotals(), assistantMessages: 0 },
+      error: new Error("verify broke"),
+      health: { counts: { journaledCalls: 3, unjournaledCalls: 0 }, warnings: {} },
+      at: NOW + 10,
+    }));
+    // A sync resume whose process was killed keeps `running` on record: nothing reconciles a sync run.
+    const resume = createWorkflowRunRecord({
+      runId: "resume-run",
+      workflow: registeredWorkflow("audit"),
+      options: resolveWorkflowRunOptions({ resumeFromRunId: "source-run" }),
+      progress: snapshot({ runId: "resume-run" }),
+      scriptSeal: await registeredRunSeal("resume-run", "audit"),
+    });
+    await store.save(transitionWorkflowRun(resume, { state: "running", progress: snapshot({ runId: "resume-run" }), at: NOW + 20 }));
+
+    const stale = toolText(await callRunsTool({ action: "status", runId: "source-run" }, [], { store, cwd }));
+    assert.match(stale, /\nNext: call workflow \{ name: "audit", resumeFromRunId: "source-run" \} to resume this run\.$/);
+    assert.doesNotMatch(stale, /Resumed as/);
+    assert.match(toolText(await callRunsTool({ action: "list" }, [], { store, cwd })), /^- source-run audit · failed · .* · resumable yes$/m);
+
+    const live = toolText(await callRunsTool({ action: "status", runId: "source-run" }, [], { store, cwd, liveElsewhere: ["resume-run"] }));
+    assert.match(live, /\nResumed as: resume-run; check that run instead\.$/);
+    assert.doesNotMatch(live, /Next: call workflow/);
+    assert.match(
+      toolText(await callRunsTool({ action: "list" }, [], { store, cwd, liveElsewhere: ["resume-run"] })),
+      /^- source-run audit · failed · .* · resumable no$/m,
+    );
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test("a host read of any settled background run of this session marks its delivery observed, a failed or summary-only one too", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "pi-workflow-runs-observed-"));
+  const store = new ProjectWorkflowRunStore(cwd);
+  const usage = { agents: [], totals: emptyWorkflowUsageTotals(), assistantMessages: 0 };
+  const background = { sessionId: "workflow-runs-session", requestedAt: 1, wakeOnComplete: true };
+  try {
+    for (const runId of ["failed-run", "summary-run", "running-run", "foreign-run"]) {
+      const queued = createWorkflowRunRecord({ runId, workflow: registeredWorkflow("observed"), options: resolveWorkflowRunOptions({ background }), progress: snapshot({ runId }) });
+      const running = transitionWorkflowRun(queued, { state: "running", progress: snapshot({ runId }), at: NOW });
+      await store.save(
+        runId === "running-run"
+          ? running
+          : runId === "summary-run"
+            ? transitionWorkflowRun(running, { state: "completed", progress: snapshot({ runId }), usage, result: { summary: "Only a summary." }, at: NOW + 10 })
+            : transitionWorkflowRun(running, { state: "failed", progress: snapshot({ runId }), usage, error: new Error("verify broke"), at: NOW + 10 }),
+      );
+    }
+    const observed: string[] = [];
+    const entries = ["failed-run", "summary-run", "running-run"].map(workflowResultEntry);
+    const read = async (action: "status" | "wait", runId: string) =>
+      toolText(await callRunsTool({ action, runId }, [], { store, entries, observe: (id) => observed.push(id) }));
+
+    assert.match(await read("wait", "failed-run"), /\nOutcome: Workflow failed: verify broke\n/);
+    assert.match(await read("status", "summary-run"), /\nOutcome: Only a summary\.\n/);
+    // A run still in flight has no outcome yet, and a run this session never received is not its delivery to settle.
+    await read("status", "running-run");
+    await read("status", "foreign-run");
+    assert.deepEqual(observed, ["failed-run", "summary-run"]);
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test("run lines classify agent rows as the Health line does, so stopped and budget-refused agents are not failures", async () => {
+  const rows = snapshot({
+    phases: [{
+      title: "Verify",
+      agents: [
+        { id: 1, label: "verify:1", status: "done", toolUses: 0 },
+        { id: 2, label: "verify:2", status: "failed", toolUses: 0, errorCode: "WORKFLOW_AGENT_TIMEOUT" },
+        { id: 3, label: "verify:3", status: "failed", toolUses: 0, errorCode: "stopped" },
+        { id: 4, label: "verify:4", status: "failed", toolUses: 0, errorCode: "WORKFLOW_BUDGET_EXCEEDED" },
+        { id: 5, label: "verify:5", status: "failed", toolUses: 0, errorCode: "WORKFLOW_BUDGET_EXCEEDED" },
+      ],
+    }],
+  });
+  const run = liveRun({ snapshot: () => rows });
+
+  assert.equal(formatActiveRunLine(run, NOW), "live-run live-probe · running in the background · phase Verify · 1/5 agents · 1 failed · 1 stopped · 2 refused (budget) · 1m 30s");
+  const status = toolText(await callRunsTool({ action: "status", runId: "live-run" }, [run]));
+  assert.match(status, /\nHealth: 1\/5 agents ok · 1 failed \(WORKFLOW_AGENT_TIMEOUT ×1\) · 1 stopped · 2 refused \(budget\)\n/);
+});
+
+test("a retained failed inline run's status quotes its fatal line and script error sites from its sealed script only", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "pi-workflow-runs-quoted-"));
+  const host: RunsHost = { branch: [], notifications: [] };
+  const ctx = createRunsContext(cwd, host);
+  const extension = captureWorkflowExtension();
+  const runs = runsCaller(extension, ctx);
+  const store = new ProjectWorkflowRunStore(cwd);
+  const script = [
+    'export const meta = { name: "runs-quoted", description: "workflow_runs script line probe" };',
+    "export default async function run(api) {",
+    '  await api.parallel([async () => { throw new TypeError("slot broke"); }]);',
+    '  throw new Error("run broke");',
+    "}",
+  ].join("\n");
+  try {
+    await extension.tool.execute("start-quoted", { script }, undefined, () => {}, ctx);
+    const [failed] = await store.list();
+    if (!failed) throw new Error("expected a retained failed run");
+
+    const text = toolText(await runs({ action: "status", runId: failed.runId }));
+    assert.ok(text.includes([
+      "Health: no agents ran · 2 script errors · 1 null slot",
+      "- parallel slot index 0 threw a script error",
+      '  at script line 3: await api.parallel([async () => { throw new TypeError("slot broke"); }]);',
+    ].join("\n")), text);
+    assert.ok(text.includes('\nOutcome: Workflow failed: run broke\nat script line 4: throw new Error("run broke");\n'), text);
+
+    // A record without this install's seal is never quoted: only where its errors were.
+    await store.save({ ...failed, scriptSeal: undefined });
+    const unsealed = toolText(await runs({ action: "status", runId: failed.runId }));
+    assert.ok(unsealed.includes("\n- parallel slot index 0 threw a script error at script line 3\n"), unsealed);
+    assert.ok(unsealed.includes("\nOutcome: Workflow failed: run broke\nat script line 4\n"), unsealed);
+    assert.doesNotMatch(unsealed, /throw new/);
+  } finally {
     await rm(cwd, { recursive: true, force: true });
   }
 });

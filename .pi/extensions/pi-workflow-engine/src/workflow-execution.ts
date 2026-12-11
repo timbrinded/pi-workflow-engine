@@ -188,6 +188,9 @@ export function workflowRunReport(input: {
         chainedFrom: run.chainedFrom,
       },
       diagnostics?.counts,
+      // A synchronous run that reached a usage window resumes once it resets.
+      diagnostics?.usageLimit?.resetAt === undefined ? undefined : { nextEligibleAt: diagnostics.usageLimit.resetAt },
+      diagnostics?.warnings,
     );
   return { health, recovery, excerpt };
 }

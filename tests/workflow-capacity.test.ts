@@ -22,6 +22,7 @@ const CAPACITY: WorkflowCapacity = {
   concurrency: 8,
   maxAgents: 64,
   agentTimeoutMs: 1_800_000,
+  globalConcurrency: 8,
   profiles: hostWorkflowModelProfiles(model("anthropic", "claude-host")),
   classifier: "openrouter/jev",
   gitWorkTree: true,
@@ -49,6 +50,11 @@ test("the capacity line states the run limits, profile routes, classifier, workt
       + "profiles small = host model (low effort), medium = host model (medium effort), big = host model (high effort); "
       + "api.classify available (openrouter/jev); worktree isolation available (git work tree); "
       + "an agent() with no tools, toolHints or isolation gets pi's default tools, edit and write included, in the shared checkout.",
+  );
+
+  assert.match(
+    formatWorkflowCapacityLine({ ...CAPACITY, globalConcurrency: 3 }),
+    /8 at once \(concurrency\), but at most 3 at once across every workflow run in this pi process \(PI_WORKFLOW_GLOBAL_CONCURRENCY\), each stopped/,
   );
 
   const limited = formatWorkflowCapacityLine({ ...CAPACITY, classifier: null, gitWorkTree: false });

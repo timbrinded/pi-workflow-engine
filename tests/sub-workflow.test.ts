@@ -12,9 +12,16 @@ import {
 } from "../.pi/extensions/pi-workflow-engine/src/engine.ts";
 import { Semaphore } from "../.pi/extensions/pi-workflow-engine/src/concurrency.ts";
 import { WorkflowAgentLimiter } from "../.pi/extensions/pi-workflow-engine/src/agent-limits.ts";
+import { createBudget } from "../.pi/extensions/pi-workflow-engine/src/budget.ts";
 import { createWorkflowUsageRecorder, type WorkflowUsageSink } from "../.pi/extensions/pi-workflow-engine/src/usage.ts";
 import type { AgentProgress, CreateAgentSession } from "../.pi/extensions/pi-workflow-engine/src/agent-runner.ts";
-import type { LoadedWorkflow, WorkflowModule, WorkflowProgressEvent, WorkflowRef } from "../.pi/extensions/pi-workflow-engine/src/types.ts";
+import type {
+  LoadedWorkflow,
+  SubWorkflowOptions,
+  WorkflowModule,
+  WorkflowProgressEvent,
+  WorkflowRef,
+} from "../.pi/extensions/pi-workflow-engine/src/types.ts";
 import { resolveWorkflowRef, type WorkflowDiscoveryContext } from "../.pi/extensions/pi-workflow-engine/index.ts";
 import { WorktreeRegistry, type WorktreeGitCommandOptions } from "../.pi/extensions/pi-workflow-engine/src/worktree.ts";
 import { assistantTextMessage, createAgentRunnerSession, createRunContext } from "./agent-runner-fixtures.ts";
@@ -43,6 +50,8 @@ function createProgress(): CaptureProgress {
     },
     agentStart: () => {},
     agentTool: () => {},
+    agentActivity: () => {},
+    agentWaiting: () => {},
     agentDone: () => {},
     agentFailed: () => {},
     agentSkipped: () => {},
@@ -460,4 +469,112 @@ test("resolveWorkflowRef compiles a scriptPath relative to the cwd and rejects a
   } finally {
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test("api.workflow() maxAgents gives each child its own slice of the parent's agent limit", async () => {
+  const progress = createProgress();
+  const rc = createRunContext({
+    cwd: process.cwd(),
+    progress,
+    semaphore: new Semaphore(4),
+    createSession: NOOP_SESSION,
+    agentLimiter: new WorkflowAgentLimiter(4),
+  });
+  const child = workflowModule("child", async (api) => {
+    const remaining = api.agents.remaining();
+    const results = await api.parallel([1, 2, 3].map((index) => () => api.agent(`work ${index}`, { label: `work:${index}`, resume: "off" })));
+    return { remaining, results };
+  });
+  const parent = workflowModule("parent", async (api) => {
+    // Without slices the first child could take the whole limit and starve its sibling.
+    const children = await api.parallel([1, 2].map(() => () => api.workflow("child", undefined, { maxAgents: 2 })));
+    return { children, left: api.agents.remaining() };
+  });
+
+  const result = await runWorkflowWithContext(rc, progress, parent, "", contextOpts(async () => child));
+
+  const sliced = { remaining: 2, results: ["ok", "ok", null] };
+  assert.deepEqual(result, { children: [sliced, sliced], left: 0 });
+  assert.deepEqual(progress.logs.filter((line) => line.includes("allotment")), [
+    "sub-workflow agent allotment of 2 reached; refusing its further agents",
+  ]);
+  // The script's allotment refused them, not the run's maxAgents, so the host is not told to raise that.
+  assert.equal(rc.diagnostics.snapshot().counts.refusedAllotment, 2);
+  assert.equal(rc.diagnostics.snapshot().counts.refusedLimit, 0);
+});
+
+test("api.workflow() budget gives a child the smaller of its allotment and the parent's headroom, counting only its own spend", async () => {
+  const progress = createProgress();
+  const usage = createWorkflowUsageRecorder();
+  const outputs = new Map([["parent", 100], ["child", 200], ["after", 50]]);
+  const createSession: CreateAgentSession = async () => {
+    const messages: AssistantMessage[] = [];
+    return {
+      session: createAgentRunnerSession({
+        messages,
+        getLastAssistantText: () => "ok",
+        async prompt(text) {
+          messages.push(usageMessage(10, outputs.get(text) ?? 0));
+        },
+      }),
+    };
+  };
+  const rc = createRunContext({ cwd: process.cwd(), progress, semaphore: new Semaphore(1), createSession, usage, budget: createBudget(1000, usage) });
+  const child = workflowModule("child", async (api) => {
+    const total = api.budget.total;
+    await api.agent("child", { resume: "off" });
+    const spent = api.budget.spent();
+    const refused = await api.agent("child", { label: "over", resume: "off" }).then(
+      () => "ran",
+      (error: unknown) => (error instanceof Error ? error.message : String(error)),
+    );
+    return { total, spent, refused };
+  });
+  const parent = workflowModule("parent", async (api) => {
+    await api.agent("parent", { resume: "off" });
+    const small = await api.workflow("child", undefined, { budget: 200 });
+    const spentAfterChild = api.budget.spent();
+    const after = await api.agent("after", { resume: "off" });
+    // Asks for more than the parent has left, so it gets what is left: 1000 - 350.
+    const wide = await api.workflow("child", undefined, { budget: 5000 });
+    return { small, spentAfterChild, after, wide };
+  });
+
+  const result = await runWorkflowWithContext(rc, progress, parent, "", contextOpts(async () => child));
+
+  assert.deepEqual(result, {
+    small: { total: 200, spent: 200, refused: "Sub-workflow budget allotment exhausted: spent 200 output tokens of 200." },
+    spentAfterChild: 300,
+    after: "ok",
+    wide: { total: 650, spent: 200, refused: "ran" },
+  });
+  assert.deepEqual(progress.logs.filter((line) => line.includes("allotment")), [
+    "sub-workflow budget allotment exhausted (spent 200 of 200); refusing its further agents",
+  ]);
+});
+
+test("a malformed api.workflow() allotment rejects with a TypeError before the child is resolved", async () => {
+  const progress = createProgress();
+  let resolved = 0;
+  const parent = workflowModule("parent", async (api) => {
+    const errors: string[] = [];
+    for (const options of [{ maxAgents: 0 }, { budget: 1.5 }, "lots" as unknown as SubWorkflowOptions]) {
+      await api.workflow("child", undefined, options).catch((error: unknown) => {
+        errors.push(error instanceof TypeError ? error.message : `not a TypeError: ${String(error)}`);
+      });
+    }
+    return errors;
+  });
+
+  const result = await runWorkflowWithContext(createRc(progress, new Semaphore(1)), progress, parent, "", contextOpts(async () => {
+    resolved++;
+    return workflowModule("child", async () => "child");
+  }));
+
+  assert.deepEqual(result, [
+    "workflow() maxAgents must be a positive integer; received 0",
+    "workflow() budget must be a positive integer; received 1.5",
+    "workflow() options must be an object such as { maxAgents: 4, budget: 50000 }; received lots",
+  ]);
+  assert.equal(resolved, 0);
 });

@@ -5,6 +5,8 @@ export interface StructuredOutputErrorDetails {
   readonly agentLabel: string;
   readonly promptAttempts: number;
   readonly repairAttempts: number;
+  /** The start of the agent's last text, to see why it failed; transcript only, never a run record. */
+  readonly excerpt?: string;
 }
 
 /** Recoverable failure raised when a schema agent never calls `final_answer`. */
@@ -13,12 +15,12 @@ export class WorkflowStructuredOutputError extends Error {
   readonly code = STRUCTURED_OUTPUT_ERROR_CODE;
   readonly details: StructuredOutputErrorDetails;
 
-  constructor(agentLabel: string, repairAttempts: number) {
+  constructor(agentLabel: string, repairAttempts: number, excerpt?: string) {
     const promptAttempts = repairAttempts + 1;
     super(
       `Schema agent "${agentLabel}" did not call final_answer after ${promptAttempts} prompt attempts (${repairAttempts} repairs).`,
     );
-    this.details = { agentLabel, promptAttempts, repairAttempts };
+    this.details = { agentLabel, promptAttempts, repairAttempts, ...(excerpt === undefined ? {} : { excerpt }) };
   }
 
   toJSON(): {

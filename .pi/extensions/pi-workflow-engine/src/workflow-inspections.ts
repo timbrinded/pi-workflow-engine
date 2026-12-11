@@ -75,6 +75,11 @@ export class WorkflowInspections implements LiveWorkflowRuns {
     return [...active].sort((left, right) => right.startedAt - left.startedAt);
   }
 
+  /** Whether the run executes in this process, in any session: its record alone cannot say, once its process ended. */
+  isActive(runId: string): boolean {
+    return [...this.sessions.values()].some((session) => session.active.has(runId));
+  }
+
   /** The newest active run, else the last one to finish. */
   current(ctx: SessionContext): ActiveWorkflowInspection | LastWorkflowInspection | undefined {
     return this.activeRuns(ctx)[0] ?? this.sessions.get(sessionKey(ctx))?.last;

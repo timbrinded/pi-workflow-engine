@@ -71,6 +71,18 @@ test("journal keys are stable for equivalent behavioral options", () => {
   assert.equal(first, second);
 });
 
+test("an agent's output cap and budget reserve are run limits, not part of its replay identity", () => {
+  const base = verifiedJournalKey("inspect", { tools: ["read"] });
+
+  assert.equal(verifiedJournalKey("inspect", { tools: ["read"], maxOutputTokens: 2_000, reserve: true }), base);
+});
+
+test("an agent's time limit and turn limit are run limits, not part of its replay identity", () => {
+  const base = verifiedJournalKey("inspect", { tools: ["read"] });
+
+  assert.equal(verifiedJournalKey("inspect", { tools: ["read"], timeoutMs: 60_000, maxTurns: 8 }), base);
+});
+
 test("journal keys preserve authored tool and skill ordering", () => {
   const first = verifiedJournalKey("inspect", {
     tools: ["read", "grep"],

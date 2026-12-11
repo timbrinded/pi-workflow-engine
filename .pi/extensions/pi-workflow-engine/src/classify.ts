@@ -1,12 +1,18 @@
 import type { ClassifierAnswer, ClassifierApi, ClassifierContext, ClassifierModel } from "@earendil-works/pi-ai";
 import type { ModelRegistry } from "@earendil-works/pi-coding-agent";
 import type { RunContext } from "./agent-runner-types.ts";
+import { agentRetryDelayMs, retryJitter } from "./agent-retry.ts";
 import { parseAgentModelRef } from "./model-ref.ts";
 import { assertWorkflowBudgetAvailable } from "./budget.ts";
 import { isFatalWorkflowError, throwIfAborted } from "./cancellation.ts";
+import { runInGlobalSlot } from "./global-concurrency.ts";
+import { isRetryableProviderError } from "./provider-usage-limit.ts";
 import type { ClassifyOptions } from "./types.ts";
 
 type ClassifierRegistry = Pick<ModelRegistry, "classify" | "getAvailableOfType" | "getModelOfType">;
+
+/** A classifier call that failed on a transient provider error is asked again this many times. */
+export const CLASSIFY_RETRIES = 1;
 
 /** No classifier model is configured, or the requested one is unknown. Recoverable inside `parallel`. */
 export class WorkflowClassifierUnavailableError extends Error {
@@ -30,8 +36,9 @@ export class WorkflowClassifierError extends Error {
 
 /**
  * `api.classify()`: answer typed questions about JSON state with a classifier model through the host's
- * credentials, without a chat session. It shares the run's concurrency cap, budget, and per-agent timeout,
- * records usage like an agent, and is not journaled, so a resumed run asks again.
+ * credentials, without a chat session. It shares the run's concurrency cap and process-wide agent slots, budget,
+ * and per-agent timeout, records usage like an agent, and is not journaled, so a resumed run asks again. A transient
+ * provider failure is retried once after a jittered backoff, slept outside the slots.
  */
 export async function runClassifier(
   rc: RunContext,
@@ -55,8 +62,29 @@ async function classifyWithinRun(
   context: ClassifierContext,
   opts: ClassifyOptions,
 ): Promise<Record<string, ClassifierAnswer>> {
+  for (let retries = 0; ; retries++) {
+    const attempt = await classifyOnce(rc, context, opts, retries < CLASSIFY_RETRIES);
+    if (attempt.kind === "answered") return attempt.answers;
+    const delayMs = agentRetryDelayMs(retries + 1, () => retryJitter(rc.retryScheduler));
+    rc.progress.log(`${attempt.label}: transient classifier failure; retry ${retries + 1}/${CLASSIFY_RETRIES} in ${delayMs}ms`);
+    rc.diagnostics.warn("classify_retry");
+    await rc.retryScheduler.sleep(delayMs, rc.signal);
+  }
+}
+
+type ClassifyAttempt =
+  | { readonly kind: "answered"; readonly answers: Record<string, ClassifierAnswer> }
+  | { readonly kind: "retry"; readonly label: string };
+
+/** One classifier request inside the run's slots; a transient provider failure asks for a retry when `retryable`. */
+async function classifyOnce(
+  rc: RunContext,
+  context: ClassifierContext,
+  opts: ClassifyOptions,
+  retryable: boolean,
+): Promise<ClassifyAttempt> {
   const registry = rc.modelRegistry;
-  return await rc.semaphore.run(async () => {
+  return await rc.semaphore.run(() => runInGlobalSlot(rc, async (): Promise<ClassifyAttempt> => {
     assertWorkflowBudgetAvailable(rc.budget);
     const model = await cachedClassifierModel(rc, registry, opts.model);
     const label = opts.label ?? `classify:${model.provider}/${model.id}`;
@@ -74,11 +102,14 @@ async function classifyWithinRun(
     if (result.stopReason !== "stop" && timeout.aborted) {
       throw new WorkflowClassifierError(`${label}: classifier timed out after ${rc.agentTimeoutMs}ms`);
     }
+    if (result.stopReason === "error" && retryable && isRetryableProviderError(result.errorMessage ?? "")) {
+      return { kind: "retry", label };
+    }
     if (result.stopReason !== "stop") {
       throw new WorkflowClassifierError(`${label}: classifier ${result.stopReason}${result.errorMessage ? `: ${result.errorMessage}` : ""}`);
     }
-    return result.answers;
-  }, { signal: rc.signal });
+    return { kind: "answered", answers: result.answers };
+  }), { signal: rc.signal });
 }
 
 /** One credential lookup per route and run; a route that failed to resolve keeps failing for the run. */

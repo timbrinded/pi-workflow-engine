@@ -71,7 +71,7 @@ function createScriptedApi(responses: unknown[], args = ""): ScriptedApi {
     input: args,
     fromRuns: {},
     cwd: process.cwd(),
-    budget: { total: null, spent: () => 0, remaining: () => Infinity },
+    budget: { total: null, spent: () => 0, remaining: () => Infinity, reserve: () => 0, reserved: () => 0 },
     agents: { max: 64, remaining: () => 64 },
     signal: undefined,
   };

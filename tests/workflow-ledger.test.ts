@@ -169,3 +169,35 @@ export default async function run() {
     await rm(cwd, { recursive: true, force: true });
   }
 });
+
+test("the ledger marks a run its session already resumed, unless every resume failed, so the host does not resume it again", async () => {
+  const resumeOf = (runId: string, source: string, state: "completed" | "failed"): WorkflowRunRecord => {
+    const queued = createWorkflowRunRecord({ runId, workflow: WORKFLOW, options: resolveWorkflowRunOptions({ resumeFromRunId: source }), progress: progress(runId) });
+    const started = transitionWorkflowRun(queued, { state: "running", progress: progress(runId), at: 2 });
+    return state === "completed"
+      ? transitionWorkflowRun(started, { state, progress: progress(runId), usage: USAGE, result: { summary: "3 files audited" }, at: 3 })
+      : transitionWorkflowRun(started, { state, progress: progress(runId), usage: USAGE, error: new Error("resume broke"), at: 3 });
+  };
+  const records = new Map<string, WorkflowRunRecord>([
+    ["first-try", failed("first-try", "null is not an object (evaluating 'verdict.split')")],
+    ["second-try", resumeOf("second-try", "first-try", "completed")],
+    ["lone-failure", failed("lone-failure", "provider timed out")],
+    ["broken-resume", resumeOf("broken-resume", "lone-failure", "failed")],
+  ]);
+  const entries = [...records.keys()].map((runId) => workflowToolResult(runId, "audit"));
+
+  const ledger = await buildWorkflowLedger(entries, { load: async (runId) => records.get(runId) });
+
+  assert.deepEqual(ledger?.text.split("\n").slice(1, 5), [
+    "- first-try audit · failed · resumed as second-try · null is not an object (evaluating 'verdict.split')",
+    "- second-try audit · completed · 3 files audited",
+    // Its only resume failed, so it still needs recovery.
+    "- lone-failure audit · failed · provider timed out",
+    "- broken-resume audit · failed · resume broke",
+  ]);
+
+  // A record outside the session cannot mark one of its runs superseded.
+  const planted = resumeOf("planted-resume", "lone-failure", "completed");
+  const withPlanted = await buildWorkflowLedger(entries, { load: async (runId) => records.get(runId) ?? (runId === planted.runId ? planted : undefined) });
+  assert.match(withPlanted?.text ?? "", /\n- lone-failure audit · failed · provider timed out\n/);
+});

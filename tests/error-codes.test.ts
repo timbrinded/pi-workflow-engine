@@ -26,6 +26,7 @@ test("every engine error class carries a code from the fixed vocabulary", () => 
     new WorkflowAgentLimitError(1),
     new WorkflowAgentSkippedError("agent"),
     new WorkflowBudgetExceededError(10, 12),
+    new WorkflowBudgetExceededError(10, 12, { scope: "agent" }),
     new WorkflowStructuredOutputError("agent", 2),
     new WorkflowClassifierUnavailableError("none"),
     new WorkflowClassifierError("failed"),

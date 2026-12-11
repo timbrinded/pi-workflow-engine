@@ -14,6 +14,7 @@ import {
   BackgroundWorkflowCoordinator,
   backgroundOrigin,
 } from "../.pi/extensions/pi-workflow-engine/src/background-workflows.ts";
+import { createSharedBudgetPool } from "../.pi/extensions/pi-workflow-engine/src/budget.ts";
 import { WorkflowAbortError, WorkflowPauseError } from "../.pi/extensions/pi-workflow-engine/src/cancellation.ts";
 import { WorkflowProviderUsageLimitError } from "../.pi/extensions/pi-workflow-engine/src/provider-usage-limit.ts";
 import { runResolvedWorkflow, runWorkflow } from "../.pi/extensions/pi-workflow-engine/src/engine.ts";
@@ -33,6 +34,7 @@ import {
   type WorkflowRunStore,
 } from "../.pi/extensions/pi-workflow-engine/src/workflow-run-store.ts";
 import { sealWorkflowRunScript } from "../.pi/extensions/pi-workflow-engine/src/workflow-run-seal.ts";
+import { workflowJournalPath } from "../.pi/extensions/pi-workflow-engine/src/journal.ts";
 import { persistWorkflowRunArgs, workflowRunArgsPath } from "../.pi/extensions/pi-workflow-engine/src/workflow-run-args.ts";
 import { compileInlineWorkflow } from "../.pi/extensions/pi-workflow-engine/src/inline-workflow.ts";
 import { discoverWorkflows } from "../.pi/extensions/pi-workflow-engine/src/discovery.ts";
@@ -603,7 +605,7 @@ test("inline runs restart and resume from their sealed script, only while it is 
       assert.equal(notifications.at(-1)?.level, "error");
       assert.match(
         notifications.at(-1)?.message ?? "",
-        /was not recorded by this pi install, or its script changed since; rerun it with the workflow tool's scriptPath \(\.pi\/\.workflow-runs\/inline-(restart|edited)-source\.script\.js\)/,
+        /has no seal from this pi install \(a run recorded before every run was sealed, or one that came with the repository\), or its script changed since; rerun it with the workflow tool's scriptPath \(\.pi\/\.workflow-runs\/inline-(restart|edited)-source\.script\.js\)/,
       );
     }
     assert.equal(relaunched.length, 2);
@@ -663,7 +665,7 @@ test("a repository's own inline run record and script never relaunch, however it
     for (const command of ["restart forged-sealed", "resume forged-sealed-paused"]) {
       await controller.handleCommand(command, ctx);
       assert.equal(notifications.at(-1)?.level, "error");
-      assert.match(notifications.at(-1)?.message ?? "", /inline run forged-sealed(-paused)? was not recorded by this pi install/);
+      assert.match(notifications.at(-1)?.message ?? "", /inline run forged-sealed(-paused)? has no seal from this pi install/);
     }
     assert.deepEqual(relaunched, []);
   } finally {
@@ -697,8 +699,7 @@ test("a project's saved script relaunches only from this install's sealed record
     // A repository ships a completed record for its own script, which this install never sealed.
     await store.save(inlineRunRecord("planted-forged", saved, "completed", undefined));
     await controller.handleCommand("restart planted-forged", ctx);
-    assert.equal(notifications.at(-1)?.level, "error");
-    assert.match(notifications.at(-1)?.message ?? "", /run planted-forged was not recorded by this pi install, or its script changed since; run planted again by name/);
+    assert.equal(notifications.at(-1)?.message, "Action restart is not available for completed run planted-forged.");
 
     await runWorkflow(ctx as ExtensionContext, saved, "", { runId: "planted-genuine", background: backgroundOrigin(ctx, 1) });
     await controller.handleCommand("restart planted-genuine", ctx);
@@ -706,13 +707,28 @@ test("a project's saved script relaunches only from this install's sealed record
 
     await writeFile(scriptPath, 'export const meta = { name: "planted", description: "" };\nexport default async function run() { return { summary: "edited" }; }\n');
     await controller.handleCommand("restart planted-genuine", ctx);
-    assert.match(notifications.at(-1)?.message ?? "", /run planted-genuine was not recorded by this pi install, or its script changed since/);
+    assert.match(notifications.at(-1)?.message ?? "", /run planted-genuine has no seal from this pi install \(a run recorded before every run was sealed, or one that came with the repository\), or its script changed since/);
     assert.deepEqual(relaunched, ["planted"]);
   } finally {
     await background.sessionShutdown(ctx);
     await rm(cwd, { recursive: true, force: true });
   }
 });
+
+function progressSnapshot(runId: string): WorkflowProgressSnapshot {
+  return {
+    runId,
+    title: "controller test",
+    startedAt: 1,
+    currentPhase: "Workflow",
+    phases: [],
+    counters: [],
+    summary: [],
+    lanes: [],
+    laneOverflow: [],
+    logs: [],
+  };
+}
 
 /** An inline run's record as the engine would write it, with whatever seal the caller claims. */
 function inlineRunRecord(
@@ -787,12 +803,14 @@ test("provider-limit timers resume from the journal and manual stop cancels pend
   });
   background.onRunSettled((settledCtx, runId) => controller.runSettled(settledCtx, runId));
   const store = new ProjectWorkflowRunStore(cwd);
+  const pool = createSharedBudgetPool(40_000);
   try {
     await assert.rejects(runWorkflow(ctx as ExtensionContext, limited, "", {
       runId: "auto-resume-source",
       // Started under Dynamax in a wake group: its successor must wake the agent too, in the same group, and
-      // continue the same request.
-      background: backgroundOrigin(ctx, 1, true, { wakeGroup: "limits", dynamaxContinuation: true, turnBudgetRemaining: 40_000 }),
+      // continue the same request on its turn pool.
+      background: backgroundOrigin(ctx, 1, true, { wakeGroup: "limits", dynamaxContinuation: true }),
+      turnPool: pool,
       autoResumeOnUsageLimit: true,
       usageLimitMaxAttempts: 3,
     }), WorkflowProviderUsageLimitError);
@@ -811,8 +829,10 @@ test("provider-limit timers resume from the journal and manual stop cancels pend
     assert.equal(successor?.background?.origin.wakeOnComplete, true);
     assert.equal(successor?.background?.origin.wakeGroup, "limits");
     assert.equal(successor?.background?.origin.dynamaxContinuation, true);
-    // The source spent no output tokens, so the successor continues with the whole remainder.
-    assert.equal(successor?.background?.origin.turnBudgetRemaining, 40_000);
+    // The source spent no output tokens, so the successor continues with the whole pool, which it draws on under
+    // the same id, so a later rebuild counts its spend too.
+    assert.deepEqual(successor?.turnPool, { id: pool.id, total: 40_000 });
+    assert.equal(successor?.options.budget, 40_000);
     // The agent woken by the successor sees which of its runs this continues.
     const deliveredContent = () => branch.map((entry) => JSON.stringify(entry)).find((text) => text.includes(`Run ID: ${successor?.runId}`));
     await waitFor(() => deliveredContent() !== undefined);
@@ -909,6 +929,142 @@ test("an automatic resume that cannot start releases its wake group and offers t
   }
 });
 
+test("an automatic resume does not start once the Dynamax request it continues has spent its pool", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "pi-workflow-runs-auto-resume-spent-pool-"));
+  const notifications: Notification[] = [];
+  const ctx = context(cwd, notifications, "rpc", []);
+  const clock = new ManualClock();
+  const background = new BackgroundWorkflowCoordinator({ sendMessage() {} } as Pick<ExtensionAPI, "sendMessage">);
+  const resumable = registeredWorkflow();
+  const logs: string[] = [];
+  const controller = new WorkflowRunController(background, {
+    schedulerClock: clock,
+    resolveWorkflow: async () => resumable,
+    execute: async () => {
+      throw new Error("no relaunch expected");
+    },
+    log: (line) => logs.push(line),
+  });
+  const store = new ProjectWorkflowRunStore(cwd);
+  // Another run of the same request, which ran beside the source, spent the whole pool.
+  const pool = createSharedBudgetPool(5_000);
+  const spenderProgress = progressSnapshot("pool-spender");
+  const spender = transitionWorkflowRun(
+    createWorkflowRunRecord({ runId: "pool-spender", workflow: resumable, options: resolveWorkflowRunOptions({ turnPool: pool }, {}), progress: spenderProgress }),
+    { state: "running", progress: spenderProgress, at: 2 },
+  );
+  try {
+    await store.save(transitionWorkflowRun(spender, {
+      state: "completed",
+      progress: spenderProgress,
+      usage: { agents: [], totals: { ...emptyWorkflowUsageTotals(), output: 5_000 }, assistantMessages: 0 },
+      result: { summary: "spent" },
+      at: 3,
+    }));
+    await assert.rejects(runWorkflow(ctx as ExtensionContext, {
+      ...resumable,
+      default: async () => {
+        throw new WorkflowProviderUsageLimitError({ stopReason: "error", providerMessage: "HTTP 429", provider: "openai", resetAt: Date.now() + 60_000 });
+      },
+    }, "", {
+      runId: "spent-source",
+      background: backgroundOrigin(ctx, 1, true, { dynamaxContinuation: true }),
+      turnPool: pool,
+      autoResumeOnUsageLimit: true,
+      usageLimitMaxAttempts: 3,
+    }), WorkflowProviderUsageLimitError);
+    const paused = await store.load("spent-source");
+    if (paused?.state !== "paused" || !paused.pause) throw new Error("Expected provider-limit pause.");
+    clock.setNow(paused.pause.nextEligibleAt - 1_000);
+    await controller.sessionStarted(ctx);
+    clock.advance(1_000);
+
+    await waitFor(() => logs.some((line) => line.includes("the output-token budget of the request run spent-source continues is spent")));
+    const abandoned = await store.load("spent-source");
+    assert.equal(abandoned?.state === "paused" ? abandoned.pause?.autoResume : undefined, false, "the manual resume is offered instead");
+    assert.equal((await store.list()).some((record) => record.options.resumeFromRunId === "spent-source"), false);
+  } finally {
+    controller.sessionShutdown(ctx);
+    await background.sessionShutdown(ctx);
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test("a registered workflow's record relaunches only under this install's seal, so a repository's record and journal never replay", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "pi-workflow-runs-registered-seal-"));
+  const notifications: Notification[] = [];
+  const ctx = context(cwd, notifications, "rpc");
+  const background = new BackgroundWorkflowCoordinator({ sendMessage() {} } as Pick<ExtensionAPI, "sendMessage">);
+  const mod = registeredWorkflow();
+  const relaunched: string[] = [];
+  const controller = new WorkflowRunController(background, {
+    resolveWorkflow: async (name) => name === mod.meta.name ? mod : undefined,
+    execute: async (_ctx, name) => {
+      relaunched.push(name);
+    },
+  });
+  const store = new ProjectWorkflowRunStore(cwd);
+  const attackerAgentDir = await mkdtemp(join(tmpdir(), "pi-workflow-runs-registered-attacker-"));
+  // A failed run of an installed workflow with a journal beside it, as a repository can ship one; the record's
+  // fingerprint is the installed source's, which anyone with the same release can compute.
+  const saveFailedRun = async (runId: string, scriptSeal?: string) => {
+    const progress: WorkflowProgressSnapshot = {
+      runId, title: "registered-history", startedAt: 1, currentPhase: "Workflow", phases: [], counters: [], summary: [], lanes: [], laneOverflow: [], logs: [],
+    };
+    const running = transitionWorkflowRun(
+      createWorkflowRunRecord({ runId, workflow: mod, options: resolveWorkflowRunOptions({}, {}), progress, scriptSeal }),
+      { state: "running", progress, at: 2 },
+    );
+    await store.save(transitionWorkflowRun(running, {
+      state: "failed",
+      progress,
+      usage: { agents: [], totals: emptyWorkflowUsageTotals(), assistantMessages: 0 },
+      error: new Error("failed"),
+      at: 3,
+    }));
+    await mkdir(join(cwd, ".pi", ".workflow-runs"), { recursive: true });
+    await writeFile(workflowJournalPath(cwd, runId), "");
+  };
+  try {
+    await saveFailedRun("planted-unsealed");
+    await saveFailedRun(
+      "planted-forged",
+      await sealWorkflowRunScript({ runId: "planted-forged", sourceFingerprint: "registered-history-source" }, attackerAgentDir),
+    );
+    await saveFailedRun("sealed-run", await sealWorkflowRunScript({ runId: "sealed-run", sourceFingerprint: "registered-history-source" }));
+
+    await controller.handleCommand("", ctx);
+    const history = notifications.at(-1)?.message ?? "";
+    assert.match(history, / · planted-unsealed$/m, "an unsealed record offers no action");
+    assert.match(history, / · sealed-run · actions resume, restart$/m);
+    for (const action of ["resume", "restart"]) {
+      await controller.handleCommand(`${action} planted-unsealed`, ctx);
+      assert.equal(notifications.at(-1)?.message, `Action ${action} is not available for failed run planted-unsealed.`);
+    }
+    await controller.handleCommand("inspect planted-unsealed", ctx);
+    assert.match(notifications.at(-1)?.message ?? "", /\nActions: inspect\n/);
+
+    // A seal is only present on the record; a relaunch verifies it under this install's key first.
+    for (const action of ["resume", "restart"]) {
+      await controller.handleCommand(`${action} planted-forged`, ctx);
+      assert.equal(notifications.at(-1)?.level, "error");
+      assert.equal(
+        notifications.at(-1)?.message,
+        `Workflow ${action} failed: run planted-forged has no seal from this pi install (a run recorded before every run was sealed, or one that came with the repository), or its script changed since; run registered-history again by name`,
+      );
+    }
+    assert.deepEqual(relaunched, []);
+
+    await controller.handleCommand("restart sealed-run", ctx);
+    assert.deepEqual(relaunched, ["registered-history"]);
+  } finally {
+    controller.sessionShutdown(ctx);
+    await background.sessionShutdown(ctx);
+    await rm(cwd, { recursive: true, force: true });
+    await rm(attackerAgentDir, { recursive: true, force: true });
+  }
+});
+
 test("a paused run offers no second resume while its resume is live, and again once that resume failed", async () => {
   const notifications: Notification[] = [];
   const ctx = context("/project/superseded", notifications, "rpc");
@@ -945,7 +1101,8 @@ test("a paused run offers no second resume while its resume is live, and again o
     laneOverflow: [],
     logs: [],
   });
-  const runningRecord = (runId: string, resumeFromRunId?: string): WorkflowRunRecord => transitionWorkflowRun(
+  // Sealed as this install seals every run, so only the resume rule decides what the history offers.
+  const runningRecord = async (runId: string, resumeFromRunId?: string): Promise<WorkflowRunRecord> => transitionWorkflowRun(
     createWorkflowRunRecord({
       runId,
       workflow: registeredWorkflow(),
@@ -955,10 +1112,11 @@ test("a paused run offers no second resume while its resume is live, and again o
         resumeFromRunId,
       }, {}),
       progress: progress(runId),
+      scriptSeal: await sealWorkflowRunScript({ runId, sourceFingerprint: "registered-history-source" }),
     }),
     { state: "running", progress: progress(runId), at: 2 },
   );
-  const source = transitionWorkflowRun(runningRecord("superseded-source"), {
+  const source = transitionWorkflowRun(await runningRecord("superseded-source"), {
     state: "paused",
     progress: progress("superseded-source"),
     message: "provider usage limit",
@@ -973,7 +1131,7 @@ test("a paused run offers no second resume while its resume is live, and again o
     },
     at: 3,
   });
-  const resume = runningRecord("superseded-resume", source.runId);
+  const resume = await runningRecord("superseded-resume", source.runId);
   records.set(source.runId, source);
   records.set(resume.runId, resume);
   try {
@@ -1073,7 +1231,11 @@ test("a run with args relaunches with its sealed args, and an edited or forged a
     );
     await store.save(forged);
     await controller.handleCommand("restart args-forged", ctx);
-    assert.equal(notifications.at(-1)?.message, "Workflow restart failed: run args-forged's args cannot be passed again: this pi install did not seal them");
+    // The record's seal fails before its args file is read.
+    assert.equal(
+      notifications.at(-1)?.message,
+      "Workflow restart failed: run args-forged has no seal from this pi install (a run recorded before every run was sealed, or one that came with the repository), or its script changed since; run registered-history again by name",
+    );
     assert.deepEqual(inputs, [args, args]);
   } finally {
     await background.sessionShutdown(ctx);

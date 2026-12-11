@@ -117,6 +117,26 @@ export function formatScriptLineExcerpt(source: string, location: ScriptErrorLoc
   return `at ${script} line ${location.line}: ${truncateText(text.trim(), MAX_EXCERPT_LENGTH)}`;
 }
 
+/** A string or template literal as an engine quotes it from source. */
+const QUOTED_LITERAL = /"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`(?:[^`\\]|\\.)*`/g;
+
+/**
+ * An engine message for an error in script code, without the script text it quotes, for the run record.
+ * JavaScriptCore (bun) quotes the offending literal of a SyntaxError (`Unexpected string literal "…"`) and the
+ * source expression of a TypeError (`(In 'agent("…")', 'agent' is undefined)`, `(evaluating 'a("…").b')`), and
+ * a literal there may be prompt text. Those literals go; the message's identifiers and punctuation stay, as does
+ * any message without those clauses, such as one the script threw itself.
+ */
+export function scrubScriptSourceQuotes(message: string): string {
+  return message
+    // `o.f is not a function. (In 'o.f("…")', 'o.f' is undefined)`: the sentence before it names the callee.
+    .replace(/\s*\(In '[\s\S]*', '[\s\S]*?' is [^)]*\)$/, "")
+    // `Unexpected string literal "…"`, `Unterminated regular expression literal '/…'`.
+    .replace(/\b(literal) (?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`(?:[^`\\]|\\.)*`)/g, "$1")
+    // Greedy, so a single-quoted literal inside the expression does not end it.
+    .replace(/\(evaluating '([\s\S]*)'\)/, (_clause, expression: string) => `(evaluating '${expression.replace(QUOTED_LITERAL, "<literal>")}')`);
+}
+
 /**
  * The line of `workflow`'s own script an error escaped from: the line it attached when it belongs to this
  * script, else this script's line that awaited the failing call (a nested child's own line names the child's

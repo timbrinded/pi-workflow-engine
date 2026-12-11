@@ -11,6 +11,7 @@ import {
 export interface CapturedTool {
   readonly name: string;
   readonly exposure?: string;
+  readonly executionMode?: string;
   readonly promptGuidelines?: readonly string[];
   readonly parameters: { readonly properties: Readonly<Record<string, unknown>> };
   readonly reachesTools?: (input: Record<string, unknown>) => "all" | readonly string[];

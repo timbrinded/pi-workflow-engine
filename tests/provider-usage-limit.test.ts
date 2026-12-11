@@ -7,7 +7,8 @@ import {
 import {
   createProviderUsageLimitPauseRecord,
   parseProviderResetHint,
-  providerUsageLimitFromMessages,
+  providerLimitFromMessages,
+  USAGE_WINDOW_MIN_RESET_MS,
   WorkflowProviderUsageLimitError,
 } from "../.pi/extensions/pi-workflow-engine/src/provider-usage-limit.ts";
 import { resolveWorkflowRunOptions } from "../.pi/extensions/pi-workflow-engine/src/options.ts";
@@ -25,24 +26,22 @@ function failed(errorMessage: string): unknown {
   };
 }
 
-test("provider usage limits require terminal failure metadata and an explicit background policy", () => {
-  assert.equal(providerUsageLimitFromMessages([{ role: "assistant", stopReason: "stop", errorMessage: "rate limit" }]), undefined);
-  assert.equal(providerUsageLimitFromMessages([
+test("provider limits require terminal failure metadata, and a provider error alone never pauses a run", () => {
+  assert.equal(providerLimitFromMessages([{ role: "assistant", stopReason: "stop", errorMessage: "rate limit" }]), undefined);
+  assert.equal(providerLimitFromMessages([
     failed("rate_limit_error: retry-after: 60"),
     { role: "assistant", stopReason: "stop" },
   ]), undefined);
 
+  // Only the run's usage-limit mode turns a window into a pause or a refusal; the provider error stays pi-ai's.
   const foreground = providerErrorFromMessages([failed("429 insufficient_quota")]);
   assert.ok(foreground instanceof WorkflowProviderError);
   assert.equal(foreground.retryable, false);
 
-  const background = providerErrorFromMessages(
-    [failed("rate_limit_error: x-ratelimit-reset-tokens: 6m0s")],
-    { pauseOnUsageLimit: true },
-  );
-  assert.ok(background instanceof WorkflowProviderUsageLimitError);
-  assert.equal(background.details.provider, "openai");
-  assert.equal(background.details.providerMessage, "rate_limit_error: x-ratelimit-reset-tokens: 6m0s");
+  const window = providerLimitFromMessages([failed("rate_limit_error: x-ratelimit-reset-tokens: 6m0s")], NOW);
+  assert.equal(window?.kind, "usage-window");
+  assert.equal(window?.details.provider, "openai");
+  assert.equal(window?.details.providerMessage, "rate_limit_error: x-ratelimit-reset-tokens: 6m0s");
 });
 
 test("provider reset hints parse OpenAI durations, Anthropic seconds, and RFC3339 timestamps", () => {
@@ -141,16 +140,51 @@ test("ordinary transport, billing, context, and unrelated numeric failures are n
     "failed while processing 429 records",
   ];
   for (const message of falsePositives) {
-    assert.equal(providerUsageLimitFromMessages([failed(message)], NOW), undefined, message);
+    assert.equal(providerLimitFromMessages([failed(message)], NOW), undefined, message);
   }
 
   for (const message of [
-    "HTTP 429 Too Many Requests",
     "ResourceExhausted: quota exceeded",
     "FreeUsageLimitError: weekly limit reached",
     "monthly usage limit reached",
     "You exceeded your current quota",
   ]) {
-    assert.ok(providerUsageLimitFromMessages([failed(message)], NOW) instanceof WorkflowProviderUsageLimitError, message);
+    assert.equal(providerLimitFromMessages([failed(message)], NOW)?.kind, "usage-window", message);
   }
+});
+
+test("a provider limit is a usage window when pi-ai would not retry it, it reads as a quota, or its reset is far off", () => {
+  const kind = (message: string) => providerLimitFromMessages([failed(message)], NOW)?.kind;
+
+  // Throttles: retryable rate limits that reset soon, or name no reset.
+  assert.equal(kind("HTTP 429 Too Many Requests"), "throttle");
+  assert.equal(kind("429 rate_limit_error retry-after: 30"), "throttle");
+  assert.equal(kind("ResourceExhausted: rate limit reached, try again in 4m59s"), "throttle");
+  assert.equal(kind("503 service unavailable"), undefined);
+
+  // Usage windows: non-retryable per pi-ai, quota wording, or a reset beyond the threshold.
+  assert.equal(kind("429 insufficient_quota"), "usage-window");
+  assert.equal(kind("rate limit: weekly usage limit reached"), "usage-window");
+  assert.equal(kind("429 rate_limit_error: x-ratelimit-reset-requests: 5m1s"), "usage-window");
+  assert.equal(
+    kind("429 rate_limit_error: anthropic-ratelimit-unified-reset: 2026-07-17T15:00:00Z"),
+    "usage-window",
+  );
+  assert.equal(USAGE_WINDOW_MIN_RESET_MS, 300_000);
+
+  const window = providerLimitFromMessages([failed("429 rate_limit_error: anthropic-ratelimit-unified-reset: 2026-07-17T15:00:00Z")], NOW);
+  assert.deepEqual(window?.details, {
+    stopReason: "error",
+    providerMessage: "429 rate_limit_error: anthropic-ratelimit-unified-reset: 2026-07-17T15:00:00Z",
+    provider: "openai",
+    model: "gpt-test",
+    api: "openai-responses",
+    resetHint: "2026-07-17T15:00:00Z",
+    resetAt: Date.parse("2026-07-17T15:00:00Z"),
+  });
+  // A throttle is no usage window, so it stays a retryable provider error in every run.
+  assert.equal(kind("HTTP 429 Too Many Requests; retry-after: 60"), "throttle");
+  const throttle = providerErrorFromMessages([failed("HTTP 429 Too Many Requests; retry-after: 60")]);
+  assert.ok(throttle instanceof WorkflowProviderError);
+  assert.equal(throttle.retryable, true);
 });
