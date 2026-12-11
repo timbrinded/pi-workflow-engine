@@ -12,7 +12,7 @@ import {
   WorkflowBudgetExceededError,
   type WorkflowBudget,
 } from "../.pi/extensions/pi-workflow-engine/src/budget.ts";
-import type { WorkflowJournal } from "../.pi/extensions/pi-workflow-engine/src/journal.ts";
+import { isVerifiedJournalIdentity, type WorkflowJournal } from "../.pi/extensions/pi-workflow-engine/src/journal.ts";
 import { WorktreeRegistry } from "../.pi/extensions/pi-workflow-engine/src/worktree.ts";
 import { resumeContextMismatchReason, type AgentResumeContext } from "../.pi/extensions/pi-workflow-engine/src/resume-context.ts";
 import {
@@ -242,11 +242,12 @@ test("isolated replay binds to prepared contents and same-tree commit identity",
   let stored: { readonly key: string; readonly result: unknown; readonly identity: AgentResumeContext } | undefined;
   const journal: WorkflowJournal = {
     lookup(key, identity) {
-      if (!stored || stored.key !== key) return { hit: false };
+      if (!stored || stored.key !== key || !isVerifiedJournalIdentity(identity)) return { hit: false };
       const mismatch = resumeContextMismatchReason(stored.identity, identity);
       return mismatch ? { hit: false, reason: mismatch } : { hit: true, value: stored.result };
     },
     async record(key, result, identity) {
+      assert.ok(isVerifiedJournalIdentity(identity), "an isolated call journals a verified entry");
       stored = { key, result, identity };
       return { ok: true };
     },

@@ -169,13 +169,23 @@ Give `isolation: "worktree"` only to agents that edit files. The agent runs in a
 - The `Time:` line ends with `concurrency N throttled this run` when a cap below the default kept agents waiting for a slot over a quarter of their time; drop the `concurrency` override next time unless a provider needs it. The `Usage:` line names the model mix (`models openai/gpt-5-mini ×12, ...`) and how many agents fell back to the host model because no `model`, `profile` or phase profile routed them.
 - An agent's code is an engine code such as `WORKFLOW_AGENT_TIMEOUT`, `WORKFLOW_STRUCTURED_OUTPUT_NONCOMPLIANCE`, `WORKFLOW_BUDGET_EXCEEDED` or `WORKFLOW_PROVIDER_ERROR`; `script` for a bug in the script; `stopped` when the run stopped or paused under it; else `error`.
 - Errors name the script's own line: `... at script line 12: ...` when it does not compile (a syntax or lint error), and `at script line 41: <that line>` when it throws.
-- A failed or degraded run ends with the exact next call, for example `workflow { scriptPath: ".pi/.workflow-runs/<runId>.script.js", resumeFromRunId: "<runId>", args: <the same args> }`, and how many completed calls will replay. Do what the `Next:` line asks first (fix the script, raise `maxAgents`, ask for a larger budget, or wait for a usage limit's time). Pass the same `args` again: no run keeps them.
-- The Record (`<runId>.run.json`) keeps each agent's status and error code, the Health counts, and the result or error. The Journal (`<runId>.jsonl`) holds only replayable calls (`resume: "read-only"` or isolated), so it does not explain a failure.
+- A failed or degraded run ends with the exact next call, for example `workflow { scriptPath: ".pi/.workflow-runs/<runId>.script.js", resumeFromRunId: "<runId>" }`. Do what the `Next:` line asks first (fix the script, raise `maxAgents`, ask for a larger budget, or wait for a usage limit's time). A resume that omits `args` reuses the args that run kept (the result says `args reused from run <runId>`); pass `args` only when the `Next:` line names them.
+- `Replayable: X of N completed agent calls journaled (Y more with resumeTrust)` says what a resume would replay (Y only when the run could fingerprint its workspace); the `Next:` call names `resumeFromRunId` only when that saves work, and `resumeTrust` only with a line asking for the user's consent. When X is 0 it lists the calls that had no resume policy: fix that in the next script (see Resume). A resumed run adds `Resume: R of T agent calls replayed; L ran live (<outcome> ×n)`, with a fix per outcome (`ambiguous` needs distinct `cacheKey` values).
+- The Record (`<runId>.run.json`) keeps each agent's status and error code, the Health counts, and the result or error. The Journal (`<runId>.jsonl`) holds only results a resume can replay, so it does not explain a failure.
 
 ## Resume
 
 - Every result names its run ID. Pass `resumeFromRunId: "<run id>"` to the tool to replay completed agent calls whose prompt, options, and execution identity still match; the rest run live.
-- Shared-workspace agents replay only with `resume: "read-only"` (use it for advisory agents); isolated agents replay by default. `resume: "off"` forces a live call. Give repeated identical calls a distinct `cacheKey`, such as `` `verify:${finding.id}` ``.
+- Isolated agents and tool-free agents (`tools: []`, no `toolHints` or `skills`) replay by default. Give synthesis, judge, and gap-analysis agents `tools: []`: they replay, and cost less. Give advisory agents whose inputs are Git-visible `resume: "read-only"`, but not one that reads ignored files, services, or the clock. `resume: "off"` forces a live call. Give repeated identical calls a distinct `cacheKey`, such as `` `verify:${finding.id}` ``.
+- Other shared agents are journaled unverified: they replay only with `resumeTrust: "unchanged-workspace"`, and only while the workspace is unchanged since that run ended (in a Git work tree without tracked symbolic links or submodules). Set it only when the user accepts reusing results the engine cannot verify. Without it, a synthesis built from their results usually reruns too, because its prompt changes.
+
+```js
+const reviews = (await api.parallel(files.map((file) => () =>
+  api.agent(`Review ${file} for defects.`, { label: `review:${file}`, phase: "Find", profile: "small", tools: ["read", "grep"], resume: "read-only", schema: Findings }),
+))).filter((review) => review !== null);
+return api.agent(`Merge these reviews into one report: ${JSON.stringify(reviews)}`, { label: "synthesize", profile: "medium", tools: [] });
+```
+
 - To iterate on an inline run, edit the persisted script its result names (`.pi/.workflow-runs/<runId>.script.js`) in place, then call the tool with `scriptPath` set to that file and `resumeFromRunId`. `scriptPath` implies `resumeEditedWorkflow`, so unchanged replayable calls are reused and edited or new ones run live. Edit that file, not a copy: it is excluded from the repository fingerprint, while editing any other copy in the repository, or a saved `.pi/workflows` script, changes repository state, so every shared `read-only` call reruns live.
 - After editing the script, `resumeEditedWorkflow: true` (with `resumeFromRunId`) reuses calls that did not change. Use it only when the user accepts that.
 

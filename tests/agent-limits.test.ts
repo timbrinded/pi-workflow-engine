@@ -6,8 +6,7 @@ import {
   WorkflowAgentTimeoutError,
 } from "../.pi/extensions/pi-workflow-engine/src/agent-limits.ts";
 import { WorkflowAbortError } from "../.pi/extensions/pi-workflow-engine/src/cancellation.ts";
-import type { WorkflowJournal } from "../.pi/extensions/pi-workflow-engine/src/journal.ts";
-import type { AgentResumeContext } from "../.pi/extensions/pi-workflow-engine/src/resume-context.ts";
+import type { JournalIdentity, WorkflowJournal } from "../.pi/extensions/pi-workflow-engine/src/journal.ts";
 import type { AgentRunnerSession, CreateAgentSession } from "../.pi/extensions/pi-workflow-engine/src/agent-runner.ts";
 import {
   DEFAULT_SESSION_MODEL,
@@ -142,7 +141,7 @@ test("host cancellation takes precedence over the per-agent timeout", async () =
 
 test("a replay hit consumes neither a live-agent admission nor provider work", async () => {
   let recorded:
-    | { readonly key: string; readonly result: unknown; readonly identity: AgentResumeContext }
+    | { readonly key: string; readonly result: unknown; readonly identity: JournalIdentity }
     | undefined;
   const recordingJournal: WorkflowJournal = {
     lookup: () => ({ hit: false }),

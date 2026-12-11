@@ -18,31 +18,46 @@ export function isWorkflowRunScriptSeal(value: unknown): value is string {
   return typeof value === "string" && HEX_256.test(value);
 }
 
-/** The seal a run record carries for its persisted inline script, creating this install's key on first use. */
+/**
+ * What a run's seal covers: the run and the source that ran and, for a run whose args were kept beside its
+ * record, their digest. A run without kept args seals the original input, so every seal made before args
+ * were kept still verifies.
+ */
+export interface WorkflowRunSealInput {
+  readonly runId: string;
+  readonly sourceFingerprint: string;
+  readonly argsDigest?: string;
+}
+
+/** Marks the seal input that covers args; a run id never holds `:`, so no args-less input reads as one. */
+const ARGS_SEAL_INPUT_VERSION = "v2";
+
+/** The seal a run record carries for what a relaunch runs again, creating this install's key on first use. */
 export async function sealWorkflowRunScript(
-  runId: string,
-  sourceFingerprint: string,
+  input: WorkflowRunSealInput,
   agentDir: string = getAgentDir(),
 ): Promise<string> {
   const path = join(agentDir, WORKFLOW_RUN_SEAL_KEY_FILE);
-  return runSeal((await readSealKey(path)) ?? (await createSealKey(agentDir, path)), runId, sourceFingerprint);
+  return runSeal((await readSealKey(path)) ?? (await createSealKey(agentDir, path)), input);
 }
 
-/** Whether this install sealed `sourceFingerprint` for `runId`. Never creates a key: without one, nothing was sealed here. */
+/** Whether this install sealed `input`. Never creates a key: without one, nothing was sealed here. */
 export async function verifyWorkflowRunScriptSeal(
-  runId: string,
-  sourceFingerprint: string,
+  input: WorkflowRunSealInput,
   seal: string,
   agentDir: string = getAgentDir(),
 ): Promise<boolean> {
   if (!isWorkflowRunScriptSeal(seal)) return false;
   const key = await readSealKey(join(agentDir, WORKFLOW_RUN_SEAL_KEY_FILE));
   if (key === undefined) return false;
-  return timingSafeEqual(Buffer.from(runSeal(key, runId, sourceFingerprint), "hex"), Buffer.from(seal, "hex"));
+  return timingSafeEqual(Buffer.from(runSeal(key, input), "hex"), Buffer.from(seal, "hex"));
 }
 
-function runSeal(key: Buffer, runId: string, sourceFingerprint: string): string {
-  return createHmac("sha256", key).update(`${runId}\0${sourceFingerprint}`).digest("hex");
+function runSeal(key: Buffer, { runId, sourceFingerprint, argsDigest }: WorkflowRunSealInput): string {
+  const sealed = argsDigest === undefined
+    ? `${runId}\0${sourceFingerprint}`
+    : `${ARGS_SEAL_INPUT_VERSION}:${runId}\0${sourceFingerprint}\0${argsDigest}`;
+  return createHmac("sha256", key).update(sealed).digest("hex");
 }
 
 async function readSealKey(path: string): Promise<Buffer | undefined> {

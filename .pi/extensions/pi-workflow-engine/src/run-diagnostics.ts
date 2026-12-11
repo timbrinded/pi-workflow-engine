@@ -1,10 +1,12 @@
 import { WorkflowAgentLimitError } from "./agent-limits.ts";
-import { AUTHORING_WARNING_FIXES, AUTHORING_WARNING_KINDS, type AuthoringWarningKind } from "./authoring-warnings.ts";
+import { AUTHORING_WARNING_FIXES, AUTHORING_WARNING_KINDS, labelPattern, type AuthoringWarningKind } from "./authoring-warnings.ts";
 import { WorkflowBudgetExceededError } from "./budget.ts";
 import { safeInstanceOf } from "./cancellation.ts";
 import type { FanOutCall, FanOutKind, FanOutReporter, SemaphoreStats } from "./concurrency.ts";
 import { agentErrorCode, workflowErrorCode } from "./error-codes.ts";
 import { percentile } from "./perf.ts";
+import { RESUME_OUTCOME_KEYS, resumeOutcomeKey, type ResumeCallOutcome, type ResumeOutcomeKey } from "./resume-accounting.ts";
+import type { ResumeTrustOutcome } from "./resume-trust.ts";
 import { unknownErrorMessage } from "./unknown-error.ts";
 
 /**
@@ -37,6 +39,8 @@ export const RUN_WARNING_KINDS = [
   "worktree_cleanup_failed",
   "record_write_failed",
   "script_persist_failed",
+  /** The run's args could not be kept beside its record, so neither a relaunch nor a resume can pass them again. */
+  "args_persist_failed",
   "seal_failed",
 ] as const;
 
@@ -66,11 +70,25 @@ export interface RunDiagnosticCounts {
   /** Completed agent calls whose result this run's journal holds, so a resume from it replays them. */
   readonly journaledCalls: number;
   /**
-   * Completed agent calls a resume would run again: no `resume: "read-only"` or isolation policy, or a result
-   * that could not be recorded.
+   * Completed agent calls a resume would run again by default: no resume policy (a shared agent that can observe
+   * the workspace), `resume: "off"`, or a result that could not be recorded.
    */
   readonly unjournaledCalls: number;
+  /**
+   * Of `unjournaledCalls`, those journaled unverified: a resume with `resumeTrust` replays them while the
+   * workspace is unchanged since this run ended. Only a run that kept its end-of-run workspace fingerprint counts
+   * them here; see `untrustableCalls`.
+   */
+  readonly unverifiedCalls: number;
+  /**
+   * Of `unjournaledCalls`, those journaled unverified that no resume can trust: the workspace could not be
+   * fingerprinted when the run ended (outside a Git work tree, or one with tracked symbolic links or submodules).
+   */
+  readonly untrustableCalls: number;
 }
+
+/** How a completed agent call reached the journal: verified, unverified, or not at all. */
+export type CompletedCallReplay = "journaled" | "unverified" | "unjournaled";
 
 /** 1-based position of a script error in the workflow's original source. */
 export interface ScriptErrorLocation {
@@ -130,6 +148,18 @@ export interface ScriptErrorExample extends ScriptErrorSite {
   readonly excerpt?: string;
 }
 
+/**
+ * Completed calls with no resume policy that could observe the workspace, which a resume replays only with
+ * `resumeTrust`. Labels may quote a prompt, so this is transcript only.
+ */
+export interface UnpoliciedCalls {
+  readonly calls: number;
+  /** Up to five distinct label patterns (`find:#`), in the order they completed. */
+  readonly labels: readonly string[];
+  /** More distinct label patterns completed than `labels` lists. */
+  readonly more: boolean;
+}
+
 export interface AgentTiming {
   readonly label: string;
   readonly durationMs: number;
@@ -164,6 +194,16 @@ export interface RunDiagnosticsSnapshot {
    * A record keeps it, so a delivery can quote the line from the run's sealed script.
    */
   readonly failureLine?: number;
+  /** What a run that asked for `resumeTrust` found at its start; absent when it did not ask. */
+  readonly resumeTrust?: ResumeTrustOutcome;
+  /** How a resumed run's agent calls used the journal it resumed, by outcome key; absent for a run that resumes none. */
+  readonly resume?: Readonly<Partial<Record<ResumeOutcomeKey, number>>>;
+  /** The first call and reason text behind each outcome key that has one, for transcript text only. */
+  readonly resumeExamples?: Readonly<Partial<Record<ResumeOutcomeKey, string>>>;
+  /** Transcript only; absent when every completed call had a resume policy or could observe nothing. */
+  readonly unpolicied?: UnpoliciedCalls;
+  /** Transcript only: why the end-of-run workspace fingerprint behind `untrustableCalls` could not be taken. */
+  readonly untrustableReason?: string;
   readonly timing: RunTimingSnapshot;
 }
 
@@ -171,6 +211,8 @@ export interface RunDiagnosticsOptions {
   readonly semaphore: { stats(): SemaphoreStats };
   /** Wall clock for run duration; defaults to `Date.now`. */
   readonly now?: () => number;
+  /** The run resumes another run's journal, so it accounts how each agent call used it. */
+  readonly resuming?: boolean;
 }
 
 /**
@@ -185,6 +227,7 @@ const MAX_SCRIPT_ERROR_EXAMPLES = 3;
 const MAX_SITE_INDEXES = 3;
 const MAX_SLOWEST_AGENTS = 3;
 const MAX_AUTHORING_EXAMPLES = 3;
+const MAX_UNPOLICIED_LABELS = 5;
 
 type MutableCounts = { -readonly [Key in keyof RunDiagnosticCounts]: RunDiagnosticCounts[Key] };
 
@@ -227,11 +270,20 @@ export class RunDiagnostics {
     subWorkflowFailures: 0,
     journaledCalls: 0,
     unjournaledCalls: 0,
+    unverifiedCalls: 0,
+    untrustableCalls: 0,
   };
   private readonly warnings = new Map<RunWarningKind, number>();
   private readonly authoring = new Map<AuthoringWarningKind, AuthoringTally>();
   private readonly scriptErrorExamples: KeptScriptError[] = [];
   private failureLine: number | undefined;
+  private resumeTrust: ResumeTrustOutcome | undefined;
+  private readonly resume = new Map<ResumeOutcomeKey, number>();
+  private readonly resumeExamples = new Map<ResumeOutcomeKey, string>();
+  private unpoliciedCalls = 0;
+  private readonly unpoliciedLabels: string[] = [];
+  private unpoliciedMore = false;
+  private untrustableReason: string | undefined;
   private readonly loggedOnce = new Set<string>();
   private slowestAgents: AgentTiming[] = [];
   private agentMs = 0;
@@ -370,9 +422,54 @@ export class RunDiagnostics {
   }
 
   /** Count a completed agent call by whether a resume from this run can replay it. */
-  recordCompletedCall(journaled: boolean): void {
-    if (journaled) this.counts.journaledCalls++;
-    else this.counts.unjournaledCalls++;
+  recordCompletedCall(replay: CompletedCallReplay): void {
+    if (replay === "journaled") {
+      this.counts.journaledCalls++;
+      return;
+    }
+    this.counts.unjournaledCalls++;
+    if (replay === "unverified") this.counts.unverifiedCalls++;
+  }
+
+  /** Whether the run journaled unverified calls, so its record keeps an end-of-run workspace fingerprint. */
+  hasUnverifiedCalls(): boolean {
+    return this.counts.unverifiedCalls > 0;
+  }
+
+  /**
+   * The end-of-run workspace fingerprint could not be taken, so no resume can trust this run's unverified calls:
+   * they move to `untrustableCalls`, and the transcript keeps the reason.
+   */
+  recordUntrustableCalls(reason: string): void {
+    this.counts.untrustableCalls += this.counts.unverifiedCalls;
+    this.counts.unverifiedCalls = 0;
+    this.untrustableReason = reason;
+  }
+
+  /** What the run's `resumeTrust` found at its start. */
+  recordResumeTrust(outcome: ResumeTrustOutcome): void {
+    this.resumeTrust = outcome;
+  }
+
+  /**
+   * Count how a resumed run's agent call used the journal it resumes, under its fixed outcome key; the first
+   * call and reason text of each key is kept for the transcript. A run that resumes nothing counts none.
+   */
+  recordResumeOutcome(label: string, outcome: ResumeCallOutcome): void {
+    if (this.options.resuming !== true) return;
+    const key = resumeOutcomeKey(outcome);
+    this.resume.set(key, (this.resume.get(key) ?? 0) + 1);
+    const reason = "reason" in outcome ? outcome.reason : undefined;
+    if (reason !== undefined && !this.resumeExamples.has(key)) this.resumeExamples.set(key, `${label}: ${reason}`);
+  }
+
+  /** Count a completed call that had no resume policy and could observe the workspace, keeping its label pattern. */
+  recordUnpoliciedCall(label: string): void {
+    this.unpoliciedCalls++;
+    const pattern = labelPattern(label);
+    if (this.unpoliciedLabels.includes(pattern)) return;
+    if (this.unpoliciedLabels.length < MAX_UNPOLICIED_LABELS) this.unpoliciedLabels.push(pattern);
+    else this.unpoliciedMore = true;
   }
 
   /** Time one agent held a concurrency slot. */
@@ -397,6 +494,14 @@ export class RunDiagnostics {
       authoring[kind] = tally.count;
       authoringExamples[kind] = [...tally.examples];
     }
+    const resume: Partial<Record<ResumeOutcomeKey, number>> = {};
+    const resumeExamples: Partial<Record<ResumeOutcomeKey, string>> = {};
+    for (const key of RESUME_OUTCOME_KEYS) {
+      const count = this.resume.get(key);
+      if (count !== undefined) resume[key] = count;
+      const example = this.resumeExamples.get(key);
+      if (example !== undefined) resumeExamples[key] = example;
+    }
     return {
       counts: { ...this.counts },
       warnings,
@@ -404,6 +509,13 @@ export class RunDiagnostics {
       authoringExamples,
       scriptErrors: this.scriptErrorExamples.map((example) => ({ ...example, indexes: [...example.indexes] })),
       ...(this.failureLine === undefined ? {} : { failureLine: this.failureLine }),
+      ...(this.resumeTrust === undefined ? {} : { resumeTrust: this.resumeTrust }),
+      ...(this.resume.size === 0 ? {} : { resume }),
+      ...(this.resumeExamples.size === 0 ? {} : { resumeExamples }),
+      ...(this.unpoliciedCalls === 0
+        ? {}
+        : { unpolicied: { calls: this.unpoliciedCalls, labels: [...this.unpoliciedLabels], more: this.unpoliciedMore } }),
+      ...(this.untrustableReason === undefined ? {} : { untrustableReason: this.untrustableReason }),
       timing: {
         wallMs: Math.max(0, this.now() - this.startedAt),
         agentMs: this.agentMs,

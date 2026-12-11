@@ -11,7 +11,7 @@ import {
   type WorkflowRunsListing,
 } from "../.pi/extensions/pi-workflow-engine/src/ui/workflow-runs-browser.ts";
 import { emptyWorkflowUsageTotals, type WorkflowUsageSnapshot } from "../.pi/extensions/pi-workflow-engine/src/usage.ts";
-import type { WorkflowRunActionContext } from "../.pi/extensions/pi-workflow-engine/src/workflow-run-history.ts";
+import { formatWorkflowRunDetails, type WorkflowRunActionContext } from "../.pi/extensions/pi-workflow-engine/src/workflow-run-history.ts";
 import { createWorkflowRunRecord, transitionWorkflowRun, type WorkflowRunRecord } from "../.pi/extensions/pi-workflow-engine/src/workflow-run-record.ts";
 import { createTestTheme, plain } from "./fixtures/theme.ts";
 
@@ -64,7 +64,27 @@ test("the details pane adds facts the row does not show and explains unavailable
   assert.match(paused, /Paused\s+provider usage limit · attempt 1\/3 · eligible in 3m · auto-resume on/);
 
   browser.handleInput(DOWN);
-  assert.match(render(browser, 112).join("\n"), /Restart\s+unavailable · its arguments were not retained/);
+  // A stopped run's resume and restart are both ruled out.
+  assert.match(render(browser, 112).join("\n"), /Relaunch\s+unavailable · its arguments were not retained/);
+});
+
+test("the details pane counts the journaled calls a resume would replay", () => {
+  const failed = record(FAILED_ID, "code-review", "failed", NOW - 300_000);
+  const counted: WorkflowRunRecord = {
+    ...failed,
+    health: { counts: { journaledCalls: 3, unjournaledCalls: 2, unverifiedCalls: 2 }, warnings: {} },
+  };
+  const tui = { requestRender() {}, terminal: { rows: 45, columns: 140 } } as Pick<TUI, "requestRender" | "terminal">;
+  const runs = { activeRunIds: new Set<string>(), resumedAs: new Map<string, string>() };
+  const browser = new WorkflowRunsBrowser({ records: [counted, failed], runs }, tui, createTestTheme(), () => {}, { now: () => NOW });
+
+  // Unverified calls replay only with resumeTrust, which a /workflow:runs resume never passes.
+  assert.match(render(browser, 112).join("\n"), /Replay\s+3 of 5 agent calls journaled/);
+  browser.handleInput(DOWN);
+  assert.doesNotMatch(render(browser, 112).join("\n"), /Replay\s/, "a record without counts does not guess");
+  // The text details outside the TUI say the same.
+  assert.match(formatWorkflowRunDetails(counted, runs, NOW), /^Replay: 3 of 5 agent calls journaled$/m);
+  assert.doesNotMatch(formatWorkflowRunDetails(failed, runs, NOW), /^Replay:/m);
 });
 
 test("an inline run is tagged in its row, and without a seal its relaunch is explained, not offered", () => {
@@ -123,6 +143,7 @@ test("footer hints follow the cursor run's available actions", () => {
   browser.handleInput(DOWN);
   assert.match(footer(browser), /enter inspect · s stop · q close/);
   browser.handleInput(DOWN);
+  assert.match(footer(browser), /enter inspect · r resume · R restart · q close/);
   browser.handleInput(DOWN);
   assert.match(footer(browser), /enter inspect · s stop · r resume · q close/);
   browser.handleInput(DOWN);
@@ -162,6 +183,20 @@ test("action keys are gated by availability, and stop takes a second press", () 
   withArgs.browser.handleInput("R");
   assert.equal(withArgs.choice(), undefined);
   assert.match(footer(withArgs.browser), /restart unavailable · its arguments were not retained/);
+  withArgs.browser.handleInput("r");
+  assert.equal(withArgs.choice(), undefined);
+  assert.match(footer(withArgs.browser), /resume unavailable · its arguments were not retained/);
+
+  const failed = createBrowser();
+  for (let index = 0; index < 2; index++) failed.browser.handleInput(DOWN);
+  failed.browser.handleInput("r");
+  assert.deepEqual(failed.choice(), { action: "resume", runId: FAILED_ID });
+
+  const failedSuperseded = createBrowser({ resumedAs: new Map([[FAILED_ID, PAUSED_ID]]) });
+  for (let index = 0; index < 2; index++) failedSuperseded.browser.handleInput(DOWN);
+  failedSuperseded.browser.handleInput("r");
+  assert.equal(failedSuperseded.choice(), undefined);
+  assert.match(footer(failedSuperseded.browser), /⚠ already resumed as aa27e53a/);
 
   const superseded = createBrowser({ resumedAs: new Map([[PAUSED_ID, FAILED_ID]]) });
   for (let index = 0; index < 3; index++) superseded.browser.handleInput(DOWN);

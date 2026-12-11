@@ -10,7 +10,7 @@ export const WORKFLOW_RUN_OUTCOME_TEXT_LIMIT = 16_000;
 export const WORKFLOW_RUN_ACTIONS = [
   { value: "inspect", description: "Show a retained workflow run" },
   { value: "stop", description: "Stop an active or paused workflow run" },
-  { value: "resume", description: "Resume a paused workflow run" },
+  { value: "resume", description: "Resume a paused, failed or stopped workflow run from its journal" },
   { value: "restart", description: "Restart a terminal workflow run" },
 ] as const;
 
@@ -66,31 +66,68 @@ export function supersedingRuns(records: readonly WorkflowRunRecord[]): Readonly
   return resumedAs;
 }
 
+/**
+ * A paused run resumes; a failed or stopped one resumes from its journal too, or restarts fresh, like a completed
+ * one. A run already resumed by a live or completed run offers no second resume.
+ */
 export function availableWorkflowRunActions(
   record: WorkflowRunRecord,
   runs: WorkflowRunActionContext,
 ): readonly WorkflowRunLifecycleAction[] {
   const actions: WorkflowRunLifecycleAction[] = ["inspect"];
   if ((record.state === "queued" || record.state === "running") && runs.activeRunIds.has(record.runId)) actions.push("stop");
-  if (record.state === "paused") {
-    actions.push("stop");
-    if (!runs.resumedAs.has(record.runId) && canRelaunchWorkflowRun(record)) actions.push("resume");
-  }
+  if (record.state === "paused") actions.push("stop");
+  const relaunchable = canRelaunchWorkflowRun(record);
   if (
-    (record.state === "completed" || record.state === "failed" || record.state === "stopped")
-    && canRelaunchWorkflowRun(record)
+    (record.state === "paused" || record.state === "failed" || record.state === "stopped")
+    && !runs.resumedAs.has(record.runId)
+    && relaunchable
   ) {
+    actions.push("resume");
+  }
+  if ((record.state === "completed" || record.state === "failed" || record.state === "stopped") && relaunchable) {
     actions.push("restart");
   }
   return actions;
 }
 
 /**
- * A relaunch passes no input: neither args, which no record keeps, nor the results of the runs it chained from,
- * which a relaunch would have to take on the record's word. Such a run resumes through the workflow tool.
+ * `3 of 5 agent calls journaled`: the completed calls a `/workflow:runs` resume replays, which never trusts the
+ * unverified ones. Undefined when the run completed no agent call, or its record predates the counts.
+ */
+export function formatJournaledCalls(record: WorkflowRunRecord): string | undefined {
+  const journaled = record.health?.counts.journaledCalls;
+  const unjournaled = record.health?.counts.unjournaledCalls;
+  if (journaled === undefined || unjournaled === undefined || journaled + unjournaled === 0) return undefined;
+  return `${journaled} of ${journaled + unjournaled} agent calls journaled`;
+}
+
+/**
+ * A relaunch passes the run's args only from the file its seal covers, and never the results of the runs it
+ * chained from, which a relaunch would have to take on the record's word. Such a run resumes through the
+ * workflow tool.
  */
 export function canRelaunchWorkflowRun(record: WorkflowRunRecord): boolean {
-  return hasRelaunchableWorkflowSource(record) && record.options.argumentsPresent === false && !isChainedWorkflowRun(record);
+  return workflowRunRelaunchBlocker(record) === undefined;
+}
+
+/**
+ * Why `/workflow:runs` cannot relaunch a run, judged from its record alone; undefined when it can. A relaunch
+ * still verifies the seal, the script and the args file before running anything.
+ */
+export function workflowRunRelaunchBlocker(record: WorkflowRunRecord): string | undefined {
+  if (!hasRelaunchableWorkflowSource(record)) {
+    if (!isInlineWorkflowRun(record)) return "the workflow source cannot be verified";
+    if (record.scriptFile === undefined) return "its inline script was not retained";
+    return "its inline script has no seal from this pi install";
+  }
+  if (record.options.argumentsPresent !== false && !retainsSealedArgs(record)) return "its arguments were not retained";
+  return isChainedWorkflowRun(record) ? "a relaunch does not pass the results it chained from" : undefined;
+}
+
+/** The record names args kept beside it under its seal; reading them verifies both before they are used. */
+export function retainsSealedArgs(record: WorkflowRunRecord): boolean {
+  return record.argsDigest !== undefined && record.scriptSeal !== undefined;
 }
 
 /** A run that read earlier runs' results through `inputFromRun`. */
@@ -167,6 +204,8 @@ export function formatWorkflowRunDetails(
   if (isChainedWorkflowRun(record)) lines.push(`Chained from: ${record.chainedFrom?.join(", ")}`);
   if (usage) lines.push(usage);
   if (record.options.resumeEditedWorkflow) lines.push("Edited-workflow resume: enabled");
+  const journaled = formatJournaledCalls(record);
+  if (journaled) lines.push(`Replay: ${journaled}`);
   const cachedAgents = record.progress.counters.find((counter) => counter.key === "resume.cached")?.value ?? 0;
   const liveAgents = record.progress.counters.find((counter) => counter.key === "resume.live")?.value ?? 0;
   if (cachedAgents > 0 || liveAgents > 0) lines.push(`Resume calls: ${cachedAgents} cached, ${liveAgents} live`);

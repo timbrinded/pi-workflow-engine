@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { writeFileSync } from "node:fs";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "bun:test";
@@ -9,6 +10,7 @@ import {
   runWorkflow,
   runWorkflowWithContext,
   type WorkflowContextOptions,
+  type WorkflowEngineDependencies,
   type WorkflowProgress,
 } from "../.pi/extensions/pi-workflow-engine/src/engine.ts";
 import type { AgentProgress, CreateAgentSession } from "../.pi/extensions/pi-workflow-engine/src/agent-runner.ts";
@@ -18,7 +20,10 @@ import {
   loadJournalEntries,
   workflowJournalPath,
 } from "../.pi/extensions/pi-workflow-engine/src/journal.ts";
-import { workflowRunRecordPath } from "../.pi/extensions/pi-workflow-engine/src/workflow-run-store.ts";
+import { ProjectWorkflowRunStore, workflowRunRecordPath } from "../.pi/extensions/pi-workflow-engine/src/workflow-run-store.ts";
+import { hostWorkflowModelProfiles } from "../.pi/extensions/pi-workflow-engine/src/model-profiles.ts";
+import type { RunDiagnosticsSnapshot } from "../.pi/extensions/pi-workflow-engine/src/run-diagnostics.ts";
+import { formatRecoveryHint, formatRunHealth } from "../.pi/extensions/pi-workflow-engine/src/run-health.ts";
 import type {
   LoadedWorkflow,
   WorkflowModule,
@@ -26,6 +31,7 @@ import type {
   WorkflowRef,
   WorkflowRunInput,
   WorkflowRunMetadata,
+  WorkflowRunOptions,
 } from "../.pi/extensions/pi-workflow-engine/src/types.ts";
 import { compileInlineWorkflow } from "../.pi/extensions/pi-workflow-engine/src/inline-workflow.ts";
 import { captureRepositoryResumeContext } from "../.pi/extensions/pi-workflow-engine/src/resume-context.ts";
@@ -119,6 +125,30 @@ function createLiveTextSession(onPrompt: (prompt: string) => void): CreateAgentS
         getToolDefinition(name) {
           return name === TEST_TOOL.name ? TEST_TOOL_DEFINITION : undefined;
         },
+      }),
+    };
+  };
+}
+
+/** A session with no tools at all, as `tools: []` gives a text agent. */
+function createToolFreeTextSession(onPrompt: (prompt: string) => void): CreateAgentSession {
+  return async () => {
+    let messages: AssistantMessage[] = [];
+    let lastText: string | undefined;
+    return {
+      session: createAgentRunnerSession({
+        get messages() {
+          return messages;
+        },
+        systemPrompt: TEST_SYSTEM_PROMPT,
+        model: TEST_MODEL,
+        thinkingLevel: "low",
+        async prompt(prompt) {
+          onPrompt(prompt);
+          lastText = `live:${prompt}`;
+          messages = [assistantTextMessage(lastText)];
+        },
+        getLastAssistantText: () => lastText,
       }),
     };
   };
@@ -238,6 +268,29 @@ async function runWithJournal(input: {
   return result;
 }
 
+/** Run a workflow through the engine, as the workflow tool does, keeping its live prompts, diagnostics and record. */
+async function runEngine(input: {
+  readonly cwd: string;
+  readonly mod: LoadedWorkflow;
+  readonly runId: string;
+  readonly live: string[];
+  readonly createSession: CreateAgentSession;
+  readonly options?: WorkflowRunOptions;
+}) {
+  let diagnostics: RunDiagnosticsSnapshot | undefined;
+  input.live.length = 0;
+  await runWorkflow(fakeContext(input.cwd), input.mod, "", {
+    ...input.options,
+    runId: input.runId,
+    onDiagnosticsSnapshot(snapshot) {
+      diagnostics = snapshot;
+    },
+  }, { createSession: input.createSession, modelProfiles: hostWorkflowModelProfiles(undefined) });
+  const record = await new ProjectWorkflowRunStore(input.cwd).load(input.runId);
+  if (!record) throw new Error(`expected a record for ${input.runId}`);
+  return { live: [...input.live], diagnostics, record };
+}
+
 function fakeContext(cwd: string, signal?: AbortSignal): ExtensionContext {
   return {
     hasUI: false,
@@ -279,6 +332,236 @@ test("resume with the same workflow replays all completed agent results from jou
   assert.deepEqual(resumedResult, ["live:first", "live:second"]);
   assert.deepEqual(livePrompts, []);
   assert.equal((await loadJournalEntries(workflowJournalPath(cwd, "second-run"))).length, 2);
+});
+
+test("a tool-free agent replays on resume without a resume policy, and resume: off still runs live", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "pi-workflow-resume-tool-free-"));
+  const livePrompts: string[] = [];
+  const mod = workflowModule("tool-free", async (api) => [
+    await api.agent("synthesize", { tools: [] }),
+    await api.agent("judge", { tools: [], resume: "off" }),
+  ]);
+  const run = (writeRunId: string, resumeFrom?: string) =>
+    runWithJournal({ cwd, mod, resumeFrom, writeRunId, createSession: createToolFreeTextSession((prompt) => livePrompts.push(prompt)) });
+  try {
+    await run("first-run");
+    assert.deepEqual(livePrompts, ["synthesize", "judge"]);
+    const entries = await loadJournalEntries(workflowJournalPath(cwd, "first-run"));
+    assert.equal(entries.length, 1, "only the agent without resume: off is journaled");
+    assert.equal("replay" in entries[0]!, false, "and its entry is verified");
+
+    livePrompts.length = 0;
+    assert.deepEqual(await run("second-run", "first-run"), ["live:synthesize", "live:judge"]);
+    assert.deepEqual(livePrompts, ["judge"]);
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test("a resumed run accounts how each call used the resumed journal, and its record keeps only the fixed keys", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "pi-workflow-resume-accounting-"));
+  const livePrompts: string[] = [];
+  const mod = workflowModule("accounting", async (api) => [
+    await api.agent("synthesize", { label: "synth", tools: [] }),
+    // Two identical calls journal two matching entries, which a resume cannot tell apart.
+    await api.agent("judge", { label: "judge:1", tools: [] }),
+    await api.agent("judge", { label: "judge:2", tools: [] }),
+    await api.agent("opted out", { label: "off", tools: [], resume: "off" }),
+    await api.agent(`new ${String(api.args)}`, { label: "fresh", tools: [] }),
+  ]);
+  const store = new ProjectWorkflowRunStore(cwd);
+  const dependencies: WorkflowEngineDependencies = {
+    createSession: createToolFreeTextSession((prompt) => livePrompts.push(prompt)),
+    modelProfiles: hostWorkflowModelProfiles(undefined),
+  };
+  try {
+    await runWorkflow(fakeContext(cwd), mod, "first", { runId: "first-run" }, dependencies);
+    livePrompts.length = 0;
+    let diagnostics: RunDiagnosticsSnapshot | undefined;
+    await runWorkflow(fakeContext(cwd), mod, "second", {
+      runId: "second-run",
+      resumeFromRunId: "first-run",
+      onDiagnosticsSnapshot(snapshot) {
+        diagnostics = snapshot;
+      },
+    }, dependencies);
+
+    assert.deepEqual(livePrompts, ["judge", "judge", "opted out", "new second"]);
+    const expected = { replayed: 1, "live-no-entry": 1, ambiguous: 2, "disabled:policy-off": 1 };
+    assert.deepEqual(diagnostics?.resume, expected);
+    assert.equal(diagnostics?.resumeExamples?.ambiguous, "judge:1: multiple cached entries match this agent call");
+    const record = await store.load("second-run");
+    assert.deepEqual(record?.health?.resume, expected);
+    // Reason text stays in the transcript.
+    assert.doesNotMatch(await readFile(workflowRunRecordPath(cwd, "second-run"), "utf8"), /multiple cached entries/);
+    if (!record) throw new Error("expected the resumed run's record");
+    assert.ok(formatRunHealth(record.progress, record.health, { audience: "record" }).includes(
+      "Resume: 1 of 5 agent calls replayed; 4 ran live (live-no-entry ×1, ambiguous ×2, disabled:policy-off ×1)",
+    ));
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test("an unverified result replays only on a trusted resume of an unchanged workspace", async () => {
+  const cwd = await createGitRepo();
+  const livePrompts: string[] = [];
+  const mod = workflowModule("trusted-resume", async (api) => api.agent("inspect the repository"));
+  const dependencies: WorkflowEngineDependencies = {
+    createSession: createLiveTextSession((prompt) => livePrompts.push(prompt)),
+    modelProfiles: hostWorkflowModelProfiles(undefined),
+  };
+  const store = new ProjectWorkflowRunStore(cwd);
+  const run = async (runId: string, options: WorkflowRunOptions = {}) => {
+    let diagnostics: RunDiagnosticsSnapshot | undefined;
+    livePrompts.length = 0;
+    await runWorkflow(fakeContext(cwd), mod, "", {
+      ...options,
+      runId,
+      onDiagnosticsSnapshot(snapshot) {
+        diagnostics = snapshot;
+      },
+    }, dependencies);
+    return { live: [...livePrompts], diagnostics, record: await store.load(runId) };
+  };
+  try {
+    const first = await run("first-run");
+    assert.deepEqual(first.live, ["inspect the repository"]);
+    const entries = await loadJournalEntries(workflowJournalPath(cwd, "first-run"));
+    assert.deepEqual(entries.map((entry) => ("replay" in entry ? entry.replay : undefined)), ["unverified"]);
+    assert.equal(first.record?.health?.counts.unverifiedCalls, 1);
+    assert.match(first.record?.workspaceFingerprintAtEnd ?? "", /^[0-9a-f]{64}$/);
+
+    assert.equal(first.diagnostics?.resume, undefined, "a run that resumes nothing accounts nothing");
+
+    const untrusted = await run("untrusted-run", { resumeFromRunId: "first-run" });
+    assert.deepEqual(untrusted.live, ["inspect the repository"], "a default resume ignores unverified entries");
+    assert.equal(untrusted.diagnostics?.resumeTrust, undefined);
+    // The host is told that resumeTrust would have replayed it.
+    assert.deepEqual(untrusted.record?.health?.resume, { "unverified-skipped": 1 });
+
+    const trusted = await run("trusted-run", { resumeFromRunId: "first-run", resumeTrust: "unchanged-workspace" });
+    assert.deepEqual(trusted.live, []);
+    assert.equal(trusted.diagnostics?.resumeTrust, "applied");
+    assert.deepEqual(trusted.record?.health?.resume, { replayed: 1 });
+    assert.equal(trusted.record?.health?.resumeTrust, "applied");
+    assert.equal(trusted.record?.workspaceFingerprintAtEnd, first.record?.workspaceFingerprintAtEnd, "the replayed entry is journaled again for the next resume");
+
+    await writeFile(join(cwd, "tracked.txt"), "changed\n", "utf8");
+    const changed = await run("changed-run", { resumeFromRunId: "trusted-run", resumeTrust: "unchanged-workspace" });
+    assert.deepEqual(changed.live, ["inspect the repository"]);
+    assert.equal(changed.record?.health?.resumeTrust, "workspace-changed");
+    assert.ok(changed.record);
+    assert.ok(
+      formatRunHealth(changed.record.progress, changed.record.health, { audience: "record" }).includes(
+        "Resume trust not applied: the workspace changed since the resumed run ended, so its unverified calls run live.",
+      ),
+    );
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test("read-only calls with no verified replay are journaled unverified, and a trusted resume replays them", async () => {
+  const cwd = await createGitRepo();
+  const live: string[] = [];
+  let mutate = true;
+  const createSession = createLiveTextSession((prompt) => {
+    live.push(prompt);
+    // The first run's agent writes while it runs, so its read-only check cannot hold.
+    if (mutate && prompt === "inspect") writeFileSync(join(cwd, "tracked.txt"), "mutated\n", "utf8");
+  });
+  const mod = workflowModule("read-only-unverified", async (api) => [
+    await api.agent("inspect", { label: "inspect", resume: "read-only" }),
+    // A declared input outside the repository cannot be captured, so this call has no verified contract at all.
+    await api.agent("outside", { label: "outside", resume: "read-only", resumeInputs: ["../outside"] }),
+  ]);
+  const run = (runId: string, options?: WorkflowRunOptions) => runEngine({ cwd, mod, runId, live, createSession, options });
+  try {
+    const first = await run("first-run");
+    assert.deepEqual(first.live, ["inspect", "outside"]);
+    const entries = await loadJournalEntries(workflowJournalPath(cwd, "first-run"));
+    assert.deepEqual(entries.map((entry) => ("replay" in entry ? entry.replay : undefined)), ["unverified", "unverified"]);
+    assert.equal(first.record.health?.counts.unverifiedCalls, 2);
+    assert.match(first.record.workspaceFingerprintAtEnd ?? "", /^[0-9a-f]{64}$/);
+
+    mutate = false;
+    const untrusted = await run("untrusted-run", { resumeFromRunId: "first-run" });
+    assert.deepEqual(untrusted.live, ["inspect", "outside"]);
+    assert.deepEqual(untrusted.record.health?.resume, { "unverified-skipped": 2 });
+
+    const trusted = await run("trusted-run", { resumeFromRunId: "first-run", resumeTrust: "unchanged-workspace" });
+    assert.deepEqual(trusted.live, []);
+    assert.equal(trusted.record.health?.resumeTrust, "applied");
+    assert.deepEqual(trusted.record.health?.resume, { replayed: 2 });
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test("a run that cannot fingerprint its workspace offers no resumeTrust for its unverified calls, and says why", async () => {
+  const nonGit = await mkdtemp(join(tmpdir(), "pi-workflow-resume-non-git-"));
+  const linked = await createGitRepo();
+  await symlink("tracked.txt", join(linked, "link.txt"));
+  runGit(linked, ["add", "."]);
+  gitCommit(linked, "link");
+  const live: string[] = [];
+  const createSession = createLiveTextSession((prompt) => live.push(prompt));
+  const mod = workflowModule("untrustable", async (api) => api.agent("inspect the repository", { label: "inspect" }));
+  try {
+    for (const [cwd, reason] of [[nonGit, "not a Git work tree"], [linked, "repository replay does not support tracked symbolic links: link.txt"]] as const) {
+      const run = (runId: string, options?: WorkflowRunOptions) => runEngine({ cwd, mod, runId, live, createSession, options });
+      const first = await run("first-run");
+      assert.equal(first.record.workspaceFingerprintAtEnd, undefined);
+      assert.deepEqual(first.record.health?.counts, { ...first.record.health?.counts, unjournaledCalls: 1, unverifiedCalls: 0, untrustableCalls: 1 });
+      assert.deepEqual(formatRunHealth(first.record.progress, first.diagnostics, { audience: "transcript" }).slice(1, 3), [
+        "Replayable: 0 of 1 completed agent calls journaled",
+        `- resumeTrust cannot replay 1 unverified call: the workspace could not be fingerprinted when the run ended (${reason})`,
+      ]);
+      const target = { runId: "first-run", name: "untrustable", inline: false, scriptPersisted: false, argumentsPresent: false };
+      assert.deepEqual(formatRecoveryHint(target, first.record.health?.counts), [
+        'Next: call workflow { name: "untrustable" } to run it again; a resume would replay nothing.',
+      ]);
+
+      // A resume that asks for trust anyway is told why it did not apply, not to set it again.
+      const trusted = await run("trusted-run", { resumeFromRunId: "first-run", resumeTrust: "unchanged-workspace" });
+      assert.deepEqual(trusted.live, ["inspect the repository"]);
+      assert.equal(trusted.record.health?.resumeTrust, "no-fingerprint");
+      assert.deepEqual(formatRunHealth(trusted.record.progress, trusted.record.health, { audience: "record" }).slice(3, 6), [
+        "Resume: 0 of 1 agent calls replayed; 1 ran live (unverified-skipped ×1)",
+        "- unverified-skipped ×1: resumeTrust was requested but not applied; the Resume trust line says why",
+        "Resume trust not applied: the resumed run kept no end-of-run workspace fingerprint, so no unverified call replays.",
+      ]);
+    }
+  } finally {
+    await rm(nonGit, { recursive: true, force: true });
+    await rm(linked, { recursive: true, force: true });
+  }
+});
+
+test("an untrusted resume names an edited source that unverified calls would also need allowed, and ambiguous entries", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "pi-workflow-resume-edited-unverified-"));
+  const live: string[] = [];
+  const createSession = createLiveTextSession((prompt) => live.push(prompt));
+  const calls = async (api: Parameters<WorkflowModule["default"]>[0]) => [
+    await api.agent("inspect", { label: "inspect" }),
+    await api.agent("repeat", { label: "repeat:1" }),
+    await api.agent("repeat", { label: "repeat:2" }),
+  ];
+  const mod = workflowModule("edited-unverified", calls);
+  const edited = workflowModule("edited-unverified", async (api) => ({ edited: await calls(api) }));
+  try {
+    await runEngine({ cwd, mod, runId: "first-run", live, createSession });
+    const resumed = await runEngine({ cwd, mod: edited, runId: "edited-run", live, createSession, options: { resumeFromRunId: "first-run" } });
+    assert.deepEqual(resumed.live, ["inspect", "repeat", "repeat"]);
+    assert.deepEqual(resumed.diagnostics?.resume, { ambiguous: 2, "unverified-skipped": 1 });
+    assert.deepEqual(resumed.diagnostics?.resumeExamples, {
+      ambiguous: "repeat:1: multiple cached entries match this agent call",
+      "unverified-skipped": "inspect: workflow source changed, so resumeEditedWorkflow: true is needed as well",
+    });
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
 });
 
 test("a resume given the same earlier run results replays the calls built from them, and different values run live", async () => {

@@ -190,6 +190,8 @@ function diagnostics(): RunDiagnosticsSnapshot {
       subWorkflowFailures: 0,
       journaledCalls: 0,
       unjournaledCalls: 1,
+      unverifiedCalls: 0,
+      untrustableCalls: 0,
     },
     warnings: { turn_retry: 2 },
     authoring: {},
@@ -408,6 +410,54 @@ test("a chained run whose inputs reached another session names no resume call th
   }
 });
 
+test("status shows what a retained run would replay and how its resume went, and list says what its resume needs", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "pi-workflow-runs-resume-accounting-"));
+  const store = new ProjectWorkflowRunStore(cwd);
+  const usage = { agents: [], totals: emptyWorkflowUsageTotals(), assistantMessages: 0 };
+  const rows = snapshot({
+    runId: "trusted-only",
+    phases: [{
+      title: "Find",
+      agents: [
+        { id: 1, label: "find:1", status: "done", toolUses: 0 },
+        { id: 2, label: "find:2", status: "done", toolUses: 0 },
+        { id: 3, label: "find:3", status: "done", toolUses: 0 },
+        { id: 4, label: "synth", status: "failed", toolUses: 0, errorCode: "WORKFLOW_AGENT_TIMEOUT" },
+      ],
+    }],
+  });
+  try {
+    const queued = createWorkflowRunRecord({
+      runId: "trusted-only",
+      workflow: registeredWorkflow("advisory"),
+      options: resolveWorkflowRunOptions({ resumeFromRunId: "earlier-run" }),
+      progress: rows,
+      argumentsPresent: false,
+    });
+    const running = transitionWorkflowRun(queued, { state: "running", progress: rows, at: NOW });
+    await store.save(transitionWorkflowRun(running, {
+      state: "failed",
+      progress: rows,
+      usage,
+      error: new Error("synth timed out"),
+      health: {
+        counts: { journaledCalls: 0, unjournaledCalls: 3, unverifiedCalls: 3 },
+        warnings: {},
+        resume: { replayed: 1, "unverified-skipped": 2 },
+      },
+      at: NOW + 10,
+    }));
+
+    const status = toolText(await callRunsTool({ action: "status", runId: "trusted-only" }, [], { store }));
+    assert.match(status, /\nReplayable: 0 of 3 completed agent calls journaled \(3 more with resumeTrust\)\nResume: 1 of 3 agent calls replayed; 2 ran live \(unverified-skipped ×2\)\n- unverified-skipped ×2: /);
+    // Only its unverified calls would replay, so the call resumes with resumeTrust, which the user must accept.
+    assert.match(status, /\nNext: call workflow \{ name: "advisory", resumeFromRunId: "trusted-only", resumeTrust: "unchanged-workspace" \} to resume this run\.\nSet resumeTrust only if the user accepts/);
+    assert.match(toolText(await callRunsTool({ action: "list" }, [], { store })), / · resumable yes, with resumeTrust$/m);
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
 test("list names this session's live runs, then the project's five newest retained runs with whether they can resume", async () => {
   const cwd = await mkdtemp(join(tmpdir(), "pi-workflow-runs-list-"));
   const store = new ProjectWorkflowRunStore(cwd);
@@ -606,7 +656,9 @@ test("a retained run's status reads its record: counts and codes, outcome, files
     assert.match(text, new RegExp(`^Run ${failed.runId}: runs-failing \\(inline\\)\\nState: failed · phase Doomed · \\S+\\nHealth: no agents ran · 1 script error\\n`));
     assert.match(text, /\nOutcome: Workflow failed: runs probe exploded\n/);
     assert.match(text, new RegExp(`\\nScript: \\.pi/\\.workflow-runs/${failed.runId}\\.script\\.js\\n`));
-    assert.match(text, new RegExp(`\\nNext: fix the script errors in \\.pi/\\.workflow-runs/${failed.runId}\\.script\\.js .*resumeFromRunId: "${failed.runId}"`));
+    // It failed before any agent call completed, so the call runs the fixed script again rather than resuming.
+    assert.match(text, new RegExp(`\\nNext: fix the script errors in \\.pi/\\.workflow-runs/${failed.runId}\\.script\\.js .* to run it again; a resume would replay nothing\\.`));
+    assert.match(toolText(await runs({ action: "list" })), new RegExp(`- ${failed.runId} .* · resumable no \\(nothing journaled\\)$`, "m"));
 
     // A record still marked running that no run in this session owns says so instead of posing as live.
     const queued = createWorkflowRunRecord({

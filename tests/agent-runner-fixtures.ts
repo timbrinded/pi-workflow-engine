@@ -166,6 +166,7 @@ export function createRunContext(input: {
   readonly semaphore?: Semaphore;
   readonly perf?: PerfSink;
   readonly resumeEditedWorkflow?: boolean;
+  readonly replayUnverified?: boolean;
   readonly budget?: WorkflowBudget;
   readonly usage?: ReturnType<typeof createWorkflowUsageRecorder>;
   readonly journal?: WorkflowJournal;
@@ -192,6 +193,7 @@ export function createRunContext(input: {
     agentRetries: input.agentRetries ?? DEFAULT_WORKFLOW_AGENT_RETRIES,
     pauseOnProviderUsageLimit: input.pauseOnProviderUsageLimit ?? false,
     resumeEditedWorkflow: input.resumeEditedWorkflow,
+    replayUnverified: input.replayUnverified,
     retryScheduler: input.retryScheduler ?? defaultAgentRetryScheduler,
     modelProfiles: input.modelProfiles ?? hostWorkflowModelProfiles(input.hostModel),
     progress: input.progress ?? createProgress(),

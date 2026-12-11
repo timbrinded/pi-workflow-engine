@@ -6,7 +6,8 @@ import { captureEffectiveAgentSessionIdentity } from "./agent-session-identity.t
 import { isRecord } from "./guards.ts";
 import { FINAL_TOOL } from "./agent-session.ts";
 import type { AgentWorkspace, IsolatedAgentWorkspace } from "./agent-workspace.ts";
-import { captureAgentJournalKey, type JournalEntryLabel } from "./journal.ts";
+import { AMBIGUOUS_JOURNAL_MATCH_REASON, captureAgentJournalKey, type JournalEntryLabel, type JournalIdentity } from "./journal.ts";
+import { RESUME_POLICY_OFF_REASON, type ResumeCallOutcome } from "./resume-accounting.ts";
 import { unknownErrorMessage } from "./unknown-error.ts";
 import {
   captureRepositoryMutationGuard,
@@ -17,6 +18,7 @@ import {
   type AgentResumeBaseContext,
   type AgentResumeContext,
   type RepositoryResumeContext,
+  type UnverifiedAgentResumeContext,
   type VerifiedRepositoryResumeContext,
   type VerifiedWorkflowResumeContext,
 } from "./resume-context.ts";
@@ -25,7 +27,12 @@ export type AgentReplayPlan =
   | { readonly kind: "off" }
   | { readonly kind: "disabled"; readonly reason: string }
   | { readonly kind: "shared"; readonly key: string; readonly additionalInputs: readonly string[] }
-  | { readonly kind: "isolated"; readonly key: string };
+  | { readonly kind: "isolated"; readonly key: string }
+  /**
+   * A shared-workspace agent with no resume policy: it may observe anything, so its result is journaled
+   * unverified, with no repository capture, and replays only in a run that trusts an unchanged workspace.
+   */
+  | { readonly kind: "unverified"; readonly key: string };
 
 /** An enabled replay plan with its main-workspace evidence: isolated replays carry the mutation guard taken before setup. */
 export type ArmedReplayPlan =
@@ -35,17 +42,37 @@ export type ArmedReplayPlan =
 /** An armed replay plan plus the resume identity captured for one attempt. */
 export type AgentReplayContract = ArmedReplayPlan & { readonly identity: AgentResumeContext };
 
+/** What an unverified journal entry records for one attempt: its key and call identity, no repository state. */
+export interface UnverifiedReplayContract {
+  readonly key: string;
+  readonly identity: UnverifiedAgentResumeContext;
+}
+
 export type AgentAttemptResult =
   | { readonly kind: "cache-hit"; readonly result: unknown; readonly contract: AgentReplayContract }
   | { readonly kind: "live-recordable"; readonly result: unknown; readonly contract: AgentReplayContract }
-  | { readonly kind: "live-unrecordable"; readonly result: unknown };
+  | { readonly kind: "live-unrecordable"; readonly result: unknown }
+  /** An unverified entry replayed because the run trusts an unchanged workspace. */
+  | { readonly kind: "unverified-hit"; readonly result: unknown; readonly contract: UnverifiedReplayContract }
+  /** A live result to journal unverified: no resume policy, or a shared verified contract that did not hold or could not be captured. */
+  | { readonly kind: "live-unverified"; readonly result: unknown; readonly contract: UnverifiedReplayContract };
 
 export type AgentAttemptSettlement =
   | { readonly kind: "done"; readonly result: unknown }
   | { readonly kind: "retry-live" };
 
+/**
+ * Accounts how a resumed call used the journal it resumes. One call may make several attempts, a provider
+ * retry or a live rerun after a replay was invalidated, so the runner keeps only its first outcome.
+ */
+export type AccountResume = (outcome: ResumeCallOutcome) => void;
+
 type ReplayIdentityCapture =
   | { readonly kind: "verified"; readonly identity: AgentResumeContext }
+  | { readonly kind: "unverifiable"; readonly reason: string };
+
+type CallIdentityCapture =
+  | { readonly kind: "verified"; readonly identity: UnverifiedAgentResumeContext }
   | { readonly kind: "unverifiable"; readonly reason: string };
 
 const INACCESSIBLE_REPOSITORY_CONTEXT: VerifiedRepositoryResumeContext = {
@@ -62,7 +89,16 @@ export function createAgentReplayPlan(
     return { kind: "disabled", reason: "resume policy must be read-only or off" };
   }
   const isolated = opts.isolation === "worktree";
-  if (opts.resume === "off" || (!isolated && opts.resume !== "read-only")) return { kind: "off" };
+  if (opts.resume === "off") return { kind: "off" };
+  if (!isolated && opts.resume === undefined) {
+    // No policy was asked for, so a call that cannot be keyed just runs live, without a warning.
+    const capture = captureAgentJournalKey(prompt, opts, opts.worktreeBaseline);
+    if (capture.kind === "unverifiable") return { kind: "off" };
+    // An agent that can observe nothing in the workspace replays on its prompt and session alone.
+    return declaresNoWorkspaceCapability(prompt, opts)
+      ? { kind: "shared", key: capture.key, additionalInputs: [] }
+      : { kind: "unverified", key: capture.key };
+  }
   const additionalInputs = inspectResumeInputs(opts);
   if (typeof additionalInputs === "string") return { kind: "disabled", reason: additionalInputs };
   const capture = captureAgentJournalKey(prompt, opts, opts.worktreeBaseline);
@@ -72,10 +108,23 @@ export function createAgentReplayPlan(
     : { kind: "shared", key: capture.key, additionalInputs };
 }
 
+/** How a call that runs live used the resumed journal, judged from its replay plan before any lookup. */
+export function planResumeOutcome(replay: AgentReplayPlan, opts: AgentExecutionOptions): ResumeCallOutcome {
+  if (replay.kind === "disabled") return { kind: "disabled", reason: replay.reason };
+  if (replay.kind !== "off") return { kind: "live-no-entry" };
+  // Without `resume: "off"`, an off plan is a call with no policy whose replay key could not be captured.
+  return { kind: "disabled", reason: opts.resume === "off" ? RESUME_POLICY_OFF_REASON : "agent replay key could not be captured" };
+}
+
 export function isReplayEnabled(
   replay: AgentReplayPlan,
 ): replay is Extract<AgentReplayPlan, { readonly kind: "shared" | "isolated" }> {
   return replay.kind === "shared" || replay.kind === "isolated";
+}
+
+/** Whether a call may return a journaled result in this run, so its budget is checked only before it runs live. */
+export function mayReplay(replay: AgentReplayPlan, rc: Pick<RunContext, "replayUnverified">): boolean {
+  return isReplayEnabled(replay) || (replay.kind === "unverified" && rc.replayUnverified === true);
 }
 
 export async function captureSharedRepositoryBeforeSetup(
@@ -115,10 +164,43 @@ export async function captureReplayIdentity(input: {
   });
 }
 
+/** The identity an unverified entry binds: the call's workflow, effective session and skills, never the repository. */
+export async function captureUnverifiedReplayIdentity(input: {
+  readonly rc: RunContext;
+  readonly base: AgentResumeBaseContext;
+  readonly selectedSkills: readonly Skill[];
+  readonly session: AgentRunnerSession;
+  readonly sessionCwd: string;
+}): Promise<CallIdentityCapture> {
+  if (input.base.workflow.kind === "unverifiable") return input.base.workflow;
+  return await captureCallIdentity({ ...input, workflow: input.base.workflow });
+}
+
+/**
+ * Why a call the resumed run journaled unverified runs live in a run that does not trust an unchanged workspace:
+ * `unverified-skipped`, naming an edited workflow source that resumeEditedWorkflow must allow as well, or
+ * `ambiguous` when several entries match. Undefined when that run journaled no such call. Read without the
+ * result's schema check: it only says why the call runs live.
+ */
+export function unverifiedEntryOutcome(rc: RunContext, contract: UnverifiedReplayContract): ResumeCallOutcome | undefined {
+  const entry = rc.journal.lookup(contract.key, contract.identity, { allowWorkflowSourceMismatch: true });
+  if (!entry.hit) return entry.reason === AMBIGUOUS_JOURNAL_MATCH_REASON ? { kind: "invalidated", reason: entry.reason } : undefined;
+  // Only the workflow source can tell the two lookups apart.
+  return rc.resumeEditedWorkflow === true || rc.journal.lookup(contract.key, contract.identity).hit
+    ? { kind: "unverified-skipped" }
+    : { kind: "unverified-skipped", reason: "workflow source changed, so resumeEditedWorkflow: true is needed as well" };
+}
+
+/** A verified contract's call identity, journaled unverified when its repository evidence did not hold. */
+export function unverifiedContract(contract: AgentReplayContract): UnverifiedReplayContract {
+  const { workflow, session, skills } = contract.identity;
+  return { key: contract.key, identity: { workflow, session, skills } };
+}
+
 export async function lookupReplayResult(input: {
   readonly rc: RunContext;
   readonly key: string;
-  readonly identity: AgentResumeContext;
+  readonly identity: JournalIdentity;
   readonly opts: AgentExecutionOptions;
   readonly workspace: AgentWorkspace;
 }): Promise<{ readonly hit: true; readonly result: unknown } | { readonly hit: false; readonly reason?: string }> {
@@ -166,11 +248,25 @@ export async function settleAgentAttempt(input: {
   readonly label: string;
   readonly phase: string;
   readonly outcome: AgentAttemptResult;
+  /** A live outcome was accounted as its attempt went live; a replay is accounted here, once it holds. */
+  readonly accountResume: AccountResume;
 }): Promise<AgentAttemptSettlement> {
-  const { rc, label, phase, outcome } = input;
+  const { rc, label, phase, outcome, accountResume } = input;
   if (outcome.kind === "live-unrecordable") {
     recordAgentResultSource(rc, "live");
-    rc.diagnostics.recordCompletedCall(false);
+    rc.diagnostics.recordCompletedCall("unjournaled");
+    return { kind: "done", result: outcome.result };
+  }
+  if (outcome.kind === "unverified-hit" || outcome.kind === "live-unverified") {
+    await recordUnverifiedResult(rc, { label, phase }, outcome.contract, outcome.result);
+    if (outcome.kind === "unverified-hit") {
+      rc.progress.log(`${label}: using unverified cached result from workflow journal (resume trust)`);
+      rc.perf.counter("agent.cache_hit");
+      recordAgentResultSource(rc, "cached");
+      accountResume({ kind: "replayed" });
+    } else {
+      recordAgentResultSource(rc, "live");
+    }
     return { kind: "done", result: outcome.result };
   }
 
@@ -180,19 +276,24 @@ export async function settleAgentAttempt(input: {
     if (outcome.kind === "cache-hit") {
       rc.progress.log(`${label}: cached result invalidated after cleanup (${repository.reason})`);
       rc.diagnostics.warn("replay_invalidated");
+      accountResume({ kind: "invalidated", reason: repository.reason });
       return { kind: "retry-live" };
     }
     rc.progress.log(`${label}: read-only resume contract was not recorded (${repository.reason})`);
     rc.diagnostics.warn("replay_unrecorded");
-    rc.diagnostics.recordCompletedCall(false);
+    // Not already journaled, so a shared call is journaled unverified like a call with no resume policy.
+    if (contract.kind === "shared") await recordUnverifiedResult(rc, { label, phase }, unverifiedContract(contract), outcome.result);
+    else rc.diagnostics.recordCompletedCall("unjournaled");
     return { kind: "done", result: outcome.result };
   }
 
-  rc.diagnostics.recordCompletedCall(await recordJournalResult(rc, { label, phase }, contract.key, outcome.result, contract.identity));
+  const recorded = await recordJournalResult(rc, { label, phase }, contract.key, outcome.result, contract.identity);
+  rc.diagnostics.recordCompletedCall(recorded ? "journaled" : "unjournaled");
   if (outcome.kind === "cache-hit") {
     rc.progress.log(`${label}: using cached result from workflow journal`);
     rc.perf.counter("agent.cache_hit");
     recordAgentResultSource(rc, "cached");
+    accountResume({ kind: "replayed" });
   } else {
     recordAgentResultSource(rc, "live");
   }
@@ -217,6 +318,25 @@ async function captureVerifiedReplayIdentity(input: {
   readonly session: AgentRunnerSession;
   readonly sessionCwd: string;
 }): Promise<ReplayIdentityCapture> {
+  const call = await captureCallIdentity(input);
+  if (call.kind === "unverifiable") return call;
+  if (
+    input.repository.state === "inaccessible" &&
+    (call.identity.skills.length > 0 || call.identity.session.tools.some((tool) => tool.name !== FINAL_TOOL))
+  ) {
+    return { kind: "unverifiable", reason: "session unexpectedly retained workspace-observing capabilities" };
+  }
+  const { workflow, session, skills } = call.identity;
+  return { kind: "verified", identity: { workflow, repository: input.repository, session, skills } };
+}
+
+async function captureCallIdentity(input: {
+  readonly rc: RunContext;
+  readonly workflow: VerifiedWorkflowResumeContext;
+  readonly selectedSkills: readonly Skill[];
+  readonly session: AgentRunnerSession;
+  readonly sessionCwd: string;
+}): Promise<CallIdentityCapture> {
   const [skills, effectiveSession] = await Promise.all([
     captureAgentSkillIdentities(input.selectedSkills, {
       sessionCwd: input.sessionCwd,
@@ -231,20 +351,9 @@ async function captureVerifiedReplayIdentity(input: {
   ]);
   if (skills.kind === "unverifiable") return skills;
   if (effectiveSession.kind === "unverifiable") return effectiveSession;
-  if (
-    input.repository.state === "inaccessible" &&
-    (skills.skills.length > 0 || effectiveSession.identity.tools.some((tool) => tool.name !== FINAL_TOOL))
-  ) {
-    return { kind: "unverifiable", reason: "session unexpectedly retained workspace-observing capabilities" };
-  }
   return {
     kind: "verified",
-    identity: {
-      workflow: input.workflow,
-      repository: input.repository,
-      session: effectiveSession.identity,
-      skills: skills.skills,
-    },
+    identity: { workflow: input.workflow, session: effectiveSession.identity, skills: skills.skills },
   };
 }
 
@@ -337,13 +446,24 @@ async function captureCurrentRepository(
   return await captureIsolatedRepositoryContext(workspace.cwd, workspace.baselineOid, rc.signal);
 }
 
+/** Journal a result unverified, counting it so the run keeps its end-of-run workspace fingerprint. */
+async function recordUnverifiedResult(
+  rc: RunContext,
+  call: JournalEntryLabel,
+  contract: UnverifiedReplayContract,
+  result: unknown,
+): Promise<void> {
+  const recorded = await recordJournalResult(rc, call, contract.key, result, contract.identity);
+  rc.diagnostics.recordCompletedCall(recorded ? "unverified" : "unjournaled");
+}
+
 /** Whether the result reached the journal, so a resume from this run replays it. */
 async function recordJournalResult(
   rc: RunContext,
   call: JournalEntryLabel,
   key: string,
   result: unknown,
-  identity: AgentResumeContext,
+  identity: JournalIdentity,
 ): Promise<boolean> {
   try {
     const recorded = await rc.journal.record(key, result, identity, call);
