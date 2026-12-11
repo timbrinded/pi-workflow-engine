@@ -14,7 +14,7 @@ import { sessionWorkflowRunIds, sessionWorkflowRuns } from "../.pi/extensions/pi
 import type { LoadedWorkflow, WorkflowRunMetadata } from "../.pi/extensions/pi-workflow-engine/src/types.ts";
 import { formatWorkflowInspection } from "../.pi/extensions/pi-workflow-engine/src/ui/workflow-format.ts";
 import { emptyWorkflowUsageTotals } from "../.pi/extensions/pi-workflow-engine/src/usage.ts";
-import { canRelaunchWorkflowRun, formatWorkflowRunDetails } from "../.pi/extensions/pi-workflow-engine/src/workflow-run-history.ts";
+import { canRelaunchWorkflowRun, workflowRunRelaunchBlocker, formatWorkflowRunDetails } from "../.pi/extensions/pi-workflow-engine/src/workflow-run-history.ts";
 import { resolveWorkflowRunInputs } from "../.pi/extensions/pi-workflow-engine/src/workflow-run-inputs.ts";
 import {
   createWorkflowRunRecord,
@@ -297,7 +297,7 @@ test("a refused resume of a planted record does not make it a run of this sessio
       assert.equal(resumed.details.error, "unrecorded_resume_run");
       assert.equal(resumed.details.runId, undefined, "the host's id is never reported as a run of this session");
       assert.equal(resumed.details.resumeFromRunId, "planted-run");
-      assert.match(toolText(resumed), /^Cannot resume run planted-run: it was not recorded by this pi install, so its record and journal may have come with the repository/);
+      assert.match(toolText(resumed), /^Cannot resume run planted-run: this pi install holds no seal for it \(a run recorded before every run was sealed, or one that came with the repository\), and no workflow result in this session names it/);
     }
     const resumed = await tool.execute("call-planted-resume", { name: "chain-probe", resumeFromRunId: "planted-run" }, undefined, () => {}, ctx);
     assert.ok(isRecord(resumed) && isRecord(resumed.details));
@@ -335,8 +335,11 @@ test("a chained record keeps its lineage through transitions and validation, and
   assert.equal(isWorkflowRunRecord({ ...record, chainedFrom: ["../escape"] }), false);
   assert.equal(isWorkflowRunRecord({ ...record, chainedFrom: "phase-1" }), false);
   assert.equal(queued("plain", []).chainedFrom, undefined, "no lineage is written for a run that chained from none");
-  assert.equal(canRelaunchWorkflowRun(completed("plain", { summary: "done" })), true);
-  assert.equal(canRelaunchWorkflowRun(record), false);
+  // Relaunch also needs the record's seal; its presence is all the record shows.
+  const seal = "a".repeat(64);
+  assert.equal(canRelaunchWorkflowRun({ ...completed("plain", { summary: "done" }), scriptSeal: seal }), true);
+  assert.equal(canRelaunchWorkflowRun({ ...record, scriptSeal: seal }), false);
+  assert.equal(workflowRunRelaunchBlocker(completed("plain", { summary: "done" })), "it has no seal from this pi install");
 
   assert.match(formatWorkflowRunDetails(record, { activeRunIds: new Set(), resumedAs: new Map() }), /\nChained from: phase-1, phase-2\n/);
   assert.match(formatWorkflowInspection({ name: "chain-probe", snapshot: progress("chained-run"), chainedFrom: ["phase-1"] }), /\nRun: chained-run\nChained from: phase-1\n/);

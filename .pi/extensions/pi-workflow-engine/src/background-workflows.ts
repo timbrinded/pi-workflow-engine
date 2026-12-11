@@ -206,6 +206,11 @@ export class BackgroundWorkflowCoordinator {
     scheduleDelivery();
   }
 
+  /** Whether the background run executes in this process, from its start, before its record exists, until it settles. */
+  isActive(runId: string): boolean {
+    return this.active.has(runId);
+  }
+
   activeRunIds(ctx: Pick<ExtensionContext, "sessionManager">): ReadonlySet<string> {
     const sessionId = ctx.sessionManager.getSessionId();
     return new Set(

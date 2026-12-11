@@ -246,6 +246,8 @@ async function callRunsTool(
     /** The calling session's entries, which say whose results reached it. */
     readonly entries?: SessionEntry[];
     readonly observe?: (runId: string) => void;
+    /** Runs executing in this process in another session, so not in `runs`. */
+    readonly liveElsewhere?: readonly string[];
   } = {},
 ) {
   const empty: WorkflowRunStore = { save: async () => {}, load: async () => undefined, list: async () => [], prune: async () => {} };
@@ -255,6 +257,7 @@ async function callRunsTool(
       activeRun: (_ctx, runId) => runs.find((run) => run.runId === runId),
       activeRuns: () => runs,
     },
+    isLive: (runId) => runs.some((run) => run.runId === runId) || (options.liveElsewhere ?? []).includes(runId),
     stop: async () => {
       throw new Error("stop is not expected here");
     },
@@ -862,12 +865,12 @@ test("an inline run this pi install never sealed lists as not resumable and name
     await saveFailedRun("sealed-run", await sealWorkflowRunScript({ runId: "sealed-run", sourceFingerprint: fingerprint }));
 
     const list = toolText(await callRunsTool({ action: "list" }, [], { store, cwd }));
-    assert.match(list, /^- planted-run repo-helper \(inline\) · failed · .* · resumable no \(not recorded by this install\)$/m);
+    assert.match(list, /^- planted-run repo-helper \(inline\) · failed · .* · resumable no \(no seal from this install\)$/m);
     assert.match(list, /^- sealed-run repo-helper \(inline\) · failed · .* · resumable yes$/m);
 
     const planted = toolText(await callRunsTool({ action: "status", runId: "planted-run" }, [], { store, cwd }));
     assert.doesNotMatch(planted, /call workflow|scriptPath|resumeFromRunId/);
-    assert.match(planted, new RegExp(`\\nNext: none: run planted-run was not recorded by this pi install, so its script ${scriptPath("planted-run")} may have come with the repository; read it, and ask the user, before running anything from it\\.$`));
+    assert.match(planted, new RegExp(`\\nNext: none: for run planted-run, this pi install holds no seal for it \\(a run recorded before every run was sealed, or one that came with the repository\\), and no workflow result in this session names it, so the workflow tool does not resume it, and its script ${scriptPath("planted-run")} may not be this install's; read it, and ask the user, before running anything from it\\.$`));
 
     // A run this install sealed keeps the call that resumes it.
     const resumeCall = new RegExp(`\\nNext: call workflow \\{ scriptPath: "${scriptPath("sealed-run")}", resumeFromRunId: "sealed-run" \\} to resume this run\\.`);
@@ -923,13 +926,13 @@ test("a registered workflow's run this pi install never sealed names no resume c
     await saveFailedRun("sealed-run", { argsDigest: sealedDigest, scriptSeal: await registeredRunSeal("sealed-run", "audit", sealedDigest) });
 
     const list = toolText(await callRunsTool({ action: "list" }, [], { store, cwd }));
-    assert.match(list, /^- unsealed-run audit · failed · .* · resumable no \(not recorded by this install\)$/m);
-    assert.match(list, /^- forged-run audit · failed · .* · resumable no \(not recorded by this install\)$/m);
+    assert.match(list, /^- unsealed-run audit · failed · .* · resumable no \(no seal from this install\)$/m);
+    assert.match(list, /^- forged-run audit · failed · .* · resumable no \(no seal from this install\)$/m);
     assert.match(list, /^- sealed-run audit · failed · .* · resumable yes$/m);
     for (const runId of ["unsealed-run", "forged-run"]) {
       const status = toolText(await callRunsTool({ action: "status", runId }, [], { store, cwd }));
       assert.doesNotMatch(status, /call workflow|resumeFromRunId|args/);
-      assert.match(status, new RegExp(`\\nNext: none: run ${runId} was not recorded by this pi install, so its record and journal may have come with the repository, and the workflow tool does not resume it\\.$`));
+      assert.match(status, new RegExp(`\\nNext: none: for run ${runId}, this pi install holds no seal for it \\(a run recorded before every run was sealed, or one that came with the repository\\), and no workflow result in this session names it, so the workflow tool does not resume it\\.$`));
     }
 
     // The sealed run's call leaves out its args, which verify as the workflow tool verifies them.
@@ -950,6 +953,53 @@ test("a registered workflow's run this pi install never sealed names no resume c
     assert.match(forged, /\nNext: call workflow \{ name: "audit", resumeFromRunId: "forged-run", args: <the same args> \} to resume this run\.\nPass the same args again: this run kept them, but this pi install did not seal them, /);
     assert.doesNotMatch(forged, /Leave out args/);
     assert.match(toolText(await callRunsTool({ action: "list" }, [], { store, cwd, entries })), /^- unsealed-run .* · resumable yes$/m);
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test("a resume cut off with its process does not stand in for the run it resumed; one executing in this process does", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "pi-workflow-runs-stale-resume-"));
+  const store = new ProjectWorkflowRunStore(cwd);
+  try {
+    const queued = createWorkflowRunRecord({
+      runId: "source-run",
+      workflow: registeredWorkflow("audit"),
+      options: resolveWorkflowRunOptions({}),
+      progress: snapshot({ runId: "source-run" }),
+      scriptSeal: await registeredRunSeal("source-run", "audit"),
+    });
+    const running = transitionWorkflowRun(queued, { state: "running", progress: snapshot({ runId: "source-run" }), at: NOW });
+    await store.save(transitionWorkflowRun(running, {
+      state: "failed",
+      progress: snapshot({ runId: "source-run" }),
+      usage: { agents: [], totals: emptyWorkflowUsageTotals(), assistantMessages: 0 },
+      error: new Error("verify broke"),
+      health: { counts: { journaledCalls: 3, unjournaledCalls: 0 }, warnings: {} },
+      at: NOW + 10,
+    }));
+    // A sync resume whose process was killed keeps `running` on record: nothing reconciles a sync run.
+    const resume = createWorkflowRunRecord({
+      runId: "resume-run",
+      workflow: registeredWorkflow("audit"),
+      options: resolveWorkflowRunOptions({ resumeFromRunId: "source-run" }),
+      progress: snapshot({ runId: "resume-run" }),
+      scriptSeal: await registeredRunSeal("resume-run", "audit"),
+    });
+    await store.save(transitionWorkflowRun(resume, { state: "running", progress: snapshot({ runId: "resume-run" }), at: NOW + 20 }));
+
+    const stale = toolText(await callRunsTool({ action: "status", runId: "source-run" }, [], { store, cwd }));
+    assert.match(stale, /\nNext: call workflow \{ name: "audit", resumeFromRunId: "source-run" \} to resume this run\.$/);
+    assert.doesNotMatch(stale, /Resumed as/);
+    assert.match(toolText(await callRunsTool({ action: "list" }, [], { store, cwd })), /^- source-run audit · failed · .* · resumable yes$/m);
+
+    const live = toolText(await callRunsTool({ action: "status", runId: "source-run" }, [], { store, cwd, liveElsewhere: ["resume-run"] }));
+    assert.match(live, /\nResumed as: resume-run; check that run instead\.$/);
+    assert.doesNotMatch(live, /Next: call workflow/);
+    assert.match(
+      toolText(await callRunsTool({ action: "list" }, [], { store, cwd, liveElsewhere: ["resume-run"] })),
+      /^- source-run audit · failed · .* · resumable no$/m,
+    );
   } finally {
     await rm(cwd, { recursive: true, force: true });
   }

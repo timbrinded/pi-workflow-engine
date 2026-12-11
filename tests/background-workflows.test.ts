@@ -916,9 +916,10 @@ test("a delivery's details name the /workflow:runs relaunches its run offers, fo
     ...workflow("registered-run", async () => undefined),
     source: { kind: "file", path: "/extension/workflows/registered-run.ts", root: "/extension", fingerprint: "registered-source" },
   };
-  const settled = (mod: LoadedWorkflow, state: "completed" | "failed" | "stopped") => {
+  const settled = (mod: LoadedWorkflow, state: "completed" | "failed" | "stopped", sealed = true) => {
+    const scriptSeal = sealed ? "a".repeat(64) : undefined;
     const running = transitionWorkflowRun(
-      createWorkflowRunRecord({ runId: `${state}-run`, workflow: mod, options, progress: progress(`${state}-run`) }),
+      createWorkflowRunRecord({ runId: `${state}-run`, workflow: mod, options, progress: progress(`${state}-run`), scriptSeal }),
       { state: "running", progress: progress(`${state}-run`), at: 2 },
     );
     return state === "completed"
@@ -929,8 +930,10 @@ test("a delivery's details name the /workflow:runs relaunches its run offers, fo
   assert.deepEqual(backgroundResultDetails(settled(registered, "failed")).relaunchActions, ["resume", "restart"]);
   assert.deepEqual(backgroundResultDetails(settled(registered, "stopped")).relaunchActions, ["resume", "restart"]);
   assert.deepEqual(backgroundResultDetails(settled(registered, "completed")).relaunchActions, ["restart"]);
+  // A record without this install's seal relaunches neither way, a registered workflow's included.
+  assert.deepEqual(backgroundResultDetails(settled(registered, "failed", false)).relaunchActions, []);
   // An inline script that was not retained cannot be relaunched, so the footer names neither.
-  assert.deepEqual(backgroundResultDetails(settled(workflow("inline-run", async () => undefined), "failed")).relaunchActions, []);
+  assert.deepEqual(backgroundResultDetails(settled(workflow("inline-run", async () => undefined), "failed", false)).relaunchActions, []);
 });
 
 /** Every delivery in order, with whether it starts a turn and the continuation armed just before it. */

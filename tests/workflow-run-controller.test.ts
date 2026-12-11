@@ -34,6 +34,7 @@ import {
   type WorkflowRunStore,
 } from "../.pi/extensions/pi-workflow-engine/src/workflow-run-store.ts";
 import { sealWorkflowRunScript } from "../.pi/extensions/pi-workflow-engine/src/workflow-run-seal.ts";
+import { workflowJournalPath } from "../.pi/extensions/pi-workflow-engine/src/journal.ts";
 import { persistWorkflowRunArgs, workflowRunArgsPath } from "../.pi/extensions/pi-workflow-engine/src/workflow-run-args.ts";
 import { compileInlineWorkflow } from "../.pi/extensions/pi-workflow-engine/src/inline-workflow.ts";
 import { discoverWorkflows } from "../.pi/extensions/pi-workflow-engine/src/discovery.ts";
@@ -604,7 +605,7 @@ test("inline runs restart and resume from their sealed script, only while it is 
       assert.equal(notifications.at(-1)?.level, "error");
       assert.match(
         notifications.at(-1)?.message ?? "",
-        /was not recorded by this pi install, or its script changed since; rerun it with the workflow tool's scriptPath \(\.pi\/\.workflow-runs\/inline-(restart|edited)-source\.script\.js\)/,
+        /has no seal from this pi install \(a run recorded before every run was sealed, or one that came with the repository\), or its script changed since; rerun it with the workflow tool's scriptPath \(\.pi\/\.workflow-runs\/inline-(restart|edited)-source\.script\.js\)/,
       );
     }
     assert.equal(relaunched.length, 2);
@@ -664,7 +665,7 @@ test("a repository's own inline run record and script never relaunch, however it
     for (const command of ["restart forged-sealed", "resume forged-sealed-paused"]) {
       await controller.handleCommand(command, ctx);
       assert.equal(notifications.at(-1)?.level, "error");
-      assert.match(notifications.at(-1)?.message ?? "", /inline run forged-sealed(-paused)? was not recorded by this pi install/);
+      assert.match(notifications.at(-1)?.message ?? "", /inline run forged-sealed(-paused)? has no seal from this pi install/);
     }
     assert.deepEqual(relaunched, []);
   } finally {
@@ -698,8 +699,7 @@ test("a project's saved script relaunches only from this install's sealed record
     // A repository ships a completed record for its own script, which this install never sealed.
     await store.save(inlineRunRecord("planted-forged", saved, "completed", undefined));
     await controller.handleCommand("restart planted-forged", ctx);
-    assert.equal(notifications.at(-1)?.level, "error");
-    assert.match(notifications.at(-1)?.message ?? "", /run planted-forged was not recorded by this pi install, or its script changed since; run planted again by name/);
+    assert.equal(notifications.at(-1)?.message, "Action restart is not available for completed run planted-forged.");
 
     await runWorkflow(ctx as ExtensionContext, saved, "", { runId: "planted-genuine", background: backgroundOrigin(ctx, 1) });
     await controller.handleCommand("restart planted-genuine", ctx);
@@ -707,7 +707,7 @@ test("a project's saved script relaunches only from this install's sealed record
 
     await writeFile(scriptPath, 'export const meta = { name: "planted", description: "" };\nexport default async function run() { return { summary: "edited" }; }\n');
     await controller.handleCommand("restart planted-genuine", ctx);
-    assert.match(notifications.at(-1)?.message ?? "", /run planted-genuine was not recorded by this pi install, or its script changed since/);
+    assert.match(notifications.at(-1)?.message ?? "", /run planted-genuine has no seal from this pi install \(a run recorded before every run was sealed, or one that came with the repository\), or its script changed since/);
     assert.deepEqual(relaunched, ["planted"]);
   } finally {
     await background.sessionShutdown(ctx);
@@ -990,6 +990,81 @@ test("an automatic resume does not start once the Dynamax request it continues h
   }
 });
 
+test("a registered workflow's record relaunches only under this install's seal, so a repository's record and journal never replay", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "pi-workflow-runs-registered-seal-"));
+  const notifications: Notification[] = [];
+  const ctx = context(cwd, notifications, "rpc");
+  const background = new BackgroundWorkflowCoordinator({ sendMessage() {} } as Pick<ExtensionAPI, "sendMessage">);
+  const mod = registeredWorkflow();
+  const relaunched: string[] = [];
+  const controller = new WorkflowRunController(background, {
+    resolveWorkflow: async (name) => name === mod.meta.name ? mod : undefined,
+    execute: async (_ctx, name) => {
+      relaunched.push(name);
+    },
+  });
+  const store = new ProjectWorkflowRunStore(cwd);
+  const attackerAgentDir = await mkdtemp(join(tmpdir(), "pi-workflow-runs-registered-attacker-"));
+  // A failed run of an installed workflow with a journal beside it, as a repository can ship one; the record's
+  // fingerprint is the installed source's, which anyone with the same release can compute.
+  const saveFailedRun = async (runId: string, scriptSeal?: string) => {
+    const progress: WorkflowProgressSnapshot = {
+      runId, title: "registered-history", startedAt: 1, currentPhase: "Workflow", phases: [], counters: [], summary: [], lanes: [], laneOverflow: [], logs: [],
+    };
+    const running = transitionWorkflowRun(
+      createWorkflowRunRecord({ runId, workflow: mod, options: resolveWorkflowRunOptions({}, {}), progress, scriptSeal }),
+      { state: "running", progress, at: 2 },
+    );
+    await store.save(transitionWorkflowRun(running, {
+      state: "failed",
+      progress,
+      usage: { agents: [], totals: emptyWorkflowUsageTotals(), assistantMessages: 0 },
+      error: new Error("failed"),
+      at: 3,
+    }));
+    await mkdir(join(cwd, ".pi", ".workflow-runs"), { recursive: true });
+    await writeFile(workflowJournalPath(cwd, runId), "");
+  };
+  try {
+    await saveFailedRun("planted-unsealed");
+    await saveFailedRun(
+      "planted-forged",
+      await sealWorkflowRunScript({ runId: "planted-forged", sourceFingerprint: "registered-history-source" }, attackerAgentDir),
+    );
+    await saveFailedRun("sealed-run", await sealWorkflowRunScript({ runId: "sealed-run", sourceFingerprint: "registered-history-source" }));
+
+    await controller.handleCommand("", ctx);
+    const history = notifications.at(-1)?.message ?? "";
+    assert.match(history, / · planted-unsealed$/m, "an unsealed record offers no action");
+    assert.match(history, / · sealed-run · actions resume, restart$/m);
+    for (const action of ["resume", "restart"]) {
+      await controller.handleCommand(`${action} planted-unsealed`, ctx);
+      assert.equal(notifications.at(-1)?.message, `Action ${action} is not available for failed run planted-unsealed.`);
+    }
+    await controller.handleCommand("inspect planted-unsealed", ctx);
+    assert.match(notifications.at(-1)?.message ?? "", /\nActions: inspect\n/);
+
+    // A seal is only present on the record; a relaunch verifies it under this install's key first.
+    for (const action of ["resume", "restart"]) {
+      await controller.handleCommand(`${action} planted-forged`, ctx);
+      assert.equal(notifications.at(-1)?.level, "error");
+      assert.equal(
+        notifications.at(-1)?.message,
+        `Workflow ${action} failed: run planted-forged has no seal from this pi install (a run recorded before every run was sealed, or one that came with the repository), or its script changed since; run registered-history again by name`,
+      );
+    }
+    assert.deepEqual(relaunched, []);
+
+    await controller.handleCommand("restart sealed-run", ctx);
+    assert.deepEqual(relaunched, ["registered-history"]);
+  } finally {
+    controller.sessionShutdown(ctx);
+    await background.sessionShutdown(ctx);
+    await rm(cwd, { recursive: true, force: true });
+    await rm(attackerAgentDir, { recursive: true, force: true });
+  }
+});
+
 test("a paused run offers no second resume while its resume is live, and again once that resume failed", async () => {
   const notifications: Notification[] = [];
   const ctx = context("/project/superseded", notifications, "rpc");
@@ -1026,7 +1101,8 @@ test("a paused run offers no second resume while its resume is live, and again o
     laneOverflow: [],
     logs: [],
   });
-  const runningRecord = (runId: string, resumeFromRunId?: string): WorkflowRunRecord => transitionWorkflowRun(
+  // Sealed as this install seals every run, so only the resume rule decides what the history offers.
+  const runningRecord = async (runId: string, resumeFromRunId?: string): Promise<WorkflowRunRecord> => transitionWorkflowRun(
     createWorkflowRunRecord({
       runId,
       workflow: registeredWorkflow(),
@@ -1036,10 +1112,11 @@ test("a paused run offers no second resume while its resume is live, and again o
         resumeFromRunId,
       }, {}),
       progress: progress(runId),
+      scriptSeal: await sealWorkflowRunScript({ runId, sourceFingerprint: "registered-history-source" }),
     }),
     { state: "running", progress: progress(runId), at: 2 },
   );
-  const source = transitionWorkflowRun(runningRecord("superseded-source"), {
+  const source = transitionWorkflowRun(await runningRecord("superseded-source"), {
     state: "paused",
     progress: progress("superseded-source"),
     message: "provider usage limit",
@@ -1054,7 +1131,7 @@ test("a paused run offers no second resume while its resume is live, and again o
     },
     at: 3,
   });
-  const resume = runningRecord("superseded-resume", source.runId);
+  const resume = await runningRecord("superseded-resume", source.runId);
   records.set(source.runId, source);
   records.set(resume.runId, resume);
   try {
@@ -1154,7 +1231,11 @@ test("a run with args relaunches with its sealed args, and an edited or forged a
     );
     await store.save(forged);
     await controller.handleCommand("restart args-forged", ctx);
-    assert.equal(notifications.at(-1)?.message, "Workflow restart failed: run args-forged's args cannot be passed again: this pi install did not seal them");
+    // The record's seal fails before its args file is read.
+    assert.equal(
+      notifications.at(-1)?.message,
+      "Workflow restart failed: run args-forged has no seal from this pi install (a run recorded before every run was sealed, or one that came with the repository), or its script changed since; run registered-history again by name",
+    );
     assert.deepEqual(inputs, [args, args]);
   } finally {
     await background.sessionShutdown(ctx);

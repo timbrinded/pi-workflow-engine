@@ -25,7 +25,7 @@ import { formatResultForContext, formatWorkflowRunFileLines } from "./workflow-r
 import { formatWorkflowRunDuration, isInlineWorkflowRun, supersedingRuns, workflowRunDisplayName } from "./workflow-run-history.ts";
 import { readSealedWorkflowRunArgs } from "./workflow-run-args.ts";
 import { workflowRunScriptFile, type WorkflowRunRecord, type WorkflowRunState } from "./workflow-run-record.ts";
-import { isOwnWorkflowRun } from "./workflow-run-resume.ts";
+import { isOwnWorkflowRun, UNSEALED_RUN_REASON } from "./workflow-run-resume.ts";
 import { ProjectWorkflowRunStore, type WorkflowRunStore } from "./workflow-run-store.ts";
 
 export const WORKFLOW_RUNS_WAIT_DEFAULT_MS = 60_000;
@@ -63,6 +63,11 @@ export interface WorkflowRunsToolResult {
 
 export interface WorkflowRunsToolDependencies {
   readonly live: LiveWorkflowRuns;
+  /**
+   * Whether a run executes in this process, in any session. A queued or running resume that is not live was cut
+   * off with its process, so it does not stand in for its source run (see {@link supersedingRuns}).
+   */
+  readonly isLive: (runId: string) => boolean;
   /** Stops a background run this session started, resolving with its stopped record; rejects for any other run. */
   readonly stop: (ctx: ExtensionContext, runId: string) => Promise<WorkflowRunRecord>;
   /**
@@ -125,7 +130,7 @@ class WorkflowRunsView {
     const active = this.dependencies.live.activeRuns(this.ctx);
     const activeIds = new Set(active.map((run) => run.runId));
     const records = await this.store.list();
-    const resumedAs = supersedingRuns(records);
+    const resumedAs = supersedingRuns(records, this.dependencies.isLive);
     const recent = records
       .filter((record) => !activeIds.has(record.runId))
       .sort((left, right) => right.createdAt - left.createdAt)
@@ -210,7 +215,7 @@ class WorkflowRunsView {
     const records = await this.store.list();
     const record = records.find((candidate) => candidate.runId === runId);
     if (!record) return notFound(action, runId);
-    const resumedAs = supersedingRuns(records).get(runId);
+    const resumedAs = supersedingRuns(records, this.dependencies.isLive).get(runId);
     const result = this.sessionResult(record);
     // The host now holds the settled run's outcome, so its delivery, still to come after this turn, need not
     // wake it again. Only a run this session started has a delivery here.
@@ -260,8 +265,8 @@ class WorkflowRunsView {
       const script = join(WORKFLOW_RUNS_DIR, workflowRunScriptFile(record.runId));
       return [
         isInlineWorkflowRun(record) && record.scriptFile !== undefined
-          ? `Next: none: run ${record.runId} was not recorded by this pi install, so its script ${script} may have come with the repository; read it, and ask the user, before running anything from it.`
-          : `Next: none: run ${record.runId} was not recorded by this pi install, so its record and journal may have come with the repository, and the workflow tool does not resume it.`,
+          ? `Next: none: for run ${record.runId}, ${UNSEALED_RUN_REASON}, so the workflow tool does not resume it, and its script ${script} may not be this install's; read it, and ask the user, before running anything from it.`
+          : `Next: none: for run ${record.runId}, ${UNSEALED_RUN_REASON}, so the workflow tool does not resume it.`,
       ];
     }
     const missing = (record.chainedFrom ?? []).filter((runId) => !this.sessionRuns().has(runId));
@@ -282,12 +287,12 @@ class WorkflowRunsView {
 
   /**
    * `yes`, `yes, with resumeTrust`, `no`, `no (nothing journaled)` when its recovery call runs the workflow again,
-   * `no (not recorded by this install)` for an inline run whose script this install never sealed, or why a
-   * chained run resumes only from the session that started it.
+   * `no (no seal from this install)` for a run this install cannot vouch for (see {@link isOwnWorkflowRun}), or why
+   * a chained run resumes only from the session that started it.
    */
   private async resumable(record: WorkflowRunRecord, resumedAs: string | undefined): Promise<string> {
     if (resumedAs !== undefined || !offersRetainedRunRecovery(record)) return "no";
-    if (!(await this.ownRun(record))) return "no (not recorded by this install)";
+    if (!(await this.ownRun(record))) return "no (no seal from this install)";
     const replay = resumeReplay(record.health?.counts);
     if (replay === "none") return "no (nothing journaled)";
     if (!(record.chainedFrom ?? []).every((runId) => this.sessionRuns().has(runId))) return "only from the session that started it";

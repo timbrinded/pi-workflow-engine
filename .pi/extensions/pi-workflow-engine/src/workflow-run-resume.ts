@@ -24,16 +24,23 @@ export async function isOwnWorkflowRun(
   return sessionRunIds().has(runId);
 }
 
+/** The `unrecorded_resume_run` reason, shared with `workflow_runs` so its recovery lines say what the tool will. */
+export const UNSEALED_RUN_REASON =
+  "this pi install holds no seal for it (a run recorded before every run was sealed, or one that came with the repository), and no workflow result in this session names it";
+
 /**
  * Whether the `workflow` tool may resume `runId`, checked before anything runs. A resume replays the run's journal
  * as this install's own results, so only a run this install can vouch for resumes (see {@link isOwnWorkflowRun}).
- * A paused, failed or stopped run that a live or completed run already resumed is refused as `/workflow:runs`
- * refuses it, since a second resume would replay its journal again (see {@link supersedingRuns}).
+ * A paused, failed or stopped run that a paused or completed run, or one executing in this process (`isLive`),
+ * already resumed is refused as `/workflow:runs` refuses it, since a second resume would replay its journal again
+ * (see {@link supersedingRuns}). A queued or running resume that is not live here was cut off with its process,
+ * so it blocks nothing.
  */
 export async function checkWorkflowRunResume(
   runId: string,
   sessionRunIds: () => ReadonlySet<string>,
   store: Pick<WorkflowRunStore, "list">,
+  isLive: (runId: string) => boolean,
 ): Promise<WorkflowRunResumeCheck> {
   try {
     validateWorkflowRunId(runId);
@@ -47,11 +54,11 @@ export async function checkWorkflowRunResume(
       "unrecorded_resume_run",
       record === undefined
         ? `Cannot resume run ${runId}: this pi install has no record of it, and no workflow result in this session names it.`
-        : `Cannot resume run ${runId}: it was not recorded by this pi install, so its record and journal may have come with the repository, and their results are not this install's to replay. To run the workflow again, leave out resumeFromRunId; read any script from that run, and ask the user, before running it.`,
+        : `Cannot resume run ${runId}: ${UNSEALED_RUN_REASON}, so its journal is not this install's to replay. To run the workflow again, leave out resumeFromRunId; read any script from that run, and ask the user, before running it.`,
     );
   }
   if (record?.state === "paused" || record?.state === "failed" || record?.state === "stopped") {
-    const resumedAs = supersedingRuns(records).get(runId);
+    const resumedAs = supersedingRuns(records, isLive).get(runId);
     if (resumedAs !== undefined) {
       return {
         ...refused(

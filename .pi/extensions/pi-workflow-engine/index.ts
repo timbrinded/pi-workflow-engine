@@ -250,6 +250,14 @@ function inspectionsFor(pi: ExtensionAPI): WorkflowInspections {
   return created;
 }
 
+/**
+ * Whether a run executes in this process, sync or background, in any session. A run's record cannot say: a run
+ * cut off with its process keeps `queued` or `running` until something reconciles it.
+ */
+function runLiveCheck(pi: ExtensionAPI, backgroundWorkflows: BackgroundWorkflowCoordinator): (runId: string) => boolean {
+  return (runId) => backgroundWorkflows.isActive(runId) || inspectionsFor(pi).isActive(runId);
+}
+
 export async function openWorkflowInspector(ctx: ExtensionContext, inspection: LastWorkflowInspection | ActiveWorkflowInspection): Promise<void> {
   if (!ctx.hasUI || ctx.mode !== "tui") {
     ctx.ui.notify(formatWorkflowInspection(inspection), "info");
@@ -875,7 +883,12 @@ function registerWorkflowTool(
       const sessionRuns = () => (sessionRunIds ??= sessionWorkflowRunIds(ctx.sessionManager.getEntries()));
       if (resumeFromRunId !== undefined) {
         // Before anything is read from the run: its record, script and journal may have come with the repository.
-        const check = await checkWorkflowRunResume(resumeFromRunId, sessionRuns, new ProjectWorkflowRunStore(ctx.cwd));
+        const check = await checkWorkflowRunResume(
+          resumeFromRunId,
+          sessionRuns,
+          new ProjectWorkflowRunStore(ctx.cwd),
+          runLiveCheck(pi, backgroundWorkflows),
+        );
         if (check.kind === "refused") {
           // Never under runId: the session's run list reads that key, and the id the host passed may name a planted record.
           return workflowToolError(check.message, {
@@ -1088,6 +1101,7 @@ function registerWorkflowRunsTool(pi: ExtensionAPI, backgroundWorkflows: Backgro
     async execute(_toolCallId, params, signal, _onUpdate, ctx) {
       return await executeWorkflowRunsTool(params, signal, ctx, {
         live: inspectionsFor(pi),
+        isLive: runLiveCheck(pi, backgroundWorkflows),
         stop: (stopCtx, runId) => backgroundWorkflows.stop(stopCtx, runId),
         observe: (observeCtx, runId) => backgroundWorkflows.resultObserved(observeCtx, runId),
       });

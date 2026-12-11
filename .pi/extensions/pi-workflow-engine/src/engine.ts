@@ -373,7 +373,7 @@ async function sealRunScript(
   try {
     return { path, argsDigest, seal: await sealWorkflowRunScript({ runId, sourceFingerprint: source.fingerprint, argsDigest }) };
   } catch (error) {
-    process.stderr.write(`[${mod.meta.name}] run seal failed, so only this session can resume this run and /workflow:runs may not relaunch it: ${unknownErrorMessage(error)}\n`);
+    process.stderr.write(`[${mod.meta.name}] run seal failed, so only this session can resume this run and /workflow:runs will not relaunch it: ${unknownErrorMessage(error)}\n`);
     diagnostics.warn("seal_failed");
     return { path, argsDigest };
   }

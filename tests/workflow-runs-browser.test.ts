@@ -119,6 +119,7 @@ test("an inline run is tagged in its row, and without a seal its relaunch is exp
     ...record(COMPLETED_ID, name, "completed", NOW - 120_000),
     workflow: { name, sourceKind: "fingerprint", sourceFingerprint: "script" },
     scriptFile: `${COMPLETED_ID}.script.js`,
+    scriptSeal: undefined,
   });
   const tui = { requestRender() {}, terminal: { rows: 45, columns: 140 } } as Pick<TUI, "requestRender" | "terminal">;
   let choice: WorkflowRunsBrowserChoice | undefined;
@@ -363,7 +364,10 @@ function record(
       cost: { input: 0.01, output: 0.01, cacheRead: 0, cacheWrite: 0, total: 0.02 },
     },
   };
-  const queued = createWorkflowRunRecord({ runId, workflow, options: resolveWorkflowRunOptions({}, {}), progress: progress(), argumentsPresent });
+  // Sealed, as this install seals every run; the browser checks only that the seal is present.
+  const queued = createWorkflowRunRecord({
+    runId, workflow, options: resolveWorkflowRunOptions({}, {}), progress: progress(), argumentsPresent, scriptSeal: "a".repeat(64),
+  });
   const running = transitionWorkflowRun(queued, { state: "running", progress: progress(), at: createdAt });
   if (state === "running") return running;
   if (state === "completed") {

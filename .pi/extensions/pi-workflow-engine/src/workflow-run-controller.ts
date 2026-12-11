@@ -336,8 +336,12 @@ export class WorkflowRunController {
     if (workflow.source.kind !== "file") {
       throw new Error(`registered workflow ${record.workflow.name} no longer has verifiable file provenance`);
     }
-    // A repository can also ship a saved script under the name a forged record claims.
-    if (workflow.source.selfContained === true && (await sealedFingerprint(record)) !== workflow.source.fingerprint) {
+    // A repository can ship a record, and its journal, for a workflow the user has installed, so every relaunch
+    // needs this install's seal; it can also ship a saved script under the name a forged record claims, so a saved
+    // script must still be the one sealed. A registered workflow's own source change leaves a restart possible and
+    // fails a resume (see relaunch).
+    const sealed = await sealedFingerprint(record);
+    if (workflow.source.selfContained === true && sealed !== workflow.source.fingerprint) {
       throw new Error(unsealedRunMessage(record));
     }
     return { workflow, fingerprint: workflow.source.fingerprint };
@@ -438,9 +442,9 @@ export class WorkflowRunController {
 }
 
 /**
- * The fingerprint a saved script's record seal covers (an inline run's script is read through
+ * The fingerprint a registered or saved workflow's record seal covers (an inline run's script is read through
  * readSealedWorkflowRunScript). A repository can ship a record of its own, so the seal is checked before any
- * script is resolved; it is this install's, over the script as recorded.
+ * journal or args are read; it is this install's, over the source as recorded.
  */
 async function sealedFingerprint(record: WorkflowRunRecord): Promise<string> {
   const fingerprint = record.workflow.sourceFingerprint;
@@ -454,12 +458,12 @@ async function sealedFingerprint(record: WorkflowRunRecord): Promise<string> {
   return fingerprint;
 }
 
-/** Why a script-sourced record will not run, and how to run the script anyway. */
+/** Why a record will not relaunch, and how to run its workflow anyway. */
 function unsealedRunMessage(record: WorkflowRunRecord): string {
   const rerun = isInlineWorkflowRun(record)
     ? `rerun it with the workflow tool's scriptPath (${WORKFLOW_RUNS_DIR}/${workflowRunScriptFile(record.runId)})`
     : `run ${record.workflow.name} again by name`;
-  return `${isInlineWorkflowRun(record) ? "inline run" : "run"} ${record.runId} was not recorded by this pi install, or its script changed since; ${rerun}`;
+  return `${isInlineWorkflowRun(record) ? "inline run" : "run"} ${record.runId} has no seal from this pi install (a run recorded before every run was sealed, or one that came with the repository), or its script changed since; ${rerun}`;
 }
 
 /**

@@ -578,7 +578,7 @@ export default async function run() { globalThis["__piWorkflowPlantedScriptRan"]
       assert.deepEqual(refused.details, { error: "unrecorded_resume_run", resumeFromRunId: runId });
       assert.equal(
         refused.text,
-        `Cannot resume run ${runId}: it was not recorded by this pi install, so its record and journal may have come with the repository, and their results are not this install's to replay. To run the workflow again, leave out resumeFromRunId; read any script from that run, and ask the user, before running it.`,
+        `Cannot resume run ${runId}: this pi install holds no seal for it (a run recorded before every run was sealed, or one that came with the repository), and no workflow result in this session names it, so its journal is not this install's to replay. To run the workflow again, leave out resumeFromRunId; read any script from that run, and ask the user, before running it.`,
       );
     }
     // A journal shipped without any record is refused too.
@@ -646,7 +646,7 @@ export default async function run() { throw new Error("still broken"); }`;
   assert.deepEqual((await run({ script: fixed, resumeFromRunId: resumedId })).details.result, { summary: "fixed" });
 });
 
-test("a paused, failed or stopped run resumes once a live or completed run has not already resumed it", async () => {
+test("a paused, failed or stopped run resumes unless a paused, completed or live run already resumed it", async () => {
   const workflow: LoadedWorkflow = {
     meta: { name: "resume-check", description: "Resume check" },
     default: async () => undefined,
@@ -666,20 +666,34 @@ test("a paused, failed or stopped run resumes once a live or completed run has n
     if (state === "paused") return transitionWorkflowRun(running, { state: "paused", progress: progress(runId), message: "paused", at: 3 });
     return transitionWorkflowRun(running, { state: "stopped", progress: progress(runId), usage, error: new Error("stopped"), at: 3 });
   };
-  const check = async (source: WorkflowRunState, resumer?: WorkflowRunState) => {
-    const records = [record("source-run", source), ...(resumer === undefined ? [] : [record("resume-run", resumer, "source-run")])];
+  const check = async (source: WorkflowRunState, resumers: readonly (readonly [string, WorkflowRunState])[] = [], live: readonly string[] = []) => {
+    const records = [record("source-run", source), ...resumers.map(([runId, state]) => record(runId, state, "source-run"))];
     // Every run here is the session's own, so only the resume rule decides.
-    return await checkWorkflowRunResume("source-run", () => new Set(["source-run", "resume-run"]), { list: async () => records });
+    const sessionRuns = () => new Set(records.map((candidate) => candidate.runId));
+    return await checkWorkflowRunResume("source-run", sessionRuns, { list: async () => records }, (runId) => live.includes(runId));
   };
+  const outcome = (result: Awaited<ReturnType<typeof check>>) =>
+    result.kind === "refused" ? `${result.error} ${result.resumedAs}` : result.kind;
   for (const source of ["paused", "failed", "stopped"] as const) {
     assert.deepEqual(await check(source), { kind: "ok" });
-    for (const resumer of ["queued", "running", "paused", "completed"] as const) {
-      const refused = await check(source, resumer);
-      assert.equal(refused.kind === "refused" ? `${refused.error} ${refused.resumedAs}` : refused.kind, "run_already_resumed resume-run", `${source} resumed by a ${resumer} run`);
+    for (const resumer of ["paused", "completed"] as const) {
+      assert.equal(outcome(await check(source, [["resume-run", resumer]])), "run_already_resumed resume-run", `${source} resumed by a ${resumer} run`);
     }
-    for (const resumer of ["failed", "stopped"] as const) assert.deepEqual(await check(source, resumer), { kind: "ok" }, `${source} after a ${resumer} resume`);
+    for (const resumer of ["queued", "running"] as const) {
+      assert.equal(
+        outcome(await check(source, [["resume-run", resumer]], ["resume-run"])),
+        "run_already_resumed resume-run",
+        `${source} resumed by a ${resumer} run executing in this process`,
+      );
+      // A resume cut off with its process keeps its state on record, and nothing executes it any more.
+      assert.deepEqual(await check(source, [["resume-run", resumer]]), { kind: "ok" }, `${source} resumed by a stale ${resumer} run`);
+    }
+    for (const resumer of ["failed", "stopped"] as const) assert.deepEqual(await check(source, [["resume-run", resumer]]), { kind: "ok" }, `${source} after a ${resumer} resume`);
+    // A stale resume does not hide one that completed.
+    assert.equal(outcome(await check(source, [["done-run", "completed"], ["stale-run", "running"]])), "run_already_resumed done-run");
+    assert.equal(outcome(await check(source, [["stale-run", "running"], ["done-run", "completed"]])), "run_already_resumed done-run");
   }
-  assert.deepEqual(await check("completed", "completed"), { kind: "ok" });
+  assert.deepEqual(await check("completed", [["resume-run", "completed"]]), { kind: "ok" });
 });
 
 test("a scriptPath must name a bounded regular file, so a FIFO or a huge file is a rejected call", async () => {

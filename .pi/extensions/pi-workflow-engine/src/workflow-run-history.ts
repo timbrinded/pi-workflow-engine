@@ -56,12 +56,20 @@ export interface WorkflowRunActionContext {
  * Maps each run to a stored run that resumed it and is queued, running, paused or completed, so
  * resuming it again would replay its journal a second time. A run whose every resume failed or
  * was stopped is absent, which leaves manual resume as the way back to its journal.
+ *
+ * With `isLive`, a queued or running resume counts only while it executes in this process: a resume whose process
+ * ended mid-run keeps that state on record until something reconciles it, which for a sync run nothing does.
  */
-export function supersedingRuns(records: readonly WorkflowRunRecord[]): ReadonlyMap<string, string> {
+export function supersedingRuns(
+  records: readonly WorkflowRunRecord[],
+  isLive?: (runId: string) => boolean,
+): ReadonlyMap<string, string> {
   const resumedAs = new Map<string, string>();
   for (const record of records) {
     const source = record.options.resumeFromRunId;
-    if (source !== undefined && record.state !== "failed" && record.state !== "stopped") resumedAs.set(source, record.runId);
+    if (source === undefined || record.state === "failed" || record.state === "stopped") continue;
+    if (isLive !== undefined && (record.state === "queued" || record.state === "running") && !isLive(record.runId)) continue;
+    resumedAs.set(source, record.runId);
   }
   return resumedAs;
 }
@@ -117,7 +125,11 @@ export function canRelaunchWorkflowRun(record: WorkflowRunRecord): boolean {
  */
 export function workflowRunRelaunchBlocker(record: WorkflowRunRecord): string | undefined {
   if (!hasRelaunchableWorkflowSource(record)) {
-    if (!isInlineWorkflowRun(record)) return "the workflow source cannot be verified";
+    if (!isInlineWorkflowRun(record)) {
+      return record.workflow.sourceKind === "file" && typeof record.workflow.sourceFingerprint === "string"
+        ? "it has no seal from this pi install"
+        : "the workflow source cannot be verified";
+    }
     if (record.scriptFile === undefined) return "its inline script was not retained";
     return "its inline script has no seal from this pi install";
   }
@@ -137,13 +149,13 @@ export function isChainedWorkflowRun(record: WorkflowRunRecord): boolean {
 
 /**
  * A registered workflow resolves again by name; an inline one relaunches from the script persisted beside
- * its record, and only when the record carries a seal. This check is only the seal's presence: relaunch
- * verifies it, and the script's fingerprint, before running anything.
+ * its record. Either needs the record's seal, since a repository can ship a record, and its journal, for a
+ * workflow the user has installed. This check is only the seal's presence: relaunch verifies it, and the
+ * script's fingerprint, before running anything.
  */
 export function hasRelaunchableWorkflowSource(record: WorkflowRunRecord): boolean {
-  if (typeof record.workflow.sourceFingerprint !== "string") return false;
-  return record.workflow.sourceKind === "file"
-    || (isInlineWorkflowRun(record) && record.scriptFile !== undefined && record.scriptSeal !== undefined);
+  if (typeof record.workflow.sourceFingerprint !== "string" || record.scriptSeal === undefined) return false;
+  return record.workflow.sourceKind === "file" || (isInlineWorkflowRun(record) && record.scriptFile !== undefined);
 }
 
 /** A run of an inline script (a tool `script` or `scriptPath`), not of a registered workflow. */
