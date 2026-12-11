@@ -1,77 +1,109 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "bun:test";
 import { parseGitTopLevel } from "../.pi/extensions/pi-workflow-engine/src/git.ts";
-import { captureRepositoryResumeContext } from "../.pi/extensions/pi-workflow-engine/src/resume-context.ts";
+import { captureRepositoryMutationGuard, captureRepositoryResumeContext } from "../.pi/extensions/pi-workflow-engine/src/resume-context.ts";
+import { addWorktree, removeWorktree, type WorktreeRef } from "../.pi/extensions/pi-workflow-engine/src/worktree.ts";
 import { gitCommit, runGit } from "./resume-fixtures.ts";
 
-/** A repository at a canonical path, plus a symlink to the directory that holds it. */
-async function symlinkedRepo(): Promise<{ readonly base: string; readonly realRoot: string; readonly linkedRoot: string }> {
+/**
+ * A repository at `<base>/repo` with `sub/in.txt`, reachable through a symlink to the repo root
+ * (`root-link`), a symlink into `sub` (`sub-link`), and a symlinked ancestor (`base-link`, the macOS
+ * `/var` -> `/private/var` shape). `base` itself is physical.
+ */
+async function symlinkedRepo(options: { readonly commit: boolean }) {
   const base = await realpath(await mkdtemp(join(tmpdir(), "pi-workflow-git-symlink-")));
-  await mkdir(join(base, "real"));
-  await symlink(join(base, "real"), join(base, "linked"), "dir");
-  const realRoot = join(base, "real", "repo");
-  await mkdir(join(realRoot, "nested", "workflow"), { recursive: true });
-  runGit(realRoot, ["init"]);
-  await writeFile(join(realRoot, "tracked.txt"), "baseline\n", "utf8");
-  await writeFile(join(realRoot, "nested", "workflow", "input.txt"), "input\n", "utf8");
-  runGit(realRoot, ["add", "."]);
-  gitCommit(realRoot, "baseline");
-  return { base, realRoot, linkedRoot: join(base, "linked", "repo") };
+  const repo = join(base, "repo");
+  await mkdir(join(repo, "sub"), { recursive: true });
+  runGit(repo, ["init"]);
+  await writeFile(join(repo, "tracked.txt"), "baseline\n", "utf8");
+  await writeFile(join(repo, "sub", "in.txt"), "input\n", "utf8");
+  if (options.commit) {
+    runGit(repo, ["add", "."]);
+    gitCommit(repo, "baseline");
+  }
+  await symlink(repo, join(base, "root-link"), "dir");
+  await symlink(join(repo, "sub"), join(base, "sub-link"), "dir");
+  const baseLink = `${base}-link`;
+  await symlink(base, baseLink, "dir");
+  return {
+    base,
+    repo,
+    /** Each symlinked spelling of a cwd, with the physical cwd it names and a declared input from it. */
+    spellings: [
+      { cwd: join(base, "root-link"), physical: repo, input: "sub/in.txt" },
+      { cwd: join(base, "root-link", "sub"), physical: join(repo, "sub"), input: "in.txt" },
+      { cwd: join(base, "sub-link"), physical: join(repo, "sub"), input: "in.txt" },
+      { cwd: join(baseLink, "repo", "sub"), physical: join(repo, "sub"), input: "in.txt" },
+    ],
+    async cleanup() {
+      await rm(baseLink, { force: true });
+      await rm(base, { recursive: true, force: true });
+    },
+  };
 }
 
-function showTopLevel(cwd: string): string {
-  return `${runGit(cwd, ["rev-parse", "--show-toplevel"])}\n`;
-}
-
-test("git top-level resolves through a symlinked directory in the cwd's spelling", async () => {
-  const { base, realRoot, linkedRoot } = await symlinkedRepo();
+test("git top-level accepts only a root that contains the physical cwd", async () => {
+  const fixture = await symlinkedRepo({ commit: true });
   try {
-    const cwd = join(linkedRoot, "nested", "workflow");
-    const output = showTopLevel(cwd);
-    assert.equal(output, `${realRoot}\n`, "git reports the symlink-free root");
-    assert.equal(await parseGitTopLevel(output, cwd), linkedRoot);
-    assert.equal(await parseGitTopLevel(output, linkedRoot), linkedRoot);
-    assert.equal(await parseGitTopLevel(showTopLevel(realRoot), join(realRoot, "nested")), realRoot);
+    const output = `${runGit(join(fixture.repo, "sub"), ["rev-parse", "--show-toplevel"])}\n`;
+    assert.equal(output, `${fixture.repo}\n`, "git reports the symlink-free root");
+    assert.equal(parseGitTopLevel(output, join(fixture.repo, "sub")), fixture.repo);
+    assert.equal(parseGitTopLevel(output, fixture.base), undefined);
+    assert.equal(parseGitTopLevel("\n", fixture.repo), undefined);
   } finally {
-    await rm(base, { recursive: true, force: true });
+    await fixture.cleanup();
   }
 });
 
-test("git top-level falls back to Git's root when no ancestor of the cwd is that root", async () => {
-  const { base, realRoot } = await symlinkedRepo();
+test("repository capture through a symlinked cwd matches capture at the physical cwd", async () => {
+  const fixture = await symlinkedRepo({ commit: true });
   try {
-    const cwd = join(base, "workflow-link");
-    await symlink(join(realRoot, "nested", "workflow"), cwd, "dir");
-    assert.equal(await parseGitTopLevel(showTopLevel(cwd), cwd), realRoot);
+    for (const { cwd, physical, input } of fixture.spellings) {
+      const viaLink = await captureRepositoryResumeContext(cwd, [input]);
+      assert.equal(viaLink.kind, "verified", `${cwd}: ${viaLink.kind === "unverifiable" ? viaLink.reason : ""}`);
+      assert.deepEqual(viaLink, await captureRepositoryResumeContext(physical, [input]), cwd);
+
+      const guard = await captureRepositoryMutationGuard(cwd);
+      assert.equal(guard.kind, "verified", `${cwd}: ${guard.kind === "unverifiable" ? guard.reason : ""}`);
+      assert.deepEqual(guard, await captureRepositoryMutationGuard(physical), cwd);
+    }
   } finally {
-    await rm(base, { recursive: true, force: true });
+    await fixture.cleanup();
   }
 });
 
-test("git top-level rejects a root that does not contain the cwd", async () => {
-  const { base, realRoot } = await symlinkedRepo();
-  const outside = await mkdtemp(join(tmpdir(), "pi-workflow-git-outside-"));
+test("repository capture through a symlinked cwd still rejects inputs outside that cwd", async () => {
+  const fixture = await symlinkedRepo({ commit: true });
   try {
-    assert.equal(await parseGitTopLevel(`${realRoot}\n`, outside), undefined);
-    assert.equal(await parseGitTopLevel(`${join(base, "missing")}\n`, outside), undefined);
-    assert.equal(await parseGitTopLevel("\n", realRoot), undefined);
+    const escaped = await captureRepositoryResumeContext(join(fixture.base, "sub-link"), ["../tracked.txt"]);
+    assert.equal(escaped.kind, "unverifiable");
+    if (escaped.kind !== "unverifiable") assert.fail("expected workflow cwd escape rejection");
+    assert.match(escaped.reason, /escapes the workflow cwd/);
   } finally {
-    await rm(outside, { recursive: true, force: true });
-    await rm(base, { recursive: true, force: true });
+    await fixture.cleanup();
   }
 });
 
-test("repository capture through a symlinked directory matches capture at the real path", async () => {
-  const { base, realRoot, linkedRoot } = await symlinkedRepo();
+test("unborn-repo worktree snapshot through a symlinked cwd matches the physical cwd's", async () => {
+  const fixture = await symlinkedRepo({ commit: false });
+  const added: WorktreeRef[] = [];
   try {
-    const viaLink = await captureRepositoryResumeContext(join(linkedRoot, "nested", "workflow"), ["input.txt"]);
-    const viaReal = await captureRepositoryResumeContext(join(realRoot, "nested", "workflow"), ["input.txt"]);
-    assert.equal(viaLink.kind, "verified", viaLink.kind === "unverifiable" ? viaLink.reason : undefined);
-    assert.deepEqual(viaLink, viaReal);
+    const physical = await addWorktree({ repoCwd: fixture.repo });
+    assert.ok(!("error" in physical), "error" in physical ? physical.error : undefined);
+    added.push(physical);
+    for (const { cwd } of fixture.spellings) {
+      const viaLink = await addWorktree({ repoCwd: cwd });
+      assert.ok(!("error" in viaLink), `${cwd}: ${"error" in viaLink ? viaLink.error : ""}`);
+      added.push(viaLink);
+      assert.equal(viaLink.snapshot, true, cwd);
+      assert.equal(viaLink.baselineOid, physical.baselineOid, cwd);
+      assert.equal(await readFile(join(viaLink.path, "sub", "in.txt"), "utf8"), "input\n");
+    }
   } finally {
-    await rm(base, { recursive: true, force: true });
+    for (const ref of added) await removeWorktree({ repoCwd: fixture.repo, path: ref.path, snapshot: ref.snapshot });
+    await fixture.cleanup();
   }
 });

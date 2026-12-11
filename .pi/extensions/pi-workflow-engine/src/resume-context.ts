@@ -1,5 +1,5 @@
 import type { Stats } from "node:fs";
-import { lstat, stat } from "node:fs/promises";
+import { lstat, realpath, stat } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { throwIfAborted } from "./cancellation.ts";
 import { isMissingPathError } from "./filesystem-error.ts";
@@ -77,9 +77,10 @@ type RepositoryRevision =
   | { readonly state: "git"; readonly head: string }
   | { readonly state: "unborn" };
 
+/** `cwd` is the workflow cwd as a physical path, the spelling Git uses for `root`. */
 type RepositoryInspection =
-  | { readonly kind: "git"; readonly root: string; readonly revision: RepositoryRevision }
-  | { readonly kind: "non-git" }
+  | { readonly kind: "git"; readonly cwd: string; readonly root: string; readonly revision: RepositoryRevision }
+  | { readonly kind: "non-git"; readonly cwd: string }
   | { readonly kind: "unverifiable"; readonly reason: string };
 
 type BoundedProcessFailureResult = Extract<BoundedProcessResult, { readonly ok: false }>;
@@ -107,14 +108,14 @@ export async function captureRepositoryResumeContext(
   const repository = await inspectRepository(cwd, signal);
   if (repository.kind === "unverifiable") return repository;
   if (repository.kind === "non-git") {
-    return await captureNonGitRepositoryContext(cwd, [".", ...additionalInputs], signal);
+    return await captureNonGitRepositoryContext(repository.cwd, [".", ...additionalInputs], signal);
   }
 
   const resolvedInputs = resolveDeclaredInputPaths(
     repository.root,
     additionalInputs,
     FINGERPRINT_EXCLUDED_RELATIVE_PATHS,
-    cwd,
+    repository.cwd,
   );
   if (resolvedInputs.kind === "unverifiable") return resolvedInputs;
   const [gitVisible, explicit] = await Promise.all([
@@ -228,23 +229,31 @@ export async function captureRepositoryMutationGuard(
 }
 
 async function inspectRepository(
-  cwd: string,
+  workflowCwd: string,
   signal: AbortSignal | undefined,
 ): Promise<RepositoryInspection> {
+  // Git reports its root with symlinks resolved, so probe and compare from the physical cwd.
+  let cwd: string;
+  try {
+    cwd = await realpath(workflowCwd);
+  } catch (error) {
+    throwIfAborted(signal);
+    return { kind: "unverifiable", reason: `workflow cwd cannot be resolved: ${unknownErrorMessage(error)}` };
+  }
   throwIfAborted(signal);
   const probe = await runContextGit(cwd, ["rev-parse", "--is-inside-work-tree"], signal);
   throwIfAborted(signal);
   if (!probe.ok) {
     if (probe.failure.kind === "exit") {
       const marker = await findGitControlPath(cwd, signal);
-      if (marker.kind === "absent") return { kind: "non-git" };
+      if (marker.kind === "absent") return { kind: "non-git", cwd };
       if (marker.kind === "unknown") return { kind: "unverifiable", reason: marker.reason };
     }
     return { kind: "unverifiable", reason: processFailureReason("git repository probe", probe) };
   }
 
   const insideWorkTree = probe.stdout.trim();
-  if (insideWorkTree === "false") return { kind: "non-git" };
+  if (insideWorkTree === "false") return { kind: "non-git", cwd };
   if (insideWorkTree !== "true") {
     return { kind: "unverifiable", reason: `git repository probe returned an unexpected value: ${insideWorkTree || "<empty>"}` };
   }
@@ -257,16 +266,16 @@ async function inspectRepository(
   if (!rootResult.ok) {
     return { kind: "unverifiable", reason: processFailureReason("git top-level probe", rootResult) };
   }
-  const root = await parseGitTopLevel(rootResult.stdout, cwd);
+  const root = parseGitTopLevel(rootResult.stdout, cwd);
   if (!root) return { kind: "unverifiable", reason: "git top-level probe returned an invalid path" };
   if (headResult.ok) {
     const head = headResult.stdout.trim();
     return isGitObjectId(head)
-      ? { kind: "git", root, revision: { state: "git", head } }
+      ? { kind: "git", cwd, root, revision: { state: "git", head } }
       : { kind: "unverifiable", reason: "git HEAD probe returned an invalid revision" };
   }
   return headResult.failure.kind === "exit" && headResult.failure.code === 1
-    ? { kind: "git", root, revision: { state: "unborn" } }
+    ? { kind: "git", cwd, root, revision: { state: "unborn" } }
     : { kind: "unverifiable", reason: processFailureReason("git HEAD probe", headResult) };
 }
 
