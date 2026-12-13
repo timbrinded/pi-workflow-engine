@@ -9,7 +9,7 @@ import { truncateText } from "./text.ts";
 import { countAgents, formatDuration } from "./ui/workflow-format.ts";
 import { unknownErrorMessage } from "./unknown-error.ts";
 import { formatWorkflowUsageLine } from "./usage.ts";
-import { workflowResultSummary, type WorkflowRunReport } from "./workflow-execution.ts";
+import type { WorkflowRunReport } from "./workflow-execution.ts";
 import type { ActiveWorkflowInspection, LiveWorkflowRuns } from "./workflow-inspections.ts";
 import { formatResultForContext, formatWorkflowRunFileLines } from "./workflow-result-context.ts";
 import { formatWorkflowRunDuration, supersedingRuns, workflowRunDisplayName } from "./workflow-run-history.ts";
@@ -209,18 +209,10 @@ class WorkflowRunsView {
     );
   }
 
-  /**
-   * A completed run's full result, bounded as a workflow result is, when the run's result or receipt reached this
-   * session: a record the project ships is not this session's to read in full. Undefined when it adds nothing to
-   * the outcome line.
-   */
+  /** Only the session that received the run's result or receipt may read more than the outcome preview. */
   private sessionResult(record: WorkflowRunRecord): string | undefined {
     if (record.state !== "completed" || record.result.kind !== "value" || !this.sessionRuns().has(record.runId)) return undefined;
-    const text = formatResultForContext(record.result.value, record.runId);
-    const summary = workflowResultSummary(record.result.value);
-    if (text === summary) return undefined;
-    // The outcome line already gives the summary.
-    return summary !== undefined && text.startsWith(`${summary}\n\n`) ? text.slice(summary.length + 2) : text;
+    return formatResultForContext(record.result.value, record.runId);
   }
 
   /**
@@ -407,8 +399,7 @@ function formatRetainedRunStatus(record: WorkflowRunRecord, status: RetainedRunS
     `State: ${record.state} · phase ${workflowRunPhase(record.progress)} · ${formatWorkflowRunDuration(record, status.now)}`,
     ...(inFlight ? ["It is not running in this session: another pi session may own it, or the process that ran it ended."] : []),
     ...(status.report?.health ?? formatRunHealth(record.progress, record.health, { audience: "record" })),
-    ...(inFlight ? [] : [`Outcome: ${retainedRunSummary(record)}`]),
-    ...(status.result === undefined ? [] : ["", status.result]),
+    ...(inFlight ? [] : [`Outcome: ${status.result ?? retainedRunSummary(record)}`]),
     ...(record.state === "failed" && status.report?.excerpt !== undefined ? [status.report.excerpt] : []),
     "",
     ...formatWorkflowRunFileLines(record.runId, record.scriptFile !== undefined),
