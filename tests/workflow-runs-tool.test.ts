@@ -380,6 +380,33 @@ test("a settled run's status carries its full result to the session that receive
   }
 });
 
+test("status and wait return long text once to the owning session and only a preview elsewhere", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "pi-workflow-long-result-"));
+  const store = new ProjectWorkflowRunStore(cwd);
+  const usage = { agents: [], totals: emptyWorkflowUsageTotals(), assistantMessages: 0 };
+  const text = "Supporting observations. ".repeat(24) + "Final decision.";
+  try {
+    for (const runId of ["plain", "summary"]) {
+      const options = resolveWorkflowRunOptions({});
+      const queued = createWorkflowRunRecord({ runId, workflow: registeredWorkflow("reviewed"), options, progress: snapshot({ runId }) });
+      const running = transitionWorkflowRun(queued, { state: "running", progress: snapshot({ runId }), at: NOW });
+      const result = runId === "plain" ? text : { summary: text };
+      await store.save(transitionWorkflowRun(running, { state: "completed", progress: snapshot({ runId }), usage, result, at: NOW + 10 }));
+
+      const entries = [workflowResultEntry(runId)];
+      for (const action of ["status", "wait"] as const) {
+        const own = toolText(await callRunsTool({ action, runId }, [], { store, entries }));
+        assert.ok(own.includes(text));
+        assert.equal(own.match(/Supporting observations/g)?.length, 24);
+        const other = toolText(await callRunsTool({ action, runId }, [], { store, entries: [] }));
+        assert.doesNotMatch(other, /Final decision/);
+      }
+    }
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
 test("a chained run whose inputs reached another session names no resume call this session cannot make", async () => {
   const cwd = await mkdtemp(join(tmpdir(), "pi-workflow-runs-chained-elsewhere-"));
   const store = new ProjectWorkflowRunStore(cwd);
