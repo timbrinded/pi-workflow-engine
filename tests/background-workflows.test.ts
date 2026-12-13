@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "bun:test";
@@ -7,10 +7,14 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import {
   BackgroundWorkflowCoordinator,
   backgroundOrigin,
+  backgroundResultDetails,
+  formatBackgroundDelivery,
+  readSealedRunScript,
 } from "../.pi/extensions/pi-workflow-engine/src/background-workflows.ts";
 import { raceWithAbort } from "../.pi/extensions/pi-workflow-engine/src/cancellation.ts";
 import { isRecord } from "../.pi/extensions/pi-workflow-engine/src/guards.ts";
 import { runWorkflow } from "../.pi/extensions/pi-workflow-engine/src/engine.ts";
+import { compileInlineWorkflow } from "../.pi/extensions/pi-workflow-engine/src/inline-workflow.ts";
 import { resolveWorkflowRunOptions, type ResolvedWorkflowRunOptions } from "../.pi/extensions/pi-workflow-engine/src/options.ts";
 import { createProviderUsageLimitPauseRecord, WorkflowProviderUsageLimitError } from "../.pi/extensions/pi-workflow-engine/src/provider-usage-limit.ts";
 import { emptyWorkflowUsageTotals } from "../.pi/extensions/pi-workflow-engine/src/usage.ts";
@@ -22,6 +26,7 @@ import {
   type WorkflowRunRecord,
 } from "../.pi/extensions/pi-workflow-engine/src/workflow-run-record.ts";
 import { ProjectWorkflowRunStore } from "../.pi/extensions/pi-workflow-engine/src/workflow-run-store.ts";
+import { WORKFLOW_DIAGNOSIS_GUIDANCE } from "../.pi/extensions/pi-workflow-engine/src/workflow-result-context.ts";
 import { createTestTheme, plain } from "./fixtures/theme.ts";
 
 interface SessionHarness {
@@ -221,7 +226,7 @@ function runFileLines(runId: string): string[] {
     `Record: ${join(dir, `${runId}.run.json`)}`,
     `Script: ${join(dir, `${runId}.script.js`)}`,
     `Journal: ${join(dir, `${runId}.jsonl`)}`,
-    "If the result is empty or unexpected, read the journal before diagnosing.",
+    WORKFLOW_DIAGNOSIS_GUIDANCE,
   ];
 }
 
@@ -282,6 +287,72 @@ test("a woken delivery of a failed inline run carries its whole error and run fi
     assert.match(content, /State: failed/);
     assert.ok(content.includes(`Workflow failed: ${error}`));
     for (const line of runFileLines(runId)) assert.ok(content.includes(line), line);
+    // A delivery after a restart has only the record's counts and codes, never its log lines.
+    assert.match(content, /State: failed\n\nHealth: no agents ran · 1 script error\nTime: \S+ wall\n\nWorkflow failed/);
+    assert.doesNotMatch(content, /Recent log/);
+    const scriptPath = join(".pi", ".workflow-runs", `${runId}.script.js`);
+    assert.ok(
+      content.includes(`Next: fix the script errors in ${scriptPath} (or the sub-workflow script they name), then call workflow { scriptPath: "${scriptPath}", resumeFromRunId: "${runId}" } to resume this run.
+Replay: no agent call completed, so a resume runs every call.`),
+      content,
+    );
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test("a delivery prefers the run's in-process transcript, and names a resume call only for a run that needs one", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "pi-workflow-background-transcript-"));
+  const harness: SessionHarness = { branch: [], idle: true };
+  const ctx = context(cwd, "session-transcript", harness);
+  const sent: SentMessage[] = [];
+  const coordinator = new BackgroundWorkflowCoordinator(fakePi(harness, sent));
+  const content = (runId: string) =>
+    sent.find((message) => isRecord(message.details) && message.details.runId === runId)?.content ?? "";
+  try {
+    await coordinator.start({
+      ctx,
+      runId: "background-transcript-run",
+      name: "background-transcript",
+      async run(signal, onStarted) {
+        await runWorkflow({ ...ctx, signal }, workflow("background-transcript", async () => {
+          throw new Error("transcript failure");
+        }), "", {
+          runId: "background-transcript-run",
+          signal,
+          background: backgroundOrigin(ctx, 1),
+          onRunMetadata: () => onStarted(),
+        }).catch(() => undefined);
+        coordinator.rememberTranscript("background-transcript-run", {
+          health: ["Health: in-process block"],
+          excerpt: "at script line 7: throw new Error(\"transcript failure\");",
+        });
+      },
+    });
+    const store = new ProjectWorkflowRunStore(cwd);
+    for (let attempt = 0; attempt < 100; attempt++) {
+      if ((await store.load("background-transcript-run"))?.background?.delivery.state === "delivered") break;
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    const delivered = content("background-transcript-run");
+    assert.match(delivered, /State: failed\n\nHealth: in-process block\n\nWorkflow failed: transcript failure\nat script line 7: /);
+    // This run's script was never persisted, and it took no args, so the call names the script and passes no args.
+    // The error escaped the script's own code, so the script needs a fix first.
+    assert.ok(
+      delivered.endsWith(`
+Next: the script was not persisted, so fix its script errors, then call workflow { script: <the fixed script>, resumeFromRunId: "background-transcript-run", resumeEditedWorkflow: true } to resume this run.
+Replay: no agent call completed, so a resume runs every call.`),
+      delivered,
+    );
+
+    // A clean completion and a stopped run need no resume call.
+    await runWorkflow(ctx, workflow("background-clean", async () => ({ summary: "clean" })), "", {
+      runId: "background-clean-run",
+      background: backgroundOrigin(ctx, 1),
+    });
+    await coordinator.durableRunSettled(ctx, "background-clean-run");
+    assert.match(content("background-clean-run"), /State: completed\n\nHealth: no agents ran\n/);
+    assert.doesNotMatch(content("background-clean-run"), /Next: /);
   } finally {
     await rm(cwd, { recursive: true, force: true });
   }
@@ -439,6 +510,8 @@ test("an active background run can be stopped without affecting unrelated host w
     );
     assert.equal(sent.length, 1);
     assert.match(sent[0]?.content ?? "", /State: stopped/);
+    // The user stopped it, so the delivery suggests no resume.
+    assert.doesNotMatch(sent[0]?.content ?? "", /Next: /);
   } finally {
     await rm(cwd, { recursive: true, force: true });
   }
@@ -695,3 +768,74 @@ async function waitFor(predicate: () => boolean | Promise<boolean>): Promise<voi
   }
   throw new Error("Timed out waiting for background workflow state.");
 }
+
+test("a delivery after a restart quotes the run's own lines from its sealed script, and never from an edited one", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "pi-workflow-background-sealed-quote-"));
+  const harness: SessionHarness = { branch: [], idle: true };
+  const ctx = context(cwd, "session-sealed-quote", harness);
+  const runId = "background-sealed-quote";
+  const source = [
+    'export const meta = { name: "sealed-quote", description: "Sealed quote probe" };',
+    "export default async function run(api) {",
+    '  await api.parallel([async () => { throw new TypeError("slot broke"); }]);',
+    '  throw new Error("run broke");',
+    "}",
+  ].join("\n");
+  try {
+    await assert.rejects(runWorkflow(ctx, compileInlineWorkflow(source), "", { runId, background: backgroundOrigin(ctx, 1) }), /run broke/);
+    const sent: SentMessage[] = [];
+    await new BackgroundWorkflowCoordinator(fakePi(harness, sent)).sessionStarted(ctx);
+
+    const content = sent[0]?.content ?? "";
+    assert.ok(content.includes(`Health: no agents ran · 2 script errors · 1 null slot
+- parallel slot 0 threw a script error
+  at script line 3: await api.parallel([async () => { throw new TypeError("slot broke"); }]);
+`), content);
+    assert.ok(content.includes('\nat script line 4: throw new Error("run broke");\n'), content);
+    // The record itself keeps only where the errors were, never the lines or messages.
+    const record = await new ProjectWorkflowRunStore(cwd).load(runId);
+    if (record === undefined) throw new Error("expected the run record");
+    assert.doesNotMatch(JSON.stringify(record), /slot broke|throw new/);
+    assert.equal(await readSealedRunScript(cwd, record), source);
+
+    // An edited script no longer matches the sealed fingerprint, and a record without a seal is not trusted.
+    await writeFile(join(cwd, ".pi", ".workflow-runs", `${runId}.script.js`), source.replace("run broke", "edited"));
+    assert.equal(await readSealedRunScript(cwd, record), undefined);
+    await writeFile(join(cwd, ".pi", ".workflow-runs", `${runId}.script.js`), source);
+    assert.equal(await readSealedRunScript(cwd, { ...record, scriptSeal: undefined }), undefined);
+    const unquoted = formatBackgroundDelivery(record, backgroundResultDetails(record));
+    assert.ok(unquoted.includes("- parallel slot 0 threw a script error at script line 3\n"), unquoted);
+    assert.doesNotMatch(unquoted, /throw new/);
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test("a delivery's resume call waits for a usage limit to lift, and an unverifiable workflow gets none", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "pi-workflow-background-recovery-"));
+  const ctx = context(cwd, "session-recovery", { branch: [], idle: true });
+  const usage = { agents: [], totals: emptyWorkflowUsageTotals(), assistantMessages: 0 };
+  const limit = new WorkflowProviderUsageLimitError({ stopReason: "error", providerMessage: "HTTP 429", provider: "openai" });
+  try {
+    const options = resolveWorkflowRunOptions({ background: backgroundOrigin(ctx, 1) });
+    const queued = createWorkflowRunRecord({ runId: "paused-run", workflow: workflow("paused-run", async () => undefined), options, progress: progress("paused-run") });
+    const running = transitionWorkflowRun(queued, { state: "running", progress: progress("paused-run"), at: 2 });
+    const pausedRecord = createProviderUsageLimitPauseRecord(limit, options, false, 10_000);
+    const paused = transitionWorkflowRun(running, { state: "paused", progress: progress("paused-run"), ...pausedRecord, at: 3 });
+    const eligible = new Date(pausedRecord.pause.nextEligibleAt).toISOString();
+    assert.ok(
+      formatBackgroundDelivery(paused, backgroundResultDetails(paused)).includes(
+        `Next: after ${eligible}, when the provider usage limit lifts, the script was not persisted, so call workflow { script: <the same script>, resumeFromRunId: "paused-run" } to resume this run`,
+      ),
+    );
+
+    const internal: LoadedWorkflow = { ...workflow("internal-run", async () => undefined), source: { kind: "unverifiable", reason: "internal follow-up" } };
+    const failed = transitionWorkflowRun(
+      transitionWorkflowRun(createWorkflowRunRecord({ runId: "internal-run", workflow: internal, options, progress: progress("internal-run") }), { state: "running", progress: progress("internal-run"), at: 2 }),
+      { state: "failed", progress: progress("internal-run"), usage, error: new Error("follow-up failed"), at: 3 },
+    );
+    assert.doesNotMatch(formatBackgroundDelivery(failed, backgroundResultDetails(failed)), /Next: /);
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});

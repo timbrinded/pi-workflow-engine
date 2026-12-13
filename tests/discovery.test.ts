@@ -8,6 +8,7 @@ import { test } from "bun:test";
 import { discoverWorkflows } from "../.pi/extensions/pi-workflow-engine/src/discovery.ts";
 import { inlineScriptFingerprint } from "../.pi/extensions/pi-workflow-engine/src/inline-workflow.ts";
 import { captureWorkflowResumeContext } from "../.pi/extensions/pi-workflow-engine/src/resume-context.ts";
+import { scriptErrorLocation } from "../.pi/extensions/pi-workflow-engine/src/script-error-location.ts";
 import type { WorkflowApi } from "../.pi/extensions/pi-workflow-engine/src/types.ts";
 import { BUILTIN_WORKFLOW_DEFINITIONS } from "../.pi/extensions/pi-workflow-engine/src/workflows.ts";
 import { MAX_WORKFLOW_SCRIPT_FILE_BYTES } from "../.pi/extensions/pi-workflow-engine/src/workflow-script-file.ts";
@@ -201,6 +202,27 @@ test("saved scripts load from the project then the user dir, after built-ins, wi
     await rm(tempRepo, { recursive: true, force: true });
     await rm(project, { recursive: true, force: true });
     await rm(dirname(userWorkflowDir), { recursive: true, force: true });
+  }
+});
+
+test("a saved script keeps its script-line locator, so its errors map to the file's own lines", async () => {
+  const tempRepo = await mkdtemp(join(tmpdir(), "workflow-engine-discovery-located-"));
+  const project = await mkdtemp(join(tmpdir(), "workflow-engine-located-project-"));
+  const projectWorkflowDir = join(project, ".pi", "workflows");
+  const source = 'export const meta = { name: "saved-thrower", description: "" };\n\nexport default async function run() {\n  throw new TypeError("saved bug");\n}\n';
+  try {
+    await mkdir(projectWorkflowDir, { recursive: true });
+    await writeFile(join(projectWorkflowDir, "saved-thrower.js"), source);
+
+    const saved = (await discoverWorkflows(tempRepo, { refresh: true, userWorkflowDir: join(project, "no-user-dir"), projectDir: project })).get("saved-thrower");
+    const error = await saved?.default({} as WorkflowApi).then(() => undefined, (rejected: unknown) => rejected);
+
+    assert.ok(error instanceof TypeError);
+    assert.equal(saved?.locateScriptError?.(error)?.line, 4);
+    assert.equal(scriptErrorLocation(error)?.line, 4);
+  } finally {
+    await rm(tempRepo, { recursive: true, force: true });
+    await rm(project, { recursive: true, force: true });
   }
 });
 

@@ -4,6 +4,7 @@ import { basename, dirname, join } from "node:path";
 import { ensureWorkflowRunsDir, validateWorkflowRunId, WORKFLOW_RUNS_DIR } from "./journal.ts";
 import type { WorkflowProgressSnapshot } from "./progress-types.ts";
 import {
+  dropUnknownRunRecordVocabulary,
   isWorkflowRunRecord,
   transitionWorkflowRun,
   updateWorkflowRunProgress,
@@ -184,6 +185,7 @@ async function loadWorkflowRunRecord(path: string): Promise<WorkflowRunRecord | 
     const content = await readFile(path, "utf8");
     if (Buffer.byteLength(content) > MAX_RECORD_BYTES) return undefined;
     const parsed = JSON.parse(content) as unknown;
+    dropUnknownRunRecordVocabulary(parsed);
     if (!isWorkflowRunRecord(parsed)) return undefined;
     const file = basename(path);
     const pathRunId = file.slice(0, -WORKFLOW_RUN_RECORD_SUFFIX.length);

@@ -1,14 +1,17 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { Static, TSchema } from "typebox";
-import { bindParallel, bindPipeline, Semaphore } from "./concurrency.ts";
+import { bindParallel, bindPipeline, Semaphore, type FanOutReporterFactory } from "./concurrency.ts";
 import { WorkflowAgentLimiter } from "./agent-limits.ts";
+import { agentAuthoringWarnings } from "./authoring-warnings.ts";
 import { defaultAgentRetryScheduler, type AgentRetryScheduler } from "./agent-retry.ts";
 import { resolveWorkflowModelProfiles, type ResolvedWorkflowModelProfiles } from "./model-profiles.ts";
-import { abortReason, isWorkflowPauseError, linkAbortSignal, throwIfAborted } from "./cancellation.ts";
+import { abortReason, isFatalWorkflowError, isWorkflowPauseError, linkAbortSignal, throwIfAborted } from "./cancellation.ts";
 import { createBudget } from "./budget.ts";
 import { runAgent, type AgentExecutionOptions, type RunContext } from "./agent-runner.ts";
 import { runClassifier } from "./classify.ts";
 import { ProgressTracker } from "./progress.ts";
+import { RunDiagnostics, scriptName } from "./run-diagnostics.ts";
+import { workflowErrorLocation } from "./script-error-location.ts";
 import { createPerfRecorder, formatPerfSummary, type PerfSink } from "./perf.ts";
 import { createWorkflowUsageRecorder, type WorkflowUsageSink } from "./usage.ts";
 import {
@@ -112,7 +115,9 @@ export async function runResolvedWorkflow(
   const journalPath = workflowJournalPath(ctx.cwd, runId);
   const resumePath = resolvedOptions.resumeFromRunId ? workflowJournalPath(ctx.cwd, resolvedOptions.resumeFromRunId) : undefined;
   const runStore = new ProjectWorkflowRunStore(ctx.cwd);
-  const script = await sealRunScript(ctx.cwd, runId, mod);
+  const semaphore = new Semaphore(resolvedOptions.concurrency);
+  const diagnostics = new RunDiagnostics({ semaphore });
+  const script = await sealRunScript(ctx.cwd, runId, mod, diagnostics);
   let persistenceFailureReported = false;
   const initialRecord = createWorkflowRunRecord({
     runId,
@@ -127,6 +132,7 @@ export async function runResolvedWorkflow(
     runStore,
     initialRecord,
     (error) => {
+      diagnostics.warn("record_write_failed");
       if (persistenceFailureReported) return;
       persistenceFailureReported = true;
       process.stderr.write(`[${mod.meta.name}] run persistence failed: ${unknownErrorMessage(error)}\n`);
@@ -177,7 +183,7 @@ export async function runResolvedWorkflow(
       cwd: ctx.cwd,
       hostModel: ctx.model,
       modelRegistry: ctx.modelRegistry,
-      semaphore: new Semaphore(resolvedOptions.concurrency),
+      semaphore,
       agentLimiter: new WorkflowAgentLimiter(resolvedOptions.maxAgents),
       agentTimeoutMs: resolvedOptions.agentTimeoutMs,
       agentRetries: resolvedOptions.agentRetries,
@@ -192,6 +198,7 @@ export async function runResolvedWorkflow(
       budget,
       journal,
       worktrees,
+      diagnostics,
       hostTools: resolvedOptions.hostTools,
       classifierRoutes: new Map(),
     };
@@ -215,6 +222,7 @@ export async function runResolvedWorkflow(
       perf,
       usage,
       progress,
+      diagnostics,
       runStore,
       worktrees,
       unlinkSignals: [unlinkContextAbortSignal, unlinkOptionAbortSignal],
@@ -228,24 +236,29 @@ export async function runResolvedWorkflow(
       : { ok: false, error: combinedWorkflowError(workflowOutcome.error, finalizationOutcome.error) };
   }
   const pauseError = outcome.ok ? undefined : backgroundPauseError(outcome.error, ctx.signal, resolvedOptions.signal);
+  // The record keeps the counts and codes; transcript-only detail is dropped as it is persisted.
+  const health = diagnostics.snapshot();
   if (outcome.ok) {
     durableRun.transition({
       state: "completed",
       progress: progress.snapshot(),
       usage: usage.snapshot(),
       result: outcome.value,
+      health,
     });
   } else if (pauseError instanceof WorkflowProviderUsageLimitError) {
     durableRun.transition({
       state: "paused",
       progress: progress.snapshot(),
       ...createProviderUsageLimitPauseRecord(pauseError, resolvedOptions, canRelaunchWorkflowRun(initialRecord)),
+      health,
     });
   } else if (pauseError) {
     durableRun.transition({
       state: "paused",
       progress: progress.snapshot(),
       message: unknownErrorMessage(pauseError),
+      health,
     });
   } else {
     durableRun.transition({
@@ -253,6 +266,7 @@ export async function runResolvedWorkflow(
       progress: progress.snapshot(),
       usage: usage.snapshot(),
       error: outcome.error,
+      health,
     });
   }
   await durableRun.flush().catch(() => undefined);
@@ -267,7 +281,12 @@ export async function runResolvedWorkflow(
  * script resolves again by name, and the seal pins the content that ran. A failed write or seal only
  * costs the run its relaunch from `/workflow:runs`.
  */
-async function sealRunScript(cwd: string, runId: string, mod: LoadedWorkflow): Promise<{ readonly path?: string; readonly seal?: string }> {
+async function sealRunScript(
+  cwd: string,
+  runId: string,
+  mod: LoadedWorkflow,
+  diagnostics: RunDiagnostics,
+): Promise<{ readonly path?: string; readonly seal?: string }> {
   const { source } = mod;
   const savedScript = source.kind === "file" && source.selfContained === true;
   if (!savedScript && (source.kind !== "fingerprint" || mod.inlineScript === undefined)) return {};
@@ -277,6 +296,7 @@ async function sealRunScript(cwd: string, runId: string, mod: LoadedWorkflow): P
       path = await persistWorkflowRunScript(cwd, runId, mod.inlineScript);
     } catch (error) {
       process.stderr.write(`[${mod.meta.name}] script persistence failed: ${unknownErrorMessage(error)}\n`);
+      diagnostics.warn("script_persist_failed");
       return {};
     }
   }
@@ -284,6 +304,7 @@ async function sealRunScript(cwd: string, runId: string, mod: LoadedWorkflow): P
     return { path, seal: await sealWorkflowRunScript(runId, source.fingerprint) };
   } catch (error) {
     process.stderr.write(`[${mod.meta.name}] script seal failed, so /workflow:runs cannot relaunch this run: ${unknownErrorMessage(error)}\n`);
+    diagnostics.warn("seal_failed");
     return { path };
   }
 }
@@ -312,6 +333,7 @@ interface WorkflowFinalizationInput {
   readonly perf: PerfSink;
   readonly usage: WorkflowUsageSink;
   readonly progress: ProgressTracker;
+  readonly diagnostics: RunDiagnostics;
   readonly runStore: WorkflowRunStore;
   readonly worktrees: WorktreeRegistry;
   readonly unlinkSignals: readonly (() => void)[];
@@ -354,6 +376,11 @@ async function finalizeWorkflowRun(input: WorkflowFinalizationInput): Promise<vo
         run: () => input.options.onProgressSnapshot?.(input.progress.snapshot()),
       },
       {
+        name: "diagnostics snapshot callback",
+        criticality: "best-effort",
+        run: () => input.options.onDiagnosticsSnapshot?.(input.diagnostics.snapshot()),
+      },
+      {
         name: "progress source clear",
         criticality: "best-effort",
         run: () => input.options.onProgressSource?.(undefined),
@@ -386,7 +413,11 @@ function createWorkflowAgent(
   function agent<S extends TSchema>(prompt: string, opts: AgentOptions<S> & { schema: S }): Promise<Static<S>>;
   function agent(prompt: string, opts?: AgentOptions): Promise<string>;
   function agent(prompt: string, agentOpts?: AgentOptions): Promise<unknown> {
-    const scopedOptions = scope.agentOptions(withPhaseProfile(mod.meta, agentOpts));
+    const routedOptions = withPhaseProfile(mod.meta, agentOpts);
+    for (const warning of agentAuthoringWarnings(mod.meta, agentOpts, routedOptions)) {
+      rc.diagnostics.recordAuthoringWarning(warning.kind, warning.example, scope);
+    }
+    const scopedOptions = scope.agentOptions(routedOptions);
     const executionOptions: AgentExecutionOptions =
       scopedOptions.isolation === "worktree" && mod.isolatedWorktreeBaseline !== undefined
         ? { ...scopedOptions, worktreeBaseline: mod.isolatedWorktreeBaseline }
@@ -427,6 +458,12 @@ export async function runWorkflowWithContext(
     workflow: await captureWorkflowResumeContext(mod, rc.signal),
   };
 
+  // A child's script lines are not the parent's, so its warnings and script errors name the child.
+  const scriptOwner = depth === 0 ? undefined : mod.meta.name;
+  // The compiler's lint warnings reach the Health block once the script runs.
+  for (const warning of mod.lintWarnings ?? []) {
+    rc.diagnostics.recordAuthoringWarning(warning.kind, `${scriptName(scriptOwner)} line ${warning.line}`, progress, { distinct: true });
+  }
   const agent = createWorkflowAgent(rc, scope, mod, resumeContext);
 
   const workflow: WorkflowApi["workflow"] =
@@ -435,28 +472,46 @@ export async function runWorkflowWithContext(
           throw new Error("workflow() can only nest one level deep");
         }
       : async (ref, childArgs) => {
-          if (!opts.resolveWorkflow) throw new Error("sub-workflows are not enabled in this context");
-          const childMod = await opts.resolveWorkflow(ref);
-          // A child controller isolates the child's failures from the parent (so the parent can
-          // try/catch a failed sub-workflow), while still cancelling the child when the run aborts.
-          const childController = new AbortController();
-          const unlink = linkAbortSignal(rc.signal, childController);
+          const resolveWorkflow = opts.resolveWorkflow;
+          if (!resolveWorkflow) throw new Error("sub-workflows are not enabled in this context");
+          let childMod: LoadedWorkflow | undefined;
           try {
-            const childInput = childArgs === undefined ? "" : childArgs;
-            return await runWorkflowWithContext({ ...rc, signal: childController.signal }, progress, childMod, childInput, {
-              abortController: childController,
-              submissionLimit: opts.submissionLimit,
-              resolveWorkflow: opts.resolveWorkflow,
-              depth: depth + 1,
-              progressPrefix: `${childMod.meta.name} ▸ `,
-              progressNamespace: childMod.meta.name,
+            childMod = await resolveWorkflow(ref);
+            // A child controller isolates the child's failures from the parent (so the parent can
+            // try/catch a failed sub-workflow), while still cancelling the child when the run aborts.
+            const childController = new AbortController();
+            const unlink = linkAbortSignal(rc.signal, childController);
+            try {
+              const childInput = childArgs === undefined ? "" : childArgs;
+              return await runWorkflowWithContext({ ...rc, signal: childController.signal }, progress, childMod, childInput, {
+                abortController: childController,
+                submissionLimit: opts.submissionLimit,
+                resolveWorkflow,
+                depth: depth + 1,
+                progressPrefix: `${childMod.meta.name} ▸ `,
+                progressNamespace: childMod.meta.name,
+              });
+            } finally {
+              unlink();
+              scope.restorePhase();
+            }
+          } catch (error) {
+            if (isFatalWorkflowError(error, rc.signal)) throw error;
+            // Attributed to the sub-workflow, so a fan-out over children does not count it as this script's error.
+            rc.diagnostics.recordSubWorkflowFailure(error, workflowRefLabel(ref), {
+              log: scope.log,
+              locate: childMod?.locateScriptError,
+              workflow: childMod?.meta.name,
             });
-          } finally {
-            unlink();
-            scope.restorePhase();
+            // A thrown primitive cannot be marked, so it reaches the parent as an Error that can.
+            const failure = isObjectLike(error) ? error : new Error(unknownErrorMessage(error), { cause: error });
+            rc.diagnostics.markReported(failure);
+            throw failure;
           }
         };
 
+  const reportFanOut: FanOutReporterFactory = (call) =>
+    rc.diagnostics.openFanOut(call, { log: scope.log, locate: mod.locateScriptError, quote: mod.quoteScriptLine, workflow: scriptOwner });
   const api: WorkflowApi = {
     agent,
     classify: (context, classifyOpts) => runClassifier(rc, context, { ...classifyOpts, phase: scope.agentOptions({ phase: classifyOpts?.phase }).phase }),
@@ -465,8 +520,9 @@ export async function runWorkflowWithContext(
       signal: rc.signal,
       abortController: opts.abortController,
       limit: opts.submissionLimit,
+      reportFanOut,
     }),
-    pipeline: bindPipeline({ signal: rc.signal, abortController: opts.abortController }),
+    pipeline: bindPipeline({ signal: rc.signal, abortController: opts.abortController, reportFanOut }),
     phase: scope.phase,
     log: scope.log,
     progress: scope.event,
@@ -479,9 +535,26 @@ export async function runWorkflowWithContext(
   };
 
   throwIfAborted(rc.signal);
-  const result = await mod.default(api);
+  let result: unknown;
+  try {
+    result = await mod.default(api);
+  } catch (error) {
+    // A child's failure is attributed where its parent called it, as a sub-workflow failure.
+    if (depth === 0 && !isFatalWorkflowError(error, rc.signal)) {
+      rc.diagnostics.recordRunFailure(error, workflowErrorLocation(mod, error));
+    }
+    throw error;
+  }
   throwIfAborted(rc.signal);
   return result;
+}
+
+function isObjectLike(value: unknown): value is object {
+  return (typeof value === "object" && value !== null) || typeof value === "function";
+}
+
+function workflowRefLabel(ref: WorkflowRef): string {
+  return typeof ref === "string" ? ref : ref.scriptPath;
 }
 
 interface WorkflowScope {

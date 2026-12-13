@@ -60,7 +60,13 @@ async function loadScriptDir(dir: string): Promise<LoadedWorkflow[]> {
       // Discovery runs on every lookup, so a linked FIFO or huge file must not stall it.
       const source = await readBoundedScriptFile(path, path);
       const compiled = compileInlineWorkflow(source);
-      workflows.push(loadWorkflow(compiled, { kind: "file", path, root: dir, fingerprint: inlineScriptFingerprint(source), selfContained: true }));
+      const loaded = loadWorkflow(compiled, { kind: "file", path, root: dir, fingerprint: inlineScriptFingerprint(source), selfContained: true });
+      workflows.push({
+        ...loaded,
+        locateScriptError: compiled.locateScriptError,
+        quoteScriptLine: compiled.quoteScriptLine,
+        lintWarnings: compiled.lintWarnings,
+      });
     } catch (error) {
       const note = `[workflow-engine] skipped ${name}: ${unknownErrorMessage(error)}`;
       const key = `${path}\0${note}`;

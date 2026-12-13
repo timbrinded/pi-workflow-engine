@@ -105,6 +105,7 @@ function aggregate(name: string, observed: readonly number[]): PerfAggregate {
   };
 }
 
-function percentile(sortedValues: readonly number[], p: number): number {
+/** Nearest-rank percentile of non-empty, ascending `sortedValues`. */
+export function percentile(sortedValues: readonly number[], p: number): number {
   return sortedValues[Math.ceil(sortedValues.length * p) - 1];
 }

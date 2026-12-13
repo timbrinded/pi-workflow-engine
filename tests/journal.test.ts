@@ -320,6 +320,20 @@ test("journal records append JSONL and explicit resume load failures are visible
   assert.match(content, /"key":"key-2"/);
 });
 
+test("a journal entry names its call's label and phase outside the replay key and identity", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-workflow-journal-label-"));
+  const path = join(dir, "run.jsonl");
+  const journal = await createWorkflowJournal({ writePath: path });
+
+  assert.deepEqual(await journal.record("key-1", { ok: true }, RESUME_CONTEXT, { label: "verify:db", phase: "Verify" }), { ok: true });
+
+  assert.deepEqual(await loadJournalEntries(path), [
+    { version: 2, key: "key-1", label: "verify:db", phase: "Verify", result: { ok: true }, identity: RESUME_CONTEXT },
+  ]);
+  const resumed = await createWorkflowJournal({ resumePath: path, writePath: join(dir, "next.jsonl") });
+  assert.deepEqual(resumed.lookup("key-1", RESUME_CONTEXT), { hit: true, value: { ok: true } });
+});
+
 test("workflowJournalPath validates run ids and pruneWorkflowJournals keeps newest files", async () => {
   const cwd = await mkdtemp(join(tmpdir(), "pi-workflow-journal-prune-"));
   const dir = join(cwd, WORKFLOW_RUNS_DIR);

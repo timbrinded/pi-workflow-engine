@@ -13,6 +13,8 @@ import { unknownErrorMessage } from "./unknown-error.ts";
  */
 export class Semaphore {
   private active = 0;
+  private peakActive = 0;
+  private readonly queueWaitsMs: number[] = [];
   private readonly waiters: Array<() => void> = [];
 
   constructor(private readonly max: number) {
@@ -26,9 +28,12 @@ export class Semaphore {
       await this.waitForSlot(options.signal);
     } else {
       this.active++;
+      this.peakActive = Math.max(this.peakActive, this.active);
     }
     try {
-      options.onQueueWaitMs?.(performance.now() - queuedAt);
+      const queueWaitMs = performance.now() - queuedAt;
+      this.queueWaitsMs.push(queueWaitMs);
+      options.onQueueWaitMs?.(queueWaitMs);
       throwIfAborted(options.signal);
       return await fn();
     } finally {
@@ -38,6 +43,11 @@ export class Semaphore {
       if (next) next();
       else this.active--;
     }
+  }
+
+  /** Always-on timing for run diagnostics: one queue-wait sample per acquired slot. */
+  stats(): SemaphoreStats {
+    return { capacity: this.max, peakActive: this.peakActive, queueWaitsMs: [...this.queueWaitsMs] };
   }
 
   private async waitForSlot(signal: AbortSignal | undefined): Promise<void> {
@@ -66,12 +76,55 @@ export class Semaphore {
   }
 }
 
+export interface SemaphoreStats {
+  readonly capacity: number;
+  /** Most slots held at once; a slot handed straight to a waiter never raises it. */
+  readonly peakActive: number;
+  /** How long each acquired slot waited, in milliseconds, in acquisition order. */
+  readonly queueWaitsMs: readonly number[];
+}
+
+export type FanOutKind = "parallel" | "pipeline";
+
+/** One `parallel`/`pipeline` call, as its reporter sees it. */
+export interface FanOutCall {
+  readonly kind: FanOutKind;
+  /** Number of thunks or items. */
+  readonly size: number;
+  /** Settled-mode `parallel`: a failure becomes an error entry instead of a `null` slot. */
+  readonly settled: boolean;
+}
+
+/** A fan-out slot: its 0-based `index`, as the script sees it, and in a pipeline the 1-based `stage` it reached (the one that threw). */
+export interface FanOutSlot {
+  readonly kind: FanOutKind;
+  readonly index: number;
+  readonly stage?: number;
+}
+
+/**
+ * Reports one fan-out call's failed and `undefined` slots. Reporting never changes the outcome: a
+ * recoverable failure still becomes its `null` slot (or settled error entry), and a throwing reporter
+ * is ignored. `settled` runs once when the call finishes, however it finishes.
+ */
+export interface FanOutReporter {
+  onRecoverableFailure(error: unknown, slot: FanOutSlot): void;
+  /** The slot's thunk resolved to `undefined`, usually a thunk that forgot to `return`. */
+  onUndefinedResult(slot: FanOutSlot): void;
+  settled(): void;
+}
+
+/** Opens a reporter per call, so anything a reporter deduplicates stays within one fan-out. */
+export type FanOutReporterFactory = (call: FanOutCall) => FanOutReporter;
+
 export interface ParallelOptions {
   readonly signal?: AbortSignal;
   readonly abortController?: AbortController;
   readonly limit?: number;
   /** Maximum time to drain already-started tasks after a fatal failure. */
   readonly drainTimeoutMs?: number;
+  /** Reports each call's failed and `undefined` slots; the engine binds one that surfaces script errors. */
+  readonly reportFanOut?: FanOutReporterFactory;
 }
 
 export interface ParallelSettledOptions {
@@ -99,6 +152,8 @@ export interface PipelineOptions {
   readonly abortController?: AbortController;
   /** Maximum time to drain already-started item chains after a fatal failure. */
   readonly drainTimeoutMs?: number;
+  /** Reports each call's failed and `undefined` slots; the engine binds one that surfaces script errors. */
+  readonly reportFanOut?: FanOutReporterFactory;
 }
 
 const DEFAULT_FATAL_DRAIN_TIMEOUT_MS = 1_000;
@@ -117,21 +172,34 @@ export async function parallel<T>(
   thunks: Array<() => Promise<T>>,
   options: ParallelOptions & Partial<ParallelSettledOptions> = {},
 ): Promise<Array<T | null> | Array<ParallelSettledResult<T>>> {
-  if (options.settled) {
+  const settled = options.settled === true;
+  const reporter = openFanOutReporter(options.reportFanOut, {
+    kind: "parallel",
+    size: Array.isArray(thunks) ? thunks.length : 0,
+    settled,
+  });
+  const slots = slotReport(reporter, (index) => ({ kind: "parallel", index }));
+  try {
+    if (settled) {
+      return await runParallel(
+        thunks,
+        options,
+        (value): ParallelSettledResult<T> => ({ ok: true, value }),
+        (error): ParallelSettledResult<T> => ({ ok: false, error: serializeParallelError(error) }),
+        slots,
+      );
+    }
+
     return await runParallel(
       thunks,
       options,
-      (value): ParallelSettledResult<T> => ({ ok: true, value }),
-      (error): ParallelSettledResult<T> => ({ ok: false, error: serializeParallelError(error) }),
+      (value): T | null => value,
+      (): T | null => null,
+      slots,
     );
+  } finally {
+    settleFanOutReporter(reporter);
   }
-
-  return await runParallel(
-    thunks,
-    options,
-    (value): T | null => value,
-    (): T | null => null,
-  );
 }
 
 export function bindParallel(options: ParallelOptions): WorkflowParallel {
@@ -153,11 +221,48 @@ export function bindParallel(options: ParallelOptions): WorkflowParallel {
   return boundParallel;
 }
 
+/** A fan-out reporter addressed by slot index. */
+interface SlotReport {
+  failed(error: unknown, index: number): void;
+  undefinedResult(index: number): void;
+}
+
+function openFanOutReporter(factory: FanOutReporterFactory | undefined, call: FanOutCall): FanOutReporter | undefined {
+  if (!factory) return undefined;
+  try {
+    return factory(call);
+  } catch {
+    return undefined;
+  }
+}
+
+function slotReport(reporter: FanOutReporter | undefined, slotAt: (index: number) => FanOutSlot): SlotReport | undefined {
+  if (!reporter) return undefined;
+  return {
+    failed: (error, index) => ignoreReporterFailure(() => reporter.onRecoverableFailure(error, slotAt(index))),
+    undefinedResult: (index) => ignoreReporterFailure(() => reporter.onUndefinedResult(slotAt(index))),
+  };
+}
+
+function settleFanOutReporter(reporter: FanOutReporter | undefined): void {
+  if (reporter) ignoreReporterFailure(() => reporter.settled());
+}
+
+/** Reporting is advisory: it must never turn a slot's outcome into a fatal fan-out failure. */
+function ignoreReporterFailure(report: () => void): void {
+  try {
+    report();
+  } catch {
+    // The slot keeps its null (or settled error) outcome either way.
+  }
+}
+
 async function runParallel<T, Result>(
   thunks: Array<() => Promise<T>>,
   options: ParallelOptions,
   onSuccess: (value: T) => Result,
   onFailure: (error: unknown) => Result,
+  slots?: SlotReport,
 ): Promise<Result[]> {
   throwIfAborted(options.signal);
   const results = new Array<Result>(thunks.length);
@@ -201,6 +306,7 @@ async function runParallel<T, Result>(
         try {
           const value = await thunks[index]();
           if (fatalFailure) return;
+          if (value === undefined) slots?.undefinedResult(index);
           results[index] = onSuccess(value);
         } catch (error) {
           if (fatalFailure) return;
@@ -208,6 +314,7 @@ async function runParallel<T, Result>(
             recordFatalFailure(error);
             return;
           }
+          slots?.failed(error, index);
           results[index] = onFailure(error);
         }
       }
@@ -330,17 +437,36 @@ export function bindPipeline(options: PipelineOptions) {
     items: readonly unknown[],
     ...stages: Array<(prev: unknown, item: unknown, index: number) => Promise<unknown>>
   ): Promise<Array<unknown | null>> {
-    return await parallel(
-      items.map((item, index) => async () => {
-        let acc: unknown = item;
-        for (const stage of stages) {
-          throwIfAborted(options.signal);
-          acc = await stage(acc, item, index);
-        }
-        return acc;
-      }),
-      options,
-    );
+    const reporter = openFanOutReporter(options.reportFanOut, {
+      kind: "pipeline",
+      size: Array.isArray(items) ? items.length : 0,
+      settled: false,
+    });
+    // The 1-based stage each item reached, so a failure names the stage that threw.
+    const stageReached: number[] = [];
+    const slots = slotReport(reporter, (index) => {
+      const stage = stageReached[index];
+      return stage === undefined ? { kind: "pipeline", index } : { kind: "pipeline", index, stage };
+    });
+    try {
+      return await runParallel(
+        items.map((item, index) => async () => {
+          let acc: unknown = item;
+          for (const [position, stage] of stages.entries()) {
+            throwIfAborted(options.signal);
+            stageReached[index] = position + 1;
+            acc = await stage(acc, item, index);
+          }
+          return acc;
+        }),
+        options,
+        (value): unknown | null => value,
+        (): unknown | null => null,
+        slots,
+      );
+    } finally {
+      settleFanOutReporter(reporter);
+    }
   }
   return boundPipeline;
 }

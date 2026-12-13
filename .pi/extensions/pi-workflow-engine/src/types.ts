@@ -13,6 +13,8 @@ import type { WorktreeBaseline } from "./worktree.ts";
 import type { WorkflowModelProfileName } from "./model-profiles.ts";
 import type { HostToolBridge } from "./host-tools.ts";
 import type { WorkflowRunState } from "./workflow-run-record.ts";
+import type { RunDiagnosticsSnapshot, ScriptErrorLocator, ScriptLineQuoter } from "./run-diagnostics.ts";
+import type { ScriptLintWarning } from "./authoring-warnings.ts";
 
 export type { WorkflowLaneItemStatus } from "./progress-types.ts";
 
@@ -108,6 +110,8 @@ export interface WorkflowRunOptions {
   onProgressSource?: (source: WorkflowProgressSource | undefined) => void | Promise<void>;
   /** Called with the final completed progress snapshot after live workflow UI teardown. */
   onProgressSnapshot?: (snapshot: WorkflowProgressSnapshot) => void | Promise<void>;
+  /** Called with the run's final failure attribution, counters and timing, for a completed or failed run alike. */
+  onDiagnosticsSnapshot?: (snapshot: RunDiagnosticsSnapshot) => void | Promise<void>;
 }
 
 export interface WorkflowProgressSource {
@@ -324,4 +328,17 @@ export interface LoadedWorkflow extends WorkflowModule {
   readonly isolatedWorktreeBaseline?: WorktreeBaseline;
   /** An inline run's script source, persisted beside its run record so the run can be read and relaunched. */
   readonly inlineScript?: string;
+  /**
+   * Maps an error to the line of this workflow's own script that threw it (or awaited the call that did),
+   * for fan-out script-error logs. Set for compiled scripts (inline, `scriptPath` and saved `.js`); errors
+   * from other workflows log unlocated.
+   */
+  readonly locateScriptError?: ScriptErrorLocator;
+  /**
+   * Quotes a line of this workflow's own script as `at script line N: <text>`, beside `locateScriptError`. For
+   * transcript text only: a script line may quote prompt text, so it never reaches a run record.
+   */
+  readonly quoteScriptLine?: ScriptLineQuoter;
+  /** What the compiler's lint warned about in this script; a run reports them in its Health block. */
+  readonly lintWarnings?: readonly ScriptLintWarning[];
 }

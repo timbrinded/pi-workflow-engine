@@ -10,6 +10,7 @@ import { sendWorkflowResult } from "../.pi/extensions/pi-workflow-engine";
 import { resolveWorkflowRunOptions } from "../.pi/extensions/pi-workflow-engine/src/options.ts";
 import type { PerfSnapshot } from "../.pi/extensions/pi-workflow-engine/src/perf.ts";
 import type { WorkflowProgressSnapshot } from "../.pi/extensions/pi-workflow-engine/src/progress-types.ts";
+import type { RunDiagnosticsSnapshot } from "../.pi/extensions/pi-workflow-engine/src/run-diagnostics.ts";
 import type { WorkflowUsageSnapshot } from "../.pi/extensions/pi-workflow-engine/src/usage.ts";
 import type { LoadedWorkflow, WorkflowModule, WorkflowProgressSource } from "../.pi/extensions/pi-workflow-engine/src/types.ts";
 import { WorktreeRegistry } from "../.pi/extensions/pi-workflow-engine/src/worktree.ts";
@@ -135,6 +136,36 @@ test("runWorkflow exposes a usage snapshot even when perf is disabled", async ()
   assert.equal(snapshot?.assistantMessages, 0);
   assert.equal(snapshot?.totals.totalTokens, 0);
   assert.deepEqual(snapshot?.agents, []);
+});
+
+test("runWorkflow exposes a diagnostics snapshot that counts the run's script errors", async () => {
+  let snapshot: RunDiagnosticsSnapshot | undefined;
+  const mod: WorkflowModule = {
+    meta: { name: "diagnostics-snapshot-test", description: "diagnostics snapshot" },
+    default: async (api) =>
+      await api.parallel([
+        async () => {
+          throw new TypeError("missing field");
+        },
+        async () => undefined,
+      ]),
+  };
+
+  const result = await runWorkflow(fakeContext(), loadedWorkflow(mod), "", {
+    concurrency: 3,
+    onDiagnosticsSnapshot: (value) => {
+      snapshot = value;
+    },
+  });
+
+  assert.deepEqual(result, [null, undefined]);
+  assert.equal(snapshot?.counts.scriptErrors, 1);
+  assert.equal(snapshot?.counts.nullSlots, 1);
+  assert.equal(snapshot?.counts.undefinedSlots, 1);
+  assert.deepEqual(snapshot?.scriptErrors, [{ kind: "parallel", indexes: [0], count: 1, name: "TypeError", message: "missing field" }]);
+  assert.equal(snapshot?.timing.concurrencyCap, 3);
+  assert.equal(snapshot?.timing.peakConcurrency, 0);
+  assert.ok((snapshot?.timing.wallMs ?? -1) >= 0);
 });
 
 test("runWorkflow exposes a completed progress snapshot", async () => {

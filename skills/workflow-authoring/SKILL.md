@@ -21,7 +21,8 @@ export const meta = {
 export default async function run(api) {
   const Finding = Type.Object({ file: Type.String(), summary: Type.String() });
   const findings = await api.agent(`Find auth bypasses in ${api.args || "src/"}`, {
-    label: "find", phase: "Find", profile: "small", schema: Type.Object({ items: Type.Array(Finding, { maxItems: 20 }) }),
+    label: "find", phase: "Find", profile: "small", tools: ["read", "grep", "find", "ls"],
+    schema: Type.Object({ items: Type.Array(Finding, { maxItems: 20 }) }),
   });
   return { summary: `${findings.items.length} candidate bypasses`, findings: findings.items };
 }
@@ -39,7 +40,7 @@ export default async function run(api) {
 | Member | What it does |
 | --- | --- |
 | `agent(prompt, opts?)` | Runs one subagent session. `prompt` must be a plain string (build it with a template string first). Without `schema` it resolves to the final assistant text, a string. With `schema` it resolves to an object already validated against the schema. |
-| `parallel(thunks)` | Runs `() => Promise` thunks concurrently and waits for all. A recoverable failure becomes a `null` slot; the other slots keep their results. |
+| `parallel(thunks)` | Runs `() => Promise` thunks concurrently and waits for all. A recoverable failure becomes a `null` slot; the other slots keep their results. Every `null` slot is reported in the run's Health block. |
 | `parallel(thunks, { settled: true })` | Same, but every slot is `{ ok: true, value }` or `{ ok: false, error: { name?, message, code?, details? } }`, in input order. |
 | `pipeline(items, ...stages)` | Runs every item through all stages independently. Each stage is `(prev, item, index) => Promise`; the first stage receives the item as `prev`. A failed stage turns that item's slot into `null` and skips its later stages. |
 | `classify(context, opts?)` | Answers typed `choice`/`score`/`bool` questions about JSON `state` with a classifier model and no chat session. |
@@ -54,10 +55,10 @@ Agent options:
 
 | Option | Meaning |
 | --- | --- |
-| `profile` | `"small"`, `"medium"`, or `"big"`: the user's central model routes. Set one on every agent. |
+| `profile` | `"small"`, `"medium"`, or `"big"`: the user's central model routes. Set one on every agent: with no `model`, `profile` or phase profile it runs on the host model, and the run warns. |
 | `label`, `phase` | Row label and phase group in the progress tree. |
 | `schema` | TypeBox schema; the agent must answer through a validated `final_answer` tool. Two repair attempts, then the call rejects with code `WORKFLOW_STRUCTURED_OUTPUT_NONCOMPLIANCE`. |
-| `tools` | Strict allowlist of tool names, for example `["read", "bash", "grep", "find", "ls"]`. `[]` gives a tool-free agent. |
+| `tools` | Strict allowlist of tool names, for example `["read", "bash", "grep", "find", "ls"]`. `[]` gives a tool-free agent. Omitted, with no `toolHints` or isolation, the agent gets pi's default tools, `edit` and `write` included, in the shared checkout, and the run warns. |
 | `toolHints` | `["search"]` adds installed grep/find/code-search tools; `["external-search"]` adds web search, browsing, and URL-extraction tools. `requireToolHints: true` fails before prompting when a hint matched nothing. |
 | `skills` | Pi skills to expose to this subagent; none by default. |
 | `isolation: "worktree"` | Run in a disposable git worktree and return the patch (see below). |
@@ -69,16 +70,17 @@ Add `"codemode"` to an agent's `tools` when it should batch or filter many tool 
 ## Profiles, labels, and phases
 
 - Set `profile` on every `agent()` call: `small` for scouting, finding, and verifying; `medium` for judgement and synthesis; `big` for the hardest reasoning. Use `model`/`thinkingLevel` only for a deliberate override.
-- A phase declared as `{ title: "Verify", profile: "small" }` routes agents that pass `phase: "Verify"` and set neither `profile` nor `model`. Routing order: the agent's `model`, its `profile`, its phase's `profile`, then the host model.
-- Inside `parallel` and `pipeline`, pass `phase` and `label` in each agent's options. The global `phase()` is one shared value that every concurrent branch reads and writes, so calling it inside fan-out branches races and misfiles rows. Call `phase()` only between sequential stages.
+- A phase declared as `{ title: "Verify", profile: "small" }` routes agents that pass `phase: "Verify"` and set neither `profile` nor `model`. Routing order: the agent's `model`, its `profile`, its phase's `profile`, then the host model. A `phase` that is not a declared title gets no phase profile, and the run warns.
+- Inside `parallel` and `pipeline`, pass `phase` and `label` in each agent's options. The global `phase()` is one shared value that every concurrent branch reads and writes, so calling it inside fan-out branches races and misfiles rows. Call `phase()` only between sequential stages; the compiler warns about a `phase(` inside a `parallel(`, `pipeline(` or `.map(` callback.
 
 ## Concurrency rules
 
-**Use `api.parallel`, never `Promise.all` or `Promise.allSettled` over agents.** `api.parallel` turns a recoverable failure (schema exhaustion, an agent timeout, the budget or agent limit, a provider error) into a `null` slot and the survivors continue; `Promise.all` rejects the whole stage on the first failure and discards every sibling result. `api.parallel` also applies the run's submission limit and cancels siblings on a genuine abort. Filter the nulls before using the results:
+**Use `api.parallel`, never `Promise.all` or `Promise.allSettled` over agents.** `api.parallel` turns a recoverable failure (schema exhaustion, an agent timeout, the budget or agent limit, a provider error) into a `null` slot and the survivors continue; `Promise.all` rejects the whole stage on the first failure and discards every sibling result. `api.parallel` also applies the run's submission limit and cancels siblings on a genuine abort. The compiler rejects `Promise.all`, `Promise.allSettled` and `Promise.race` whose argument calls `agent(` or `workflow(`, naming the line and the replacement. Filter the nulls before using the results:
 
 ```js
+const READ_TOOLS = ["read", "grep", "find", "ls"];
 const found = (await api.parallel(lenses.map((lens) => () =>
-  api.agent(`Review ${api.args} for ${lens}`, { label: `find:${lens}`, phase: "Find", profile: "small", schema: Findings }),
+  api.agent(`Review ${api.args} for ${lens}`, { label: `find:${lens}`, phase: "Find", profile: "small", tools: READ_TOOLS, schema: Findings }),
 ))).filter((result) => result !== null);
 ```
 
@@ -89,10 +91,10 @@ Use settled mode when the error detail matters, for example to report which bran
 ```js
 const verified = await api.pipeline(
   files,
-  (file) => api.agent(`Find defects in ${file}`, { label: `find:${file}`, phase: "Find", profile: "small", schema: Findings }),
+  (file) => api.agent(`Find defects in ${file}`, { label: `find:${file}`, phase: "Find", profile: "small", tools: READ_TOOLS, schema: Findings }),
   (found, file) => api.parallel(found.items.map((finding, i) => () =>
     api.agent(`Try to refute this finding in ${file}: ${JSON.stringify(finding)}`, {
-      label: `verify:${file}:${i}`, phase: "Verify", profile: "small", schema: Verdict,
+      label: `verify:${file}:${i}`, phase: "Verify", profile: "small", tools: READ_TOOLS, schema: Verdict,
     }),
   )),
 );
@@ -101,6 +103,8 @@ const verified = await api.pipeline(
 Barrier smell test: before writing `await api.parallel(...)` followed by another fan-out over its results, ask whether the next stage needs every result of the previous one. A barrier is justified only for cross-item dedupe or merge, an early exit on a zero count, or a stage that compares against all prior results. Flatten, map, or filter alone is not a reason: do it inside a pipeline stage.
 
 Host-written scripts in practice reached for `Promise.all` and never for `pipeline`; both habits lose results or wall-clock time. Check every fan-out against these two rules.
+
+**Failures are reported, not silent.** A failed agent fails its row with an error code. An error your own thunk or stage code throws (a `TypeError` from a misnamed schema field, say) still becomes a `null` slot, but the run logs it with its slot and script line and counts it as a script error; a thunk that resolves to `undefined` (a missing `return`) is counted too, as a hint only. All of it reaches the result's Health block (see Diagnose a run).
 
 ## Quality patterns
 
@@ -131,7 +135,7 @@ const keep = answers.real?.type === "bool" ? answers.real.probability > 0.5 : tr
 
 ## Budget
 
-`api.budget.total` is the output-token ceiling (`null` when unset); `spent()` and `remaining()` are live. Only the user sets a budget: the `workflow` tool takes none. When the user's prompt carries a `+500k`-style directive, every run that turn is capped at the remaining pool, and synchronous runs draw the pool down; once it is spent the tool refuses further runs that turn. Once the ceiling is reached `agent()` rejects with `WorkflowBudgetExceededError` (a `null` slot inside `parallel`); agents already running can overshoot. Scale fleets from `total`, and guard every loop with it so an unbudgeted run still terminates:
+`api.budget.total` is the output-token ceiling (`null` when unset); `spent()` and `remaining()` are live. Only the user sets a budget: the `workflow` tool takes none. When the user's prompt carries a `+500k`-style directive, every run that turn is capped at the remaining pool, and synchronous runs draw the pool down; once it is spent the tool refuses further runs that turn. Once the ceiling is reached `agent()` rejects with `WorkflowBudgetExceededError` (code `WORKFLOW_BUDGET_EXCEEDED`, a `null` slot inside `parallel`), which the run logs once and counts as refused; agents already running can overshoot. Scale fleets from `total`, and guard every loop with it so an unbudgeted run still terminates:
 
 ```js
 const width = api.budget.total ? Math.max(2, Math.min(8, Math.floor(api.budget.total / 40_000))) : 4;
@@ -144,17 +148,24 @@ for (let round = 0; round < 5 && (api.budget.total === null || api.budget.remain
 
 Give `isolation: "worktree"` only to agents that edit files. The agent runs in a disposable git worktree, and `agent()` resolves to `{ result, patch, changed, baselineOid }`: `result` is the usual text or schema object, `patch` is its `git diff`, `changed` says whether it touched anything. The user's checkout is never modified; return the patches so the host can review and apply them. It requires the workflow `cwd` to be inside a git work tree.
 
-## Resume and diagnosis
+## Diagnose a run
+
+- Every result, failure and background delivery opens with a Health block; read it before the result, because a run that returned normally can still have lost coverage. Its first line names every non-zero outcome, for example `Health: 27/30 agents ok · 2 failed (WORKFLOW_AGENT_TIMEOUT ×2) · 1 refused (budget) · 3 script errors · 5 null slots`. Below it come up to five failed agents (`- verify:db [Verify] WORKFLOW_AGENT_TIMEOUT: <message>`), script errors with the line that threw, engine and authoring warnings (each authoring line names examples and the fix), a `Time:` line, and for a failed or degraded run its recent log.
+- An agent's code is an engine code such as `WORKFLOW_AGENT_TIMEOUT`, `WORKFLOW_STRUCTURED_OUTPUT_NONCOMPLIANCE`, `WORKFLOW_BUDGET_EXCEEDED` or `WORKFLOW_PROVIDER_ERROR`; `script` for a bug in the script; `stopped` when the run stopped or paused under it; else `error`.
+- Errors name the script's own line: `... at script line 12: ...` when it does not compile (a syntax or lint error), and `at script line 41: <that line>` when it throws.
+- A failed or degraded run ends with the exact next call, for example `workflow { scriptPath: ".pi/.workflow-runs/<runId>.script.js", resumeFromRunId: "<runId>", args: <the same args> }`, and how many completed calls will replay. Do what the `Next:` line asks first (fix the script, raise `maxAgents`, ask for a larger budget, or wait for a usage limit's time). Pass the same `args` again: no run keeps them.
+- The Record (`<runId>.run.json`) keeps each agent's status and error code, the Health counts, and the result or error. The Journal (`<runId>.jsonl`) holds only replayable calls (`resume: "read-only"` or isolated), so it does not explain a failure.
+
+## Resume
 
 - Every result names its run ID. Pass `resumeFromRunId: "<run id>"` to the tool to replay completed agent calls whose prompt, options, and execution identity still match; the rest run live.
 - Shared-workspace agents replay only with `resume: "read-only"` (use it for advisory agents); isolated agents replay by default. `resume: "off"` forces a live call. Give repeated identical calls a distinct `cacheKey`, such as `` `verify:${finding.id}` ``.
 - To iterate on an inline run, edit the persisted script its result names (`.pi/.workflow-runs/<runId>.script.js`) in place, then call the tool with `scriptPath` set to that file and `resumeFromRunId`. `scriptPath` implies `resumeEditedWorkflow`, so unchanged replayable calls are reused and edited or new ones run live. Edit that file, not a copy: it is excluded from the repository fingerprint, while editing any other copy in the repository, or a saved `.pi/workflows` script, changes repository state, so every shared `read-only` call reruns live.
 - After editing the script, `resumeEditedWorkflow: true` (with `resumeFromRunId`) reuses calls that did not change. Use it only when the user accepts that.
-- The journal at `.pi/.workflow-runs/<runId>.jsonl` holds one line per completed replayable agent call (`resume: "read-only"` or isolated) with its result; `<runId>.run.json` beside it holds the run state, compact progress, and the final result or error. Read them before diagnosing an empty or unexpected result: a replayable call missing from the journal failed or never ran, while calls without a replay policy are never journaled.
 
 ## Run modes
 
-- `background: true` only when the user wants the run to continue after this tool call; the tool returns a run ID and the result arrives later as a message naming the run's record and journal (and script, for an inline run). Under Dynamax that message carries the full result or error and starts a new turn, so you wake to read it and choose the next step; otherwise it arrives silently for the next turn with only the summary, and the record holds the rest. `autoResumeOnUsageLimit: true` only for such a background run when the user wants bounded automatic continuation after a provider usage window.
+- `background: true` only when the user wants the run to continue after this tool call; the tool returns a run ID and the result arrives later as a message that opens with the run's Health block and names its record and journal (and script, for an inline run). Under Dynamax that message carries the full result or error and starts a new turn, so you wake to read it and choose the next step; otherwise it arrives silently for the next turn with only the summary, and the record holds the rest. `autoResumeOnUsageLimit: true` only for such a background run when the user wants bounded automatic continuation after a provider usage window.
 - Every call provides exactly one of `name`, `script`, or `scriptPath`.
 
 ## Save a reusable workflow

@@ -1,6 +1,10 @@
 import { SessionManager, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { WorkflowAbortError, WorkflowPauseError } from "./cancellation.ts";
 import { isRecord } from "./guards.ts";
+import { inlineScriptFingerprint } from "./inline-workflow.ts";
+import type { ScriptLineQuoter } from "./run-diagnostics.ts";
+import { formatRecoveryHint, formatRunHealth, isRunHealthDegraded, quoteLine } from "./run-health.ts";
+import { formatScriptLineExcerpt } from "./script-error-location.ts";
 import type { WorkflowBackgroundOrigin } from "./types.ts";
 import {
   stopWorkflowRunRecord,
@@ -9,7 +13,9 @@ import {
   type WorkflowRunState,
 } from "./workflow-run-record.ts";
 import { updateWorkflowRunDelivery, type WorkflowRunDelivery } from "./workflow-run-background.ts";
-import { ProjectWorkflowRunStore, type WorkflowRunStore } from "./workflow-run-store.ts";
+import { isInlineWorkflowRun } from "./workflow-run-history.ts";
+import { verifyWorkflowRunScriptSeal } from "./workflow-run-seal.ts";
+import { ProjectWorkflowRunStore, readWorkflowRunScript, type WorkflowRunStore } from "./workflow-run-store.ts";
 import { truncateText } from "./text.ts";
 import { formatWorkflowUsageLine } from "./usage.ts";
 import { workflowResultSummary } from "./workflow-execution.ts";
@@ -41,10 +47,22 @@ export interface BackgroundWorkflowResultDetails {
   readonly status: WorkflowRunState;
 }
 
+/**
+ * What a run settled in this process leaves for its delivery: transcript text its record never holds. A
+ * delivery after a restart has only the record's counts and codes.
+ */
+export interface BackgroundRunTranscript {
+  readonly health?: readonly string[];
+  /** A failed run's `at script line N: <text>`. */
+  readonly excerpt?: string;
+}
+
 type SessionAvailability = "available" | "missing" | "unknown";
 
 interface BackgroundWorkflowDependencies {
   readonly storeForCwd?: (cwd: string) => WorkflowRunStore;
+  /** Reads the run's own script to quote its script error lines when the delivery has only the record. */
+  readonly readRunScript?: (cwd: string, record: WorkflowRunRecord) => Promise<string | undefined>;
   readonly sessionAvailability?: (cwd: string, sessionId: string) => Promise<SessionAvailability>;
   readonly log?: (message: string) => void;
   readonly shutdownWaitMs?: number;
@@ -65,8 +83,10 @@ export class BackgroundWorkflowCoordinator {
   private readonly active = new Map<string, ActiveBackgroundRun>();
   private settledListener: BackgroundWorkflowSettledListener | undefined;
   private readonly pendingDelivery = new Map<string, Set<string>>();
+  private readonly transcripts = new Map<string, BackgroundRunTranscript>();
   private readonly shuttingDown = new Set<string>();
   private readonly storeForCwd: (cwd: string) => WorkflowRunStore;
+  private readonly readRunScript: (cwd: string, record: WorkflowRunRecord) => Promise<string | undefined>;
   private readonly sessionAvailability: (cwd: string, sessionId: string) => Promise<SessionAvailability>;
   private readonly log: (message: string) => void;
   private readonly shutdownWaitMs: number;
@@ -76,6 +96,7 @@ export class BackgroundWorkflowCoordinator {
     dependencies: BackgroundWorkflowDependencies = {},
   ) {
     this.storeForCwd = dependencies.storeForCwd ?? ((cwd) => new ProjectWorkflowRunStore(cwd));
+    this.readRunScript = dependencies.readRunScript ?? readSealedRunScript;
     this.sessionAvailability = dependencies.sessionAvailability ?? defaultSessionAvailability;
     this.log = dependencies.log ?? ((message) => process.stderr.write(`${message}\n`));
     this.shutdownWaitMs = dependencies.shutdownWaitMs ?? SHUTDOWN_WAIT_MS;
@@ -139,6 +160,11 @@ export class BackgroundWorkflowCoordinator {
         .filter(([, run]) => run.sessionId === sessionId)
         .map(([runId]) => runId),
     );
+  }
+
+  /** Keep a settled run's transcript text until its delivery is sent. */
+  rememberTranscript(runId: string, transcript: BackgroundRunTranscript): void {
+    this.transcripts.set(runId, transcript);
   }
 
   onRunSettled(listener: BackgroundWorkflowSettledListener): void {
@@ -222,6 +248,8 @@ export class BackgroundWorkflowCoordinator {
   async sessionShutdown(ctx: ExtensionContext): Promise<void> {
     const sessionId = ctx.sessionManager.getSessionId();
     this.shuttingDown.add(sessionId);
+    // A later session delivers these from their records.
+    for (const runId of this.pendingDelivery.get(sessionId) ?? []) this.transcripts.delete(runId);
     this.pendingDelivery.delete(sessionId);
     const runs = [...this.active.entries()].filter(([, run]) => run.sessionId === sessionId);
     for (const [, run] of runs) {
@@ -287,16 +315,22 @@ export class BackgroundWorkflowCoordinator {
   private async deliver(ctx: ExtensionContext, runId: string): Promise<boolean> {
     const store = this.storeForCwd(ctx.cwd);
     const record = await store.load(runId);
-    if (!record?.background || record.background.delivery.state !== "pending") return true;
+    if (!record?.background || record.background.delivery.state !== "pending") {
+      this.transcripts.delete(runId);
+      return true;
+    }
     if (record.background.origin.sessionId !== ctx.sessionManager.getSessionId()) return false;
     if (!isDeliverableState(record.state)) return false;
 
     if (!sessionHasBackgroundDelivery(ctx, runId)) {
       const details = backgroundResultDetails(record);
+      const transcript = this.transcripts.get(runId);
+      // After a restart only the record remains, and it keeps script error lines, never their text.
+      const script = transcript === undefined && quotesOwnScript(record) ? await this.readRunScript(ctx.cwd, record) : undefined;
       this.pi.sendMessage(
         {
           customType: BACKGROUND_DELIVERY_CUSTOM_TYPE,
-          content: formatBackgroundDelivery(record, details),
+          content: formatBackgroundDelivery(record, details, transcript, script),
           display: true,
           details,
         },
@@ -305,6 +339,7 @@ export class BackgroundWorkflowCoordinator {
       );
     }
     await markDelivery(store, runId, { state: "delivered", deliveredAt: Date.now() });
+    this.transcripts.delete(runId);
     return true;
   }
 }
@@ -346,12 +381,27 @@ function backgroundSummary(record: WorkflowRunRecord): string {
 
 /**
  * The host model only sees this text, never `details`. A woken agent acts on it at once, so it gets the
- * result as the synchronous tool path renders it; a silent delivery keeps the summary. Both name the run's
- * files so a later turn can read the retained result.
+ * result as the synchronous tool path renders it; a silent delivery keeps the summary. Both open with the
+ * run's Health block and name the run's files so a later turn can read the retained result.
  */
-function formatBackgroundDelivery(record: WorkflowRunRecord, details: BackgroundWorkflowResultDetails): string {
+export function formatBackgroundDelivery(
+  record: WorkflowRunRecord,
+  details: BackgroundWorkflowResultDetails,
+  transcript?: BackgroundRunTranscript,
+  script?: string,
+): string {
   const woken = record.background?.origin.wakeOnComplete === true;
   const usage = woken && record.state === "completed" ? formatWorkflowUsageLine(record.usage) : undefined;
+  // After a restart, the record's script error lines are quoted from the run's sealed script.
+  const quote: ScriptLineQuoter | undefined = script === undefined
+    ? undefined
+    : (location, name) => formatScriptLineExcerpt(script, location, name);
+  // In process, the run's own Health block; after a restart, what its record kept.
+  const health = transcript?.health ?? formatRunHealth(record.progress, record.health, { audience: "record", quote });
+  const failureLine = record.health?.failureLine;
+  const excerpt = record.state !== "failed"
+    ? undefined
+    : transcript?.excerpt ?? (quote === undefined || failureLine === undefined ? undefined : quoteLine(quote, failureLine));
   return [
     `## Background workflow: ${details.name}`,
     "",
@@ -359,11 +409,62 @@ function formatBackgroundDelivery(record: WorkflowRunRecord, details: Background
     details.resumedFromRunId ? `Run ID: ${details.runId} (resumed from ${details.resumedFromRunId})` : `Run ID: ${details.runId}`,
     `State: ${details.status}`,
     "",
+    ...health,
+    "",
     woken ? wokenDeliveryBody(record, details.summary) : details.summary,
+    ...(excerpt === undefined ? [] : [excerpt]),
     "",
     ...backgroundRunFileLines(record),
+    ...backgroundRecoveryLines(record),
     ...(usage === undefined ? [] : [usage]),
   ].join("\n");
+}
+
+/**
+ * The exact call that resumes a run that failed, paused or lost coverage. A run the user stopped gets none,
+ * nor one whose automatic resume is already scheduled.
+ */
+function backgroundRecoveryLines(record: WorkflowRunRecord): string[] {
+  if (record.state === "stopped" || record.state === "queued" || record.state === "running") return [];
+  if (record.state === "paused" && record.pause?.autoResume === true) return [];
+  if (record.state === "completed" && !isRunHealthDegraded(record.progress, record.health)) return [];
+  // A workflow whose source is unverifiable replays nothing, and an internal one no name resolves to.
+  if (record.workflow.sourceKind === "unverifiable") return [];
+  return formatRecoveryHint(
+    {
+      runId: record.runId,
+      name: record.workflow.name,
+      inline: isInlineWorkflowRun(record),
+      scriptPersisted: record.scriptFile !== undefined,
+      argumentsPresent: record.options.argumentsPresent,
+    },
+    record.health?.counts,
+    record.state === "paused" ? record.pause : undefined,
+  );
+}
+
+/** Whether a record names a line of the run's own script that a delivery could quote. */
+function quotesOwnScript(record: WorkflowRunRecord): boolean {
+  if (!isInlineWorkflowRun(record) || record.health === undefined) return false;
+  return record.health.failureLine !== undefined
+    || (record.health.scriptErrors ?? []).some((site) => site.line !== undefined && site.workflow === undefined);
+}
+
+/**
+ * An inline run's persisted script, read the way a relaunch reads it: only when this install sealed the
+ * run's fingerprint and the file still matches it. A repository can ship a record and script of its own,
+ * and an edited script's lines no longer match the record's, so neither is quoted. Undefined otherwise.
+ */
+export async function readSealedRunScript(cwd: string, record: WorkflowRunRecord): Promise<string | undefined> {
+  const fingerprint = record.workflow.sourceFingerprint;
+  if (!isInlineWorkflowRun(record) || fingerprint === undefined || record.scriptSeal === undefined) return undefined;
+  try {
+    if (!(await verifyWorkflowRunScriptSeal(record.runId, fingerprint, record.scriptSeal))) return undefined;
+    const source = await readWorkflowRunScript(cwd, record.runId);
+    return inlineScriptFingerprint(source) === fingerprint ? source : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 function wokenDeliveryBody(record: WorkflowRunRecord, summary: string): string {

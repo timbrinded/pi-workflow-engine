@@ -11,6 +11,8 @@ import type { AgentRetryScheduler } from "./agent-retry.ts";
 import type { HostToolBridge } from "./host-tools.ts";
 import type { ResolvedWorkflowModelProfiles } from "./model-profiles.ts";
 import type { WorkflowJournal } from "./journal.ts";
+import type { AgentErrorCode } from "./error-codes.ts";
+import type { RunDiagnostics } from "./run-diagnostics.ts";
 import type { PerfSink } from "./perf.ts";
 import type { AgentOptions, WorkflowProgressEvent } from "./types.ts";
 import type { WorkflowUsageSink } from "./usage.ts";
@@ -42,7 +44,8 @@ export interface AgentProgress {
   agentStart(id: number, skip?: () => void): void;
   agentTool(id: number, tool: string): void;
   agentDone(id: number): void;
-  agentFailed(id: number, error: unknown): void;
+  /** `code` overrides the one derived from the error, e.g. `script` for a workflow-script bug. */
+  agentFailed(id: number, error: unknown, code?: AgentErrorCode): void;
   agentSkipped(id: number): void;
   event(event: WorkflowProgressEvent): void;
   log(message: string): void;
@@ -66,6 +69,8 @@ interface RunContextBase {
   budget: WorkflowBudget;
   journal: WorkflowJournal;
   worktrees: WorktreeRegistry;
+  /** Failure attribution, counters and timing for the whole run, sub-workflows included. */
+  diagnostics: RunDiagnostics;
   /** Host MCP tools subagents may call; set only for a synchronous `workflow` tool run. */
   hostTools?: HostToolBridge;
   /** Classifier routes resolved this run, so repeated `api.classify()` calls skip the credential lookup. */

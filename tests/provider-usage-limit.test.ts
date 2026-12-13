@@ -98,6 +98,11 @@ test("pause scheduling clamps reset delays and stops at the total-attempt bound"
   assert.equal(first.pause.attempt, 1);
   assert.equal(first.pause.nextEligibleAt, NOW + 30_000);
   assert.equal(first.pause.autoResume, true);
+  // The message says when, so a delivery that shows only the message still names the time.
+  assert.equal(
+    first.message,
+    `Provider usage limit paused this run; automatic attempt 2/3 is scheduled for ${new Date(NOW + 30_000).toISOString()}.`,
+  );
 
   const exhausted = createProviderUsageLimitPauseRecord(error, resolveWorkflowRunOptions({
     autoResumeOnUsageLimit: true,
@@ -106,6 +111,10 @@ test("pause scheduling clamps reset delays and stops at the total-attempt bound"
   }, {}), true, NOW);
   assert.equal(exhausted.pause.attempt, 3);
   assert.equal(exhausted.pause.autoResume, false);
+  assert.equal(
+    exhausted.message,
+    `Provider usage limit paused this run at attempt 3/3; it can resume from ${new Date(exhausted.pause.nextEligibleAt).toISOString()}.`,
+  );
 
   const unsafeReplay = createProviderUsageLimitPauseRecord(error, resolveWorkflowRunOptions({
     autoResumeOnUsageLimit: true,

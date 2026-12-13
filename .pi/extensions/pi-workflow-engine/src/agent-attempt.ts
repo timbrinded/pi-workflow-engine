@@ -40,7 +40,10 @@ export async function executeAgentAttempt(input: {
   if (replay.kind === "isolated") {
     const mutationGuard = await captureRepositoryMutationGuard(rc.cwd, rc.signal);
     if (mutationGuard.kind === "verified") armed = { ...replay, mutationGuard: mutationGuard.fingerprint };
-    else rc.progress.log(`${label}: resume disabled for this call (${mutationGuard.reason})`);
+    else {
+      rc.progress.log(`${label}: resume disabled for this call (${mutationGuard.reason})`);
+      rc.diagnostics.warn("replay_disabled");
+    }
   } else if (replay.kind === "shared") {
     armed = replay;
     repositoryBefore = await captureSharedRepositoryBeforeSetup(rc, prompt, opts, replay);
@@ -68,6 +71,7 @@ export async function executeAgentAttempt(input: {
       });
       if (capture.kind === "unverifiable") {
         rc.progress.log(`${label}: resume disabled for this call (${capture.reason})`);
+        rc.diagnostics.warn("replay_disabled");
       } else {
         contract = { ...armed, identity: capture.identity };
         const cached = await lookupReplayResult({ rc, key: contract.key, identity: contract.identity, opts, workspace });
@@ -77,8 +81,10 @@ export async function executeAgentAttempt(input: {
             return { kind: "cache-hit", result: cached.result, contract };
           }
           rc.progress.log(`${label}: cached result invalidated (${validation.reason})`);
+          rc.diagnostics.warn("replay_invalidated");
         } else if (cached.reason) {
           rc.progress.log(`${label}: cached result invalidated (${cached.reason})`);
+          rc.diagnostics.warn("replay_invalidated");
         }
       }
     }
@@ -102,6 +108,7 @@ export async function executeAgentAttempt(input: {
       return { kind: "live-recordable", result, contract };
     }
     rc.progress.log(`${label}: read-only resume contract was not recorded (${validation.reason})`);
+    rc.diagnostics.warn("replay_unrecorded");
     return { kind: "live-unrecordable", result };
   } finally {
     try {

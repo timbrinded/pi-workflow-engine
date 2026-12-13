@@ -1,3 +1,4 @@
+import type { AgentErrorCode } from "./error-codes.ts";
 import type { WorkflowUsageSnapshot } from "./usage.ts";
 
 export type AgentRowStatus = "queued" | "running" | "done" | "failed" | "skipped";
@@ -12,6 +13,8 @@ export interface AgentRowSnapshot {
   readonly toolUses: number;
   readonly lastTool?: string;
   readonly error?: string;
+  /** A failed row's cause without its message: safe to persist where `error` is not. */
+  readonly errorCode?: AgentErrorCode;
 }
 
 export interface PhaseSnapshot {

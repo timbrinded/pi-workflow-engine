@@ -169,6 +169,7 @@ export async function promptAgentSession(input: {
         `${label}: transient provider failure (${reason}); retrying turn ${event.attempt}/${event.maxAttempts} in ${event.delayMs}ms`,
       );
       rc.perf.counter("agent.turn_retry");
+      rc.diagnostics.warn("turn_retry");
     }
   });
   const unlinkPromptAbort = linkSessionAbort(rc.signal, session);
@@ -191,6 +192,7 @@ export async function promptAgentSession(input: {
         session.setActiveToolsByName([FINAL_TOOL]);
         rc.progress.log(`${label}: no final answer; re-prompting (${attempt + 1}/${MAX_SCHEMA_REPAIR_ATTEMPTS})`);
         rc.perf.counter("agent.structured_reprompt");
+        rc.diagnostics.warn("schema_reprompt");
         await promptSession(SCHEMA_REPROMPT);
       }
       // Narrowing also rebuilds pi's system prompt; restore both so replay validation sees the captured identity.
@@ -207,6 +209,7 @@ export async function promptAgentSession(input: {
         if (!handle.hasStructuredResult()) {
           rc.progress.log(`${label}: no structured answer returned`);
           rc.perf.counter("agent.structured_missing");
+          rc.diagnostics.warn("schema_exhausted");
           throw new WorkflowStructuredOutputError(label, MAX_SCHEMA_REPAIR_ATTEMPTS);
         }
         return handle.structuredResult();
@@ -286,6 +289,7 @@ async function prepareAgentSessionResources(input: {
   if (!services.settingsManager.getRetryEnabled() && !retryDisabledWarnedRuns.has(rc.progress)) {
     retryDisabledWarnedRuns.add(rc.progress);
     rc.progress.log(RETRY_DISABLED_WARNING);
+    rc.diagnostics.warn("auto_retry_disabled");
   }
   const selectedSkills = preparedSkills.resolve(services.resourceLoader);
   return {

@@ -1,5 +1,17 @@
 import { Type } from "typebox";
 import { createHash } from "node:crypto";
+import { Script } from "node:vm";
+import type { ScriptLintWarning } from "./authoring-warnings.ts";
+import type { ScriptErrorLocation } from "./run-diagnostics.ts";
+import {
+  attachScriptErrorLocation,
+  countLines,
+  formatScriptLineExcerpt,
+  locateScriptError,
+  scriptSourceUrl,
+  sourcePosition,
+  type CompiledScriptPosition,
+} from "./script-error-location.ts";
 import type { LoadedWorkflow, WorkflowApi, WorkflowMeta } from "./types.ts";
 import { unknownErrorMessage } from "./unknown-error.ts";
 import { parseWorkflowMeta } from "./workflow-module.ts";
@@ -11,12 +23,22 @@ import { parseWorkflowMeta } from "./workflow-module.ts";
  *   followed by nothing but an optional `;` and comments.
  * - Inline scripts must not use `import` or any exports other than `meta` and the default function.
  * - `Type` is injected lexically by the host; scripts must use that `Type`, not import typebox.
+ *
+ * Errors point at lines of the original script: the compiled function carries a `//# sourceURL` per script
+ * content, and its frames map back past the wrapper to the line the author wrote.
+ *
+ * A lint over the code-only view rejects `Promise.all`/`allSettled`/`race` over `agent()` or `workflow()`
+ * calls and warns about `phase()` inside fan-out callbacks; the run reports those warnings.
  */
 
 export class InlineWorkflowCompileError extends Error {
-  constructor(message: string) {
+  /** Where in the script compilation failed, when known; the message names the line too, never its text. */
+  readonly scriptLocation?: ScriptErrorLocation;
+
+  constructor(message: string, scriptLocation?: ScriptErrorLocation) {
     super(message);
     this.name = "InlineWorkflowCompileError";
+    if (scriptLocation !== undefined) this.scriptLocation = scriptLocation;
   }
 }
 
@@ -25,6 +47,11 @@ type AsyncFunctionConstructor = new (...args: string[]) => InlineWorkflowExecuto
 
 const AsyncFunction = Object.getPrototypeOf(async function inlineWorkflowCompilerSentinel() {}).constructor as AsyncFunctionConstructor;
 
+/** `async function anonymous(api,Type` and `) {`: the lines bun and node alike put before an AsyncFunction body. */
+const ASYNC_FUNCTION_HEADER_LINES = 2;
+/** `"use strict";` and `const workflow = (`: the compiled body's lines before the default expression. */
+const WRAPPER_LINES = 2;
+
 export function compileInlineWorkflow(source: string): LoadedWorkflow {
   const code = maskNonCode(source);
   rejectImportSyntax(code);
@@ -32,12 +59,28 @@ export function compileInlineWorkflow(source: string): LoadedWorkflow {
   const parsedMeta = parseWorkflowMeta(metaLiteral.value);
   if ("reason" in parsedMeta) throw new InlineWorkflowCompileError(parsedMeta.reason);
 
-  const executor = compileExecutor(extractDefaultWorkflowExpression(source, code, metaLiteral.endOffset));
+  const fingerprint = inlineScriptFingerprint(source);
+  const url = scriptSourceUrl(parsedMeta.meta.name, fingerprint);
+  const expression = extractDefaultWorkflowExpression(source, code, metaLiteral.endOffset, url);
+  const { executor, position } = compileExecutor(source, expression, url);
+  const lint = lintMaskedScript(source, code);
+  rejectLintErrors(lint.errors);
+  const locate = (error: unknown) => locateScriptError(error, position);
   return {
     meta: parsedMeta.meta,
-    default: (api) => executor(api, Type),
-    source: { kind: "fingerprint", fingerprint: inlineScriptFingerprint(source) },
+    default: async (api) => {
+      try {
+        return await executor(api, Type);
+      } catch (error) {
+        attachScriptErrorLocation(error, fingerprint, locate);
+        throw error;
+      }
+    },
+    source: { kind: "fingerprint", fingerprint },
     inlineScript: source,
+    locateScriptError: locate,
+    quoteScriptLine: (location, script) => formatScriptLineExcerpt(source, location, script),
+    lintWarnings: lint.warnings,
   };
 }
 
@@ -93,7 +136,97 @@ function rejectImportSyntax(code: string): void {
   );
 }
 
-function extractDefaultWorkflowExpression(source: string, code: string, startOffset: number): string {
+/** A fan-out the compiler rejects, at its 1-based position in the original script. */
+export interface ScriptLintError extends Required<ScriptErrorLocation> {
+  readonly message: string;
+}
+
+export interface ScriptLintResult {
+  readonly errors: readonly ScriptLintError[];
+  readonly warnings: readonly ScriptLintWarning[];
+}
+
+const PROMISE_COMBINATOR_CALL = /(?<![\w$])Promise\s*\.\s*(all|allSettled|race)\s*\(/g;
+const ORCHESTRATION_CALL = /(?<![\w$])(?:agent|workflow)\s*\(/g;
+const API_FAN_OUT_CALL = /(?<![\w$])(?:parallel|pipeline)\s*\(/g;
+const FAN_OUT_CALL = /(?<![\w$])(?:parallel|pipeline)\s*\(|\.\s*map\s*\(/g;
+const PHASE_CALL = /(?<![\w$])phase\s*\(/g;
+
+/** Why each combinator loses work over agents, and the api call that does not. */
+const PROMISE_COMBINATOR_FIXES: Readonly<Record<string, string | undefined>> = {
+  all: "rejects on the first failure and discards every other result; use api.parallel(thunks), where a failure becomes a null slot, or api.pipeline(items, ...stages)",
+  allSettled: "skips the run's submission limit and sibling cancellation; use api.parallel(thunks, { settled: true })",
+  race: "leaves the losing agents running and spending budget; use api.parallel(thunks) and choose among the results",
+};
+
+/**
+ * The static lint the compiler applies, for any workflow source (a test also runs it over the built-ins).
+ * Like the import rule it reads the code-only view, so prompts may mention `Promise.all(agent(...))`.
+ */
+export function lintWorkflowScript(source: string): ScriptLintResult {
+  return lintMaskedScript(source, maskNonCode(source));
+}
+
+/**
+ * Errors: `Promise.all`, `allSettled` or `race` whose bracketed argument calls `agent(` or `workflow(`, which
+ * the engine cannot see as a fan-out. A call inside a nested `parallel(` or `pipeline(` is that fan-out's, and
+ * those never reject on a recoverable failure, so combining them is fine. Warnings: `phase(` inside a
+ * `parallel(`, `pipeline(` or `.map(` bracket. It aims for no false positives, not full coverage: agents a
+ * helper defined outside the bracket starts go unseen.
+ */
+function lintMaskedScript(source: string, code: string): ScriptLintResult {
+  const errors: ScriptLintError[] = [];
+  const apiFanOuts = bracketRanges(code, API_FAN_OUT_CALL);
+  for (const match of code.matchAll(PROMISE_COMBINATOR_CALL)) {
+    const open = match.index + match[0].length - 1;
+    const close = findClosingBracket(code, open) ?? code.length;
+    const exposed = [...code.slice(open + 1, close).matchAll(ORCHESTRATION_CALL)].some((call) => {
+      const at = open + 1 + call.index;
+      return !apiFanOuts.some((fanOut) => fanOut.open > open && at > fanOut.open && at < fanOut.close);
+    });
+    if (!exposed) continue;
+    const method = match[1] ?? "all";
+    const { line, column } = sourcePosition(source, match.index);
+    errors.push({
+      line,
+      column: column + 1,
+      message: `Promise.${method} over agent() or workflow() calls ${PROMISE_COMBINATOR_FIXES[method] ?? ""}`,
+    });
+  }
+
+  const fanOuts = bracketRanges(code, FAN_OUT_CALL);
+  const warnings: ScriptLintWarning[] = [];
+  for (const match of code.matchAll(PHASE_CALL)) {
+    if (!fanOuts.some(({ open, close }) => match.index > open && match.index < close)) continue;
+    warnings.push({ kind: "phase_in_fan_out", line: sourcePosition(source, match.index).line });
+  }
+  return { errors, warnings };
+}
+
+/** The open and close offsets of each call bracket `pattern` (ending in its `(`) matches. */
+function bracketRanges(code: string, pattern: RegExp): Array<{ readonly open: number; readonly close: number }> {
+  return [...code.matchAll(pattern)].map((match) => {
+    const open = match.index + match[0].length - 1;
+    return { open, close: findClosingBracket(code, open) ?? code.length };
+  });
+}
+
+function rejectLintErrors(errors: readonly ScriptLintError[]): void {
+  const [first] = errors;
+  if (first === undefined) return;
+  throw new InlineWorkflowCompileError(
+    errors.map((error) => `inline workflow lint error at script line ${error.line}: ${error.message}`).join("\n"),
+    { line: first.line, column: first.column },
+  );
+}
+
+/** Source offsets of the default export's expression: from after `export default` to its closing brace. */
+function extractDefaultWorkflowExpression(
+  source: string,
+  code: string,
+  startOffset: number,
+  url: string,
+): { readonly start: number; readonly end: number } {
   const start = skipWhitespace(code, startOffset);
   if (start === code.length) throw new InlineWorkflowCompileError("inline workflow must export a default async function");
   const prefix = /export\s+default\b\s*/y;
@@ -103,11 +236,41 @@ function extractDefaultWorkflowExpression(source: string, code: string, startOff
   }
 
   const expressionStart = prefix.lastIndex;
-  const expressionEnd = defaultFunctionEnd(code, expressionStart);
-  if (!/^\s*;?\s*$/.test(code.slice(expressionEnd))) {
-    throw new InlineWorkflowCompileError("inline workflow must not contain code after the default export");
+  let expressionEnd: number;
+  try {
+    expressionEnd = defaultFunctionEnd(code, expressionStart);
+  } catch (error) {
+    if (!(error instanceof InlineWorkflowCompileError) || error.message !== UNCLOSED_BRACKET) throw error;
+    throw locateUnclosedBracket(source, code, expressionStart, url) ?? error;
   }
-  return source.slice(expressionStart, expressionEnd);
+  let after = skipWhitespace(code, expressionEnd);
+  if (code[after] === ";") after = skipWhitespace(code, after + 1);
+  if (after < code.length) {
+    // An extra closing brace ends the function early and leaves the rest of its body behind it.
+    const closed = sourcePosition(source, expressionEnd - 1).line;
+    const trailing = sourcePosition(source, after).line;
+    throw new InlineWorkflowCompileError(
+      `inline workflow must not contain code after the default export, found at script line ${trailing} (the default export's function body closes at script line ${closed})`,
+      { line: trailing },
+    );
+  }
+  return { start: expressionStart, end: expressionEnd };
+}
+
+/**
+ * The bracket scanner finds an unclosed bracket before the parser sees the script, with no line of its own.
+ * A bracket closed by the wrong kind (`{ label: "a" ;` or `[1, 2;`) is the usual cause, so parse the rest of
+ * the script as the compiler would wrap it and let the parser name the line. Undefined when the parser
+ * errors only past the script's end, as it does for a bracket that is never closed at all.
+ */
+function locateUnclosedBracket(source: string, code: string, expressionStart: number, url: string): InlineWorkflowCompileError | undefined {
+  // The contract allows one `;` after the export; inside the wrapper's parentheses it would be the first error.
+  const end = Math.max(expressionStart, /;\s*$/.exec(code)?.index ?? source.length);
+  const { body, position } = wrapDefaultExpression(source, { start: expressionStart, end }, url);
+  const syntax = parseSyntaxError(body, position);
+  return syntax === undefined
+    ? undefined
+    : new InlineWorkflowCompileError(`inline workflow syntax error at script line ${syntax.location.line}: ${syntax.message}`, syntax.location);
 }
 
 /**
@@ -134,25 +297,79 @@ function defaultFunctionEnd(code: string, start: number): number {
   return closingBracket(code, cursor) + 1;
 }
 
-/** Index of the bracket closing the one at `open`, counting every bracket kind in the code-only view. */
+const UNCLOSED_BRACKET = "inline workflow default export has an unclosed bracket";
+
 function closingBracket(code: string, open: number): number {
+  const close = findClosingBracket(code, open);
+  if (close === undefined) throw new InlineWorkflowCompileError(UNCLOSED_BRACKET);
+  return close;
+}
+
+/** Index of the bracket closing the one at `open`, counting every bracket kind in the code-only view. */
+function findClosingBracket(code: string, open: number): number | undefined {
   let depth = 0;
   for (let index = open; index < code.length; index++) {
     const char = code[index];
     if (char === "(" || char === "[" || char === "{") depth++;
     else if ((char === ")" || char === "]" || char === "}") && --depth === 0) return index;
   }
-  throw new InlineWorkflowCompileError("inline workflow default export has an unclosed bracket");
+  return undefined;
 }
 
-function compileExecutor(defaultExpression: string): InlineWorkflowExecutor {
+function compileExecutor(
+  source: string,
+  expression: { readonly start: number; readonly end: number },
+  url: string,
+): { readonly executor: InlineWorkflowExecutor; readonly position: CompiledScriptPosition } {
+  const { body, position } = wrapDefaultExpression(source, expression, url);
   try {
-    // The expression already ends at the function body's closing brace; the parentheses also make
-    // the parser reject anything that is not a single expression.
-    return new AsyncFunction("api", "Type", `"use strict";\nconst workflow = (\n${defaultExpression}\n);\nreturn await workflow(api);`);
+    return { executor: new AsyncFunction("api", "Type", body), position };
   } catch (error) {
-    throw new InlineWorkflowCompileError(`inline workflow default export did not compile: ${unknownErrorMessage(error)}`);
+    const message = unknownErrorMessage(error);
+    const location = parseSyntaxError(body, position)?.location;
+    throw location === undefined
+      ? new InlineWorkflowCompileError(`inline workflow default export did not compile: ${message}`)
+      : new InlineWorkflowCompileError(`inline workflow syntax error at script line ${location.line}: ${message}`, location);
   }
+}
+
+/** The compiled function's body around the default expression, and where its lines sit in the original script. */
+function wrapDefaultExpression(
+  source: string,
+  expression: { readonly start: number; readonly end: number },
+  url: string,
+): { readonly body: string; readonly position: CompiledScriptPosition } {
+  const defaultExpression = source.slice(expression.start, expression.end);
+  const start = sourcePosition(source, expression.start);
+  const position: CompiledScriptPosition = {
+    url,
+    compiledLine: ASYNC_FUNCTION_HEADER_LINES + WRAPPER_LINES + 1,
+    lineCount: countLines(defaultExpression),
+    sourceLine: start.line,
+    sourceColumn: start.column,
+  };
+  // The expression already ends at the function body's closing brace; the parentheses also make
+  // the parser reject anything that is not a single expression.
+  const body = `"use strict";\nconst workflow = (\n${defaultExpression}\n);\nreturn await workflow(api);\n//# sourceURL=${url}`;
+  return { body, position };
+}
+
+/**
+ * The AsyncFunction constructor's SyntaxError names no line, so parse the same function text with
+ * `vm.Script`, whose error does. Parse only: the script is never run, and execution stays on the
+ * AsyncFunction in the extension's own VM.
+ */
+function parseSyntaxError(
+  body: string,
+  position: CompiledScriptPosition,
+): { readonly location: ScriptErrorLocation; readonly message: string } | undefined {
+  try {
+    new Script(`(async function anonymous(api,Type\n) {\n${body}\n})`, { filename: position.url });
+  } catch (error) {
+    const location = locateScriptError(error, position);
+    return location === undefined ? undefined : { location: { line: location.line }, message: unknownErrorMessage(error) };
+  }
+  return undefined;
 }
 
 class LiteralParser {
@@ -338,7 +555,8 @@ class LiteralParser {
   }
 
   private fail(message: string): never {
-    throw new InlineWorkflowCompileError(`${message} at offset ${this.index}`);
+    const { line, column } = sourcePosition(this.source, this.index);
+    throw new InlineWorkflowCompileError(`${message} at script line ${line}`, { line, column: column + 1 });
   }
 }
 

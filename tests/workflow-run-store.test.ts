@@ -24,6 +24,7 @@ import {
 } from "../.pi/extensions/pi-workflow-engine/src/workflow-run-store.ts";
 import { compileInlineWorkflow } from "../.pi/extensions/pi-workflow-engine/src/inline-workflow.ts";
 import { WorkflowProviderUsageLimitError } from "../.pi/extensions/pi-workflow-engine/src/provider-usage-limit.ts";
+import { formatWorkflowRunDetails } from "../.pi/extensions/pi-workflow-engine/src/workflow-run-history.ts";
 
 const USAGE: WorkflowUsageSnapshot = {
   agents: [],
@@ -351,6 +352,103 @@ test("persisted run records exclude raw prompts transcripts logs details and cre
       },
     );
     assert.doesNotMatch(credentialFailure.message ?? "", /SECRET_CREDENTIAL|sk-proj/);
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test("a run record keeps its health counts, row error codes and script error sites, never script errors or messages", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "pi-workflow-run-health-"));
+  try {
+    const runId = "health-record";
+    const failedProgress = progress(runId, {
+      doneAt: 3,
+      phases: [{
+        title: "Verify",
+        agents: [{ id: 1, label: "verify:db", status: "failed", toolUses: 0, error: "SECRET_AGENT_ERROR", errorCode: "WORKFLOW_AGENT_TIMEOUT" }],
+      }],
+      logs: ["SECRET_LOG_LINE"],
+    });
+    const timing = {
+      wallMs: 10,
+      agentMs: 5,
+      peakConcurrency: 1,
+      concurrencyCap: 4,
+      queueWaitP95Ms: 0,
+      slowestAgents: [{ label: "verify:db", durationMs: 5 }],
+    };
+    const running = transitionWorkflowRun(queuedRecord(runId), { state: "running", progress: progress(runId), at: 2 });
+    const failed = transitionWorkflowRun(running, {
+      state: "failed",
+      progress: failedProgress,
+      usage: USAGE,
+      error: new Error("boom"),
+      health: {
+        counts: { scriptErrors: 1, nullSlots: 1, journaledCalls: 2, unjournaledCalls: 1 },
+        warnings: { schema_reprompt: 2 },
+        authoring: { default_tools: 3 },
+        timing,
+        scriptErrors: [{
+          kind: "pipeline",
+          indexes: [0, 2, 5, 7],
+          count: 4,
+          stage: 2,
+          line: 12,
+          name: "SECRET_NAME",
+          message: "SECRET_SCRIPT_ERROR",
+          excerpt: "at script line 12: SECRET_SCRIPT_LINE",
+        }],
+        authoringExamples: { default_tools: ["SECRET_LABEL"] },
+        failureLine: 30,
+      },
+      at: 3,
+    });
+    const store = new ProjectWorkflowRunStore(cwd);
+    await store.save(failed);
+
+    assert.doesNotMatch(await readFile(workflowRunRecordPath(cwd, runId), "utf8"), /SECRET_/);
+    const loaded = await store.load(runId);
+    assert.deepEqual(loaded?.health, {
+      counts: { scriptErrors: 1, nullSlots: 1, journaledCalls: 2, unjournaledCalls: 1 },
+      warnings: { schema_reprompt: 2 },
+      authoring: { default_tools: 3 },
+      scriptErrors: [{ kind: "pipeline", indexes: [0, 2, 5], count: 4, stage: 2, line: 12 }],
+      failureLine: 30,
+      timing,
+    });
+    assert.equal(loaded?.progress.phases[0]?.agents[0]?.errorCode, "WORKFLOW_AGENT_TIMEOUT");
+    assert.equal(loaded?.progress.phases[0]?.agents[0]?.error, undefined);
+    if (!loaded) throw new Error("expected the health record to load");
+    assert.match(formatWorkflowRunDetails(loaded, { activeRunIds: new Set(), resumedAs: new Map() }), /^- Verify \/ verify:db: failed \(WORKFLOW_AGENT_TIMEOUT\)$/m);
+
+    // A record written before health and row codes existed still loads.
+    await store.save({
+      ...failed,
+      health: undefined,
+      progress: {
+        ...failed.progress,
+        phases: failed.progress.phases.map((phase) => ({ ...phase, agents: phase.agents.map((agent) => ({ ...agent, errorCode: undefined })) })),
+      },
+    });
+    const legacy = await readFile(workflowRunRecordPath(cwd, runId), "utf8");
+    assert.doesNotMatch(legacy, /"health"|"errorCode"/);
+    assert.equal((await store.load(runId))?.state, "failed");
+    // So does one a later version wrote: a row code or script error site this version cannot read is dropped.
+    await writeFile(
+      workflowRunRecordPath(cwd, runId),
+      legacy
+        .replace('"status":"failed"', '"status":"failed","errorCode":"WORKFLOW_FROM_A_LATER_VERSION"')
+        .replace('"progress":', '"health":{"counts":{},"warnings":{},"scriptErrors":[{"kind":"map","indexes":[0],"count":1},{"kind":"parallel","indexes":[1],"count":1}]},"progress":'),
+    );
+    const later = await store.load(runId);
+    assert.equal(later?.state, "failed");
+    assert.equal(later?.progress.phases[0]?.agents[0]?.status, "failed");
+    assert.equal(later?.progress.phases[0]?.agents[0]?.errorCode, undefined);
+    assert.deepEqual(later?.health?.scriptErrors, [{ kind: "parallel", indexes: [1], count: 1 }]);
+    await store.save({ ...failed, health: { counts: {}, warnings: {}, authoring: { default_tools: 1 } } });
+    const withAuthoring = await readFile(workflowRunRecordPath(cwd, runId), "utf8");
+    await writeFile(workflowRunRecordPath(cwd, runId), withAuthoring.replace('"default_tools":1', '"default_tools":"SECRET_LABEL"'));
+    assert.equal(await store.load(runId), undefined);
   } finally {
     await rm(cwd, { recursive: true, force: true });
   }

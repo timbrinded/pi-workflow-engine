@@ -191,25 +191,33 @@ test("tool-free structured agents can replay without fingerprinting the workspac
 });
 
 test("runAgent records successful live results into the journal", async () => {
-  const recorded: Array<{ readonly key: string; readonly value: unknown }> = [];
+  const recorded: Array<{ readonly key: string; readonly value: unknown; readonly label: unknown }> = [];
   const journal: WorkflowJournal = {
     lookup(): JournalLookup {
       return { hit: false };
     },
-    async record(key, value) {
-      recorded.push({ key, value });
+    async record(key, value, _identity, label) {
+      recorded.push({ key, value, label });
       return { ok: true };
     },
   };
 
-  const result = await runAgent(createRunContext({ createSession: async () => createTextSession(), journal }), "hello", {
+  const rc = createRunContext({ createSession: async () => createTextSession(), journal });
+  const result = await runAgent(rc, "hello", {
     label: "live",
+    phase: "Verify",
     resume: "read-only",
     resumeInputs: [],
   });
 
   assert.equal(result, "done");
-  assert.deepEqual(recorded, [{ key: verifiedJournalKey("hello", { label: "live", resumeInputs: [] }), value: "done" }]);
+  assert.deepEqual(recorded, [{
+    key: verifiedJournalKey("hello", { label: "live", resumeInputs: [] }),
+    value: "done",
+    label: { label: "live", phase: "Verify" },
+  }]);
+  assert.equal(rc.diagnostics.snapshot().counts.journaledCalls, 1);
+  assert.equal(rc.diagnostics.snapshot().counts.unjournaledCalls, 0);
 });
 
 test("a structured agent that needed a schema re-prompt is still journaled", async () => {
@@ -315,12 +323,16 @@ test("shared-workspace agents run live without touching the journal by default",
     },
   };
 
-  const result = await runAgent(createRunContext({ createSession: async () => createTextSession(), journal }), "hello", {
+  const rc = createRunContext({ createSession: async () => createTextSession(), journal });
+  const result = await runAgent(rc, "hello", {
     label: "default-live",
   });
   assert.equal(result, "done");
   assert.equal(lookups, 0);
   assert.equal(records, 0);
+  // A resume would run it again, and the recovery hint says so.
+  assert.equal(rc.diagnostics.snapshot().counts.unjournaledCalls, 1);
+  assert.equal(rc.diagnostics.snapshot().counts.journaledCalls, 0);
 });
 
 test("read-only workspace replay defaults to the Git-visible repository contract", async () => {
@@ -547,12 +559,10 @@ test("invalid cached text values are treated as misses", async () => {
       return { ok: true };
     },
   };
-  const result = await runAgent(
-    createRunContext({ createSession: async () => createTextSession(), progress, journal }),
-    "hello",
-    { label: "invalid-cache", resume: "read-only", resumeInputs: [] },
-  );
+  const rc = createRunContext({ createSession: async () => createTextSession(), progress, journal });
+  const result = await runAgent(rc, "hello", { label: "invalid-cache", resume: "read-only", resumeInputs: [] });
   assert.equal(result, "done");
+  assert.equal(rc.diagnostics.snapshot().warnings.replay_invalidated, 1);
   assert.ok(progress.events.includes("log:invalid-cache: cached result invalidated (cached text result is not a string)"));
 });
 
@@ -602,12 +612,15 @@ test("runAgent returns live results when journal append fails", async () => {
     },
   };
 
-  const result = await runAgent(createRunContext({ createSession: async () => createTextSession(), progress, journal }), "hello", {
+  const rc = createRunContext({ createSession: async () => createTextSession(), progress, journal });
+  const result = await runAgent(rc, "hello", {
     label: "live",
     resume: "read-only",
     resumeInputs: [],
   });
 
   assert.equal(result, "done");
+  assert.equal(rc.diagnostics.snapshot().warnings.journal_write_failed, 1);
+  assert.equal(rc.diagnostics.snapshot().counts.unjournaledCalls, 1);
   assert.ok(progress.events.includes("log:live: workflow journal write failed (read-only filesystem); future resume may be incomplete"));
 });

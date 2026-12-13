@@ -39,8 +39,8 @@ import {
   WORKFLOW_USAGE_LIMIT_DELAY_MAX_MS,
   WORKFLOW_USAGE_LIMIT_DELAY_MIN_MS,
 } from "./src/options.ts";
-import { executeWorkflowInvocation, type WorkflowResultEnvelope } from "./src/workflow-execution.ts";
-import { formatWorkflowResultForContext, formatWorkflowRunFileLines, formatWorkflowRunLine } from "./src/workflow-result-context.ts";
+import { executeWorkflowInvocation, type WorkflowResultEnvelope, type WorkflowRunReport } from "./src/workflow-execution.ts";
+import { formatWorkflowFailureForContext, formatWorkflowResultForContext } from "./src/workflow-result-context.ts";
 import { registerWorkflowModelProfileCommand } from "./src/model-profile-command.ts";
 import { BackgroundWorkflowCoordinator } from "./src/background-workflows.ts";
 import { backgroundUnavailableResult, startBackgroundWorkflowTool } from "./src/background-workflow-tool.ts";
@@ -50,6 +50,7 @@ import { assertSupportedPiVersion } from "./src/pi-compat.ts";
 import { formatWorkflowInspection, workflowInspectionSnapshot } from "./src/ui/workflow-format.ts";
 import { workflowUsageForPi, type WorkflowUsageSnapshot } from "./src/usage.ts";
 import { unknownErrorMessage } from "./src/unknown-error.ts";
+import { formatScriptLineExcerpt } from "./src/script-error-location.ts";
 import { createHostToolBridge } from "./src/host-tools.ts";
 import { appendSectionToForcedPrompt } from "./src/prompt-sections.ts";
 import { WORKFLOWS_SECTION, WorkflowCatalogPrompt } from "./src/workflow-catalog.ts";
@@ -287,8 +288,10 @@ export function invalidWorkflowInvocationResult(): WorkflowToolErrorResult {
   return workflowToolError(INVALID_WORKFLOW_INVOCATION_MESSAGE, { error: "invalid_workflow_invocation" });
 }
 
-export function inlineCompileErrorResult(message: string): WorkflowToolErrorResult {
-  return workflowToolError(`Inline workflow did not compile: ${message}`, { error: "inline_compile_error", message });
+/** `excerpt` quotes the failing script line: transcript text only, so it stays out of `details.message`. */
+export function inlineCompileErrorResult(message: string, excerpt?: string): WorkflowToolErrorResult {
+  const text = `Inline workflow did not compile: ${message}`;
+  return workflowToolError(excerpt === undefined ? text : `${text}\n${excerpt}`, { error: "inline_compile_error", message });
 }
 
 function invalidScriptPathResult(message: string): WorkflowToolErrorResult {
@@ -301,13 +304,16 @@ async function compileInlineToolWorkflow(
   request: { readonly kind: "inline"; readonly script: string } | { readonly kind: "script-path"; readonly scriptPath: string },
 ): Promise<LoadedWorkflow | WorkflowToolErrorResult> {
   const [inline, scriptFile] = await Promise.all([loadInlineWorkflow(), loadWorkflowScriptFile()]);
+  let source: string | undefined;
   try {
-    return request.kind === "inline"
-      ? inline.compileInlineWorkflow(request.script)
-      : await scriptFile.compileWorkflowScriptFile(cwd, request.scriptPath);
+    source = request.kind === "inline" ? request.script : await scriptFile.readWorkflowScriptFile(cwd, request.scriptPath);
+    return inline.compileInlineWorkflow(source);
   } catch (error) {
     if (error instanceof scriptFile.WorkflowScriptPathError) return invalidScriptPathResult(error.message);
-    if (error instanceof inline.InlineWorkflowCompileError) return inlineCompileErrorResult(error.message);
+    if (error instanceof inline.InlineWorkflowCompileError) {
+      const location = error.scriptLocation;
+      return inlineCompileErrorResult(error.message, location && source !== undefined ? formatScriptLineExcerpt(source, location) : undefined);
+    }
     throw error;
   }
 }
@@ -348,10 +354,16 @@ export async function sendWorkflowResult(
   perfRecorder?: PerfSink,
   reviewSessions: ReviewSessionCoordinator = createReviewSessionCoordinator(pi),
 ): Promise<void> {
-  const envelope = await executeResolvedWorkflow(pi, ctx, name, mod, args, options, perfRecorder);
+  const envelope = await executeResolvedWorkflow(pi, ctx, name, mod, args, options, { perfRecorder });
   const retained = reviewSessions.remember(ctx, envelope, options);
   publishWorkflowResult(pi, envelope);
   await reviewSessions.present(ctx, retained, options);
+}
+
+interface WorkflowExecutionHooks {
+  readonly perfRecorder?: PerfSink;
+  /** Receives the run's Health block and resume call as it settles, a failed run's included. */
+  readonly onSettled?: (report: WorkflowRunReport) => void;
 }
 
 /** `input` is a slash command's argument string, or a tool call's string or JSON value. */
@@ -362,8 +374,9 @@ async function executeResolvedWorkflow(
   mod: LoadedWorkflow,
   input: unknown,
   options: ResolvedWorkflowRunOptions,
-  perfRecorder?: PerfSink,
+  hooks: WorkflowExecutionHooks = {},
 ): Promise<WorkflowResultEnvelope> {
+  const { perfRecorder } = hooks;
   const { runResolvedWorkflow } = await loadEngine();
   let liveInspection: ActiveWorkflowInspection | undefined;
   const inspections = workflowInspectionState(pi, ctx);
@@ -377,6 +390,7 @@ async function executeResolvedWorkflow(
     perfRecorder,
     runResolvedWorkflow,
     resolveWorkflow: (ref) => resolveWorkflowRef(ctx, ref, perfRecorder),
+    onSettled: hooks.onSettled,
     onProgressSource(source) {
       if (source) {
         liveInspection = bindActiveWorkflowInspection(name, args, source);
@@ -409,7 +423,7 @@ function createReviewSessionCoordinator(pi: ExtensionAPI): ReviewSessionCoordina
   return new ReviewSessionCoordinator(pi, {
     async runFollowUp(ctx, workflow, options) {
       const perfRecorder = await createInvocationPerf(options);
-      return await executeResolvedWorkflow(pi, ctx, workflow.meta.name, workflow, "", options, perfRecorder);
+      return await executeResolvedWorkflow(pi, ctx, workflow.meta.name, workflow, "", options, { perfRecorder });
     },
     publish: (envelope) => publishWorkflowResult(pi, envelope),
   });
@@ -424,9 +438,9 @@ export default function workflowEngine(pi: ExtensionAPI, shortcuts: DynamaxShort
     async resolveWorkflow(name, ctx) {
       return (await discoverForSession(ctx)).get(name);
     },
-    async execute(ctx, name, workflow, options) {
+    async execute(ctx, name, workflow, options, remember) {
       const perfRecorder = await createInvocationPerf(options);
-      const envelope = await executeResolvedWorkflow(pi, ctx, name, workflow, "", options, perfRecorder);
+      const envelope = await executeResolvedWorkflow(pi, ctx, name, workflow, "", options, { perfRecorder, onSettled: remember });
       reviewSessions.remember(ctx, envelope, options);
     },
   });
@@ -728,7 +742,7 @@ function registerWorkflowTool(
           options: runOptions,
           // Under Dynamax the agent is orchestrating, so its completion starts a turn to act on the result.
           wakeOnComplete: dynamax.isActive(ctx),
-          async execute(backgroundCtx, backgroundOptions) {
+          async execute(backgroundCtx, backgroundOptions, remember) {
             const envelope = await executeResolvedWorkflow(
               pi,
               backgroundCtx,
@@ -736,7 +750,7 @@ function registerWorkflowTool(
               mod,
               resultArgs,
               backgroundOptions,
-              perfRecorder,
+              { perfRecorder, onSettled: remember },
             );
             reviewSessions.remember(ctx, envelope, backgroundOptions);
           },
@@ -758,6 +772,8 @@ function registerWorkflowTool(
         run = metadata;
         return runOptions.onRunMetadata?.(metadata);
       };
+      // A failed run still reports its Health block and the call that resumes it.
+      let report: WorkflowRunReport = {};
       let envelope: WorkflowResultEnvelope;
       try {
         envelope = await executeResolvedWorkflow(
@@ -767,14 +783,18 @@ function registerWorkflowTool(
           mod,
           resultArgs,
           { ...runOptions, hostTools, onUsageSnapshot, onRunMetadata },
-          perfRecorder,
+          { perfRecorder, onSettled: (settled) => { report = settled; } },
         );
       } catch (error) {
         const message = unknownErrorMessage(error);
-        const lines = [`Workflow ${resultName} failed: ${message}`];
-        if (run) lines.push("", formatWorkflowRunLine(run), ...formatWorkflowRunFileLines(run.runId, run.scriptPath !== undefined));
+        const text = formatWorkflowFailureForContext({
+          name: resultName,
+          message,
+          ...report,
+          run: run && { runId: run.runId, resumedFromRunId: run.resumedFromRunId, scriptPersisted: run.scriptPath !== undefined },
+        });
         return {
-          ...workflowToolError(lines.join("\n"), { error: "workflow_failed", name: resultName, message }),
+          ...workflowToolError(text, { error: "workflow_failed", name: resultName, message }),
           usage: workflowUsageForPi(spent),
         };
       } finally {

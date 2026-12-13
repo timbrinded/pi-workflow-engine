@@ -5,6 +5,8 @@ import type { WorkflowUsageSink } from "./usage.ts";
  * configured ceiling and the output tokens spent so callers can report both.
  */
 export class WorkflowBudgetExceededError extends Error {
+  readonly code = "WORKFLOW_BUDGET_EXCEEDED";
+
   constructor(
     readonly total: number,
     readonly spent: number,

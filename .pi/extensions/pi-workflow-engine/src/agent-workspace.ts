@@ -1,4 +1,5 @@
 import type { AgentExecutionOptions, AgentProgress } from "./agent-runner-types.ts";
+import type { RunDiagnostics } from "./run-diagnostics.ts";
 import type { WorktreeRegistry } from "./worktree.ts";
 
 interface AgentWorkspaceBase {
@@ -23,6 +24,7 @@ export interface AgentWorkspaceContext {
   readonly worktrees: Pick<WorktreeRegistry, "probe" | "add" | "capturePatch" | "applyPatch" | "remove">;
   readonly signal: AbortSignal | undefined;
   readonly progress: Pick<AgentProgress, "log">;
+  readonly diagnostics: Pick<RunDiagnostics, "warn">;
 }
 
 export async function createAgentWorkspace(
@@ -62,7 +64,10 @@ export async function createAgentWorkspace(
       }
     } catch (error) {
       const removed = await rc.worktrees.remove(worktreePath);
-      if (!removed.ok) rc.progress.log(`${label}: evaluator setup cleanup failed: ${removed.error}`);
+      if (!removed.ok) {
+        rc.progress.log(`${label}: evaluator setup cleanup failed: ${removed.error}`);
+        rc.diagnostics.warn("worktree_cleanup_failed");
+      }
       throw error;
     }
   }
@@ -83,6 +88,7 @@ export async function createAgentWorkspace(
         rc.progress.log(
           `${label}: failed to remove isolated worktree (${removed.error})`,
         );
+        rc.diagnostics.warn("worktree_cleanup_failed");
       }
     },
   };

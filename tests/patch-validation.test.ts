@@ -91,7 +91,7 @@ test("fix workflow uses a fresh evaluator, retains rejected patches, and cannot 
   const issues = toReviewIssues({ findings: [{ summary: "Wrong value", category: "bug", severity: "high", confidence: "high", locations: [{ file: "value.txt", line: 1 }], evidence: ["broken value"], impact: "request failure", recommendation: "repair" }] });
   try {
     const agent = (async (_prompt: string, options: AgentOptions) => {
-      const workspace = await createAgentWorkspace({ cwd: repo.cwd, worktrees: registry, signal: undefined, progress: { log() {} } }, { ...options, worktreeBaseline: repo.baseline }, options.label!);
+      const workspace = await createAgentWorkspace({ cwd: repo.cwd, worktrees: registry, signal: undefined, progress: { log() {} }, diagnostics: { warn() {} } }, { ...options, worktreeBaseline: repo.baseline }, options.label!);
       paths.push(workspace.cwd);
       try {
         if (options.label?.startsWith("fix:")) {
@@ -119,7 +119,7 @@ test("evaluator setup rejects a stale candidate before starting and releases its
   const repo = await fixture();
   const registry = new WorktreeRegistry(repo.cwd);
   try {
-    await assert.rejects(createAgentWorkspace({ cwd: repo.cwd, worktrees: registry, signal: undefined, progress: { log() {} } },
+    await assert.rejects(createAgentWorkspace({ cwd: repo.cwd, worktrees: registry, signal: undefined, progress: { log() {} }, diagnostics: { warn() {} } },
       { isolation: "worktree", worktreeBaseline: repo.baseline, candidatePatch: { baselineOid: "b".repeat(40), patch: repo.patch } }, "evaluator"), /baseline differs/);
     assert.equal(registry.size, 0);
   } finally { await registry.removeAll(); await repo.cleanup(); }

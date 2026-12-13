@@ -22,8 +22,17 @@ const WORKFLOW_RUNS_GITIGNORE = "*\n";
 export interface JournalEntryV2 {
   readonly version: 2;
   readonly key: string;
+  /** The call's label and phase, for a reader of the file: outside the key and identity, so replay ignores them. */
+  readonly label?: string;
+  readonly phase?: string;
   readonly result: unknown;
   readonly identity: AgentResumeContext;
+}
+
+/** What a journal entry says about its call beyond the replay contract; see {@link JournalEntryV2.label}. */
+export interface JournalEntryLabel {
+  readonly label: string;
+  readonly phase: string;
 }
 
 /** Parsed so journals written before effective-session identity can fail closed without aborting resume. */
@@ -53,7 +62,7 @@ export type AgentJournalKeyCapture =
 
 export interface WorkflowJournal {
   lookup(key: string, identity: AgentResumeContext, options?: ResumeContextComparisonOptions): JournalLookup;
-  record(key: string, result: unknown, identity: AgentResumeContext): Promise<JournalRecordResult>;
+  record(key: string, result: unknown, identity: AgentResumeContext, label?: JournalEntryLabel): Promise<JournalRecordResult>;
 }
 
 export class WorkflowJournalLoadError extends Error {
@@ -215,8 +224,8 @@ export function createMemoryBackedJournal(priorEntries: readonly JournalEntry[] 
       if (matches.length > 1) return { hit: false, reason: "multiple cached entries match this agent call" };
       return { hit: false, reason: resumeContextMismatchReason(current[0]!.identity, identity, options) };
     },
-    async record(key, result, identity) {
-      const entry: JournalEntryV2 = { version: 2, key, result, identity };
+    async record(key, result, identity, label) {
+      const entry: JournalEntryV2 = { version: 2, key, ...(label === undefined ? {} : { label: label.label, phase: label.phase }), result, identity };
       if (writePath) {
         try {
           await ensureWorkflowRunsDir(dirname(writePath));
