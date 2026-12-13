@@ -673,8 +673,9 @@ test("provider-limit timers resume from the journal and manual stop cancels pend
   try {
     await assert.rejects(runWorkflow(ctx as ExtensionContext, limited, "", {
       runId: "auto-resume-source",
-      // Started under Dynamax: its successor must wake the agent too.
-      background: backgroundOrigin(ctx, 1, true),
+      // Started under Dynamax in a wake group: its successor must wake the agent too, in the same group, and
+      // continue the same request.
+      background: backgroundOrigin(ctx, 1, true, { wakeGroup: "limits", dynamaxContinuation: true, turnBudgetRemaining: 40_000 }),
       autoResumeOnUsageLimit: true,
       usageLimitMaxAttempts: 3,
     }), WorkflowProviderUsageLimitError);
@@ -691,10 +692,17 @@ test("provider-limit timers resume from the journal and manual stop cancels pend
     ));
     const successor = (await store.list()).find((record) => record.options.resumeFromRunId === "auto-resume-source");
     assert.equal(successor?.background?.origin.wakeOnComplete, true);
+    assert.equal(successor?.background?.origin.wakeGroup, "limits");
+    assert.equal(successor?.background?.origin.dynamaxContinuation, true);
+    // The source spent no output tokens, so the successor continues with the whole remainder.
+    assert.equal(successor?.background?.origin.turnBudgetRemaining, 40_000);
     // The agent woken by the successor sees which of its runs this continues.
     const deliveredContent = () => branch.map((entry) => JSON.stringify(entry)).find((text) => text.includes(`Run ID: ${successor?.runId}`));
     await waitFor(() => deliveredContent() !== undefined);
     assert.match(deliveredContent() ?? "", /\(resumed from auto-resume-source\)/);
+    // The paused source waited for its scheduled resume, so the group delivers both together.
+    assert.match(deliveredContent() ?? "", /# Background wake group: limits/);
+    assert.match(deliveredContent() ?? "", /Run ID: auto-resume-source\\nState: paused/);
     // The source stays paused after its resume; re-entering the session must not resume it again.
     const scheduledBeforeReentry = clock.delays.length;
     controller.sessionShutdown(ctx);
@@ -714,6 +722,69 @@ test("provider-limit timers resume from the journal and manual stop cancels pend
     await controller.handleCommand("stop manual-stop-source", ctx);
     assert.equal((await store.load("manual-stop-source"))?.state, "stopped");
     assert.ok(clock.cleared >= 1);
+  } finally {
+    controller.sessionShutdown(ctx);
+    await background.sessionShutdown(ctx);
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test("an automatic resume that cannot start releases its wake group and offers the manual resume instead", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "pi-workflow-runs-auto-resume-unavailable-"));
+  const notifications: Notification[] = [];
+  const branch: unknown[] = [];
+  const ctx = context(cwd, notifications, "rpc", branch);
+  const clock = new ManualClock();
+  const triggers: Array<boolean | undefined> = [];
+  const background = new BackgroundWorkflowCoordinator({
+    sendMessage(message, options) {
+      branch.push({ type: "message", message: { role: "custom", ...message } });
+      triggers.push(options?.triggerTurn);
+    },
+  } as Pick<ExtensionAPI, "sendMessage">);
+  const resumable = registeredWorkflow();
+  const logs: string[] = [];
+  const controller = new WorkflowRunController(background, {
+    schedulerClock: clock,
+    // The workflow is gone by the time its resume is due.
+    resolveWorkflow: async () => undefined,
+    execute: async () => {
+      throw new Error("no relaunch expected");
+    },
+    log: (line) => logs.push(line),
+  });
+  const store = new ProjectWorkflowRunStore(cwd);
+  const origin = backgroundOrigin(ctx, 1, true, { wakeGroup: "gone" });
+  try {
+    await runWorkflow(ctx as ExtensionContext, { ...resumable, default: async () => ({ summary: "Gone done." }) }, "", {
+      runId: "gone-done",
+      background: origin,
+    });
+    await assert.rejects(runWorkflow(ctx as ExtensionContext, {
+      ...resumable,
+      default: async () => {
+        throw new WorkflowProviderUsageLimitError({ stopReason: "error", providerMessage: "HTTP 429", provider: "openai", resetAt: Date.now() + 60_000 });
+      },
+    }, "", { runId: "gone-source", background: origin, autoResumeOnUsageLimit: true, usageLimitMaxAttempts: 3 }), WorkflowProviderUsageLimitError);
+    // Both deliver silently: the group waits on the source's scheduled resume.
+    await background.sessionStarted(ctx);
+    assert.deepEqual(triggers, [false, false]);
+
+    const paused = await store.load("gone-source");
+    if (paused?.state !== "paused" || !paused.pause) throw new Error("Expected provider-limit pause.");
+    clock.setNow(paused.pause.nextEligibleAt - 1_000);
+    await controller.sessionStarted(ctx);
+    clock.advance(1_000);
+    await waitFor(() => triggers.length === 3);
+
+    const abandoned = await store.load("gone-source");
+    assert.equal(abandoned?.state === "paused" ? abandoned.pause?.autoResume : undefined, false, "the record no longer promises the resume");
+    assert.equal(triggers[2], true);
+    const final = JSON.stringify(branch.at(-1));
+    assert.match(final, /# Background wake group: gone/);
+    assert.match(final, /Run ID: gone-source\\nState: paused/);
+    assert.match(final, /Gone done\./);
+    await waitFor(() => logs.some((line) => line.includes("registered workflow registered-history is unavailable")));
   } finally {
     controller.sessionShutdown(ctx);
     await background.sessionShutdown(ctx);

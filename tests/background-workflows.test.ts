@@ -10,6 +10,9 @@ import {
   backgroundResultDetails,
   formatBackgroundDelivery,
   readSealedRunScript,
+  remainingTurnBudget,
+  type BackgroundRunTranscript,
+  type DynamaxContinuation,
 } from "../.pi/extensions/pi-workflow-engine/src/background-workflows.ts";
 import { raceWithAbort } from "../.pi/extensions/pi-workflow-engine/src/cancellation.ts";
 import { isRecord } from "../.pi/extensions/pi-workflow-engine/src/guards.ts";
@@ -19,13 +22,19 @@ import { resolveWorkflowRunOptions, type ResolvedWorkflowRunOptions } from "../.
 import { createProviderUsageLimitPauseRecord, WorkflowProviderUsageLimitError } from "../.pi/extensions/pi-workflow-engine/src/provider-usage-limit.ts";
 import { emptyWorkflowUsageTotals } from "../.pi/extensions/pi-workflow-engine/src/usage.ts";
 import type { WorkflowProgressSnapshot } from "../.pi/extensions/pi-workflow-engine/src/progress-types.ts";
-import type { LoadedWorkflow } from "../.pi/extensions/pi-workflow-engine/src/types.ts";
+import type { LoadedWorkflow, WorkflowBackgroundOrigin } from "../.pi/extensions/pi-workflow-engine/src/types.ts";
 import {
   createWorkflowRunRecord,
+  stopWorkflowRunRecord,
   transitionWorkflowRun,
   type WorkflowRunRecord,
 } from "../.pi/extensions/pi-workflow-engine/src/workflow-run-record.ts";
 import { ProjectWorkflowRunStore } from "../.pi/extensions/pi-workflow-engine/src/workflow-run-store.ts";
+import {
+  createPersistedWorkflowBackground,
+  isPersistedWorkflowBackground,
+  isWakeGroup,
+} from "../.pi/extensions/pi-workflow-engine/src/workflow-run-background.ts";
 import { WORKFLOW_DIAGNOSIS_GUIDANCE } from "../.pi/extensions/pi-workflow-engine/src/workflow-result-context.ts";
 import { createTestTheme, plain } from "./fixtures/theme.ts";
 
@@ -835,6 +844,426 @@ test("a delivery's resume call waits for a usage limit to lift, and an unverifia
       { state: "failed", progress: progress("internal-run"), usage, error: new Error("follow-up failed"), at: 3 },
     );
     assert.doesNotMatch(formatBackgroundDelivery(failed, backgroundResultDetails(failed)), /Next: /);
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+/** Every delivery in order, with whether it starts a turn and the continuation armed just before it. */
+interface DeliveryLog {
+  readonly sent: SentMessage[];
+  readonly triggers: Array<boolean | undefined>;
+  /** `arm <budget>` and `send <runId>` in the order the coordinator made them. */
+  readonly events: string[];
+}
+
+function loggingCoordinator(
+  harness: SessionHarness,
+  log: DeliveryLog,
+  stillRunning?: (excluded: ReadonlySet<string>) => readonly string[],
+): BackgroundWorkflowCoordinator {
+  const pi = fakePi(harness, log.sent);
+  const coordinator = new BackgroundWorkflowCoordinator(
+    {
+      sendMessage(message, options) {
+        pi.sendMessage(message, options);
+        log.triggers.push(options?.triggerTurn);
+        log.events.push(`send ${isRecord(message.details) ? String(message.details.runId) : "?"}`);
+      },
+    },
+    stillRunning === undefined ? {} : { stillRunning: (_ctx, excluded) => stillRunning(excluded) },
+  );
+  coordinator.onDynamaxContinuation((_ctx, continuation: DynamaxContinuation) => {
+    log.events.push(`arm ${continuation.budgetRemaining ?? "none"}`);
+  });
+  return coordinator;
+}
+
+function deliveryLog(): DeliveryLog {
+  return { sent: [], triggers: [], events: [] };
+}
+
+/** Start a background run of `body` under `origin`; `transcript` is the Health block it settles with in process. */
+async function startOriginRun(
+  coordinator: BackgroundWorkflowCoordinator,
+  ctx: ExtensionContext,
+  runId: string,
+  origin: WorkflowBackgroundOrigin,
+  body: LoadedWorkflow["default"],
+  transcript?: BackgroundRunTranscript,
+): Promise<void> {
+  await coordinator.start({
+    ctx,
+    runId,
+    name: runId,
+    async run(signal, onStarted) {
+      await runWorkflow({ ...ctx, signal }, workflow(runId, body), "", {
+        runId,
+        signal,
+        background: origin,
+        onRunMetadata: () => onStarted(),
+      }).catch(() => undefined);
+      if (transcript) coordinator.rememberTranscript(runId, transcript);
+    },
+  });
+}
+
+/** Lines naming what the delivery left out, so a test sees which runs counted as still running. */
+function stillRunningStub(excluded: ReadonlySet<string>): readonly string[] {
+  return ["Still running in this session:", `- every run but ${[...excluded].sort().join(", ")}`];
+}
+
+test("a woken delivery ends with the session's other runs still running; a silent one does not", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "pi-workflow-background-still-running-"));
+  const harness: SessionHarness = { branch: [], idle: true };
+  const ctx = context(cwd, "session-still-running", harness);
+  try {
+    for (const [runId, wakeOnComplete] of [["still-running-woken", true], ["still-running-silent", false]] as const) {
+      await runWorkflow(ctx, workflow(runId, async () => ({ summary: `${runId} done.` })), "", {
+        runId,
+        background: backgroundOrigin(ctx, 1, wakeOnComplete),
+      });
+    }
+    const log = deliveryLog();
+    await loggingCoordinator(harness, log, stillRunningStub).sessionStarted(ctx);
+    const content = (runId: string) =>
+      log.sent.find((message) => isRecord(message.details) && message.details.runId === runId)?.content ?? "";
+
+    assert.ok(content("still-running-woken").endsWith("\n\nStill running in this session:\n- every run but still-running-woken"), content("still-running-woken"));
+    assert.doesNotMatch(content("still-running-silent"), /Still running/);
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test("a wake group's members deliver silently until the last settles, whose delivery wakes once with every member's result", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "pi-workflow-background-wake-group-"));
+  const harness: SessionHarness = { branch: [], idle: true };
+  const ctx = context(cwd, "session-wake-group", harness);
+  const store = new ProjectWorkflowRunStore(cwd);
+  const log = deliveryLog();
+  const coordinator = loggingCoordinator(harness, log, stillRunningStub);
+  const origin = backgroundOrigin(ctx, 1, true, { wakeGroup: "reviews", dynamaxContinuation: true, turnBudgetRemaining: 40_000 });
+  const gates = { a: Promise.withResolvers<void>(), b: Promise.withResolvers<void>(), c: Promise.withResolvers<void>() };
+  const delivered = async (runId: string) => (await store.load(runId))?.background?.delivery.state === "delivered";
+  try {
+    await startOriginRun(coordinator, ctx, "group-a", origin, async () => {
+      await gates.a.promise;
+      return { summary: "A reviewed.", findings: ["a-finding in the pager"] };
+    }, { health: ["Health: in-process block of group-a"] });
+    await startOriginRun(coordinator, ctx, "group-b", origin, async () => {
+      await gates.b.promise;
+      throw new Error("group-b broke");
+    });
+    await startOriginRun(coordinator, ctx, "group-c", origin, async () => {
+      await gates.c.promise;
+      return { summary: "C reviewed." };
+    });
+
+    gates.a.resolve();
+    await waitFor(() => delivered("group-a"));
+    assert.equal(log.sent.length, 1);
+    assert.equal(log.triggers[0], false);
+    assert.match(log.sent[0]?.content ?? "", /A reviewed\.\nWake group reviews: 2 runs still to settle; the last to settle delivers every member's result together\.\n/);
+    assert.doesNotMatch(log.sent[0]?.content ?? "", /a-finding|Still running/);
+
+    // A failing member is still a member: it settles silently and the group waits on.
+    gates.b.resolve();
+    await waitFor(() => delivered("group-b"));
+    assert.equal(log.sent.length, 2);
+    assert.equal(log.triggers[1], false);
+    assert.match(log.sent[1]?.content ?? "", /State: failed[\s\S]*Wake group reviews: 1 run still to settle/);
+
+    gates.c.resolve();
+    await waitFor(() => delivered("group-c"));
+    assert.equal(log.sent.length, 3);
+    assert.equal(log.triggers[2], true);
+    const final = log.sent[2]?.content ?? "";
+    assert.match(final, /^# Background wake group: reviews\n\nAll 3 runs in this wake group have settled; each one's delivery follows\.\n\n## Background workflow: /);
+    for (const runId of ["group-a", "group-b", "group-c"]) assert.ok(final.includes(`Run ID: ${runId}\nState: `), runId);
+    // Each member's full result and Health block: the first member's kept from its process, not its record.
+    assert.equal(final.match(/^Health: /gm)?.length, 3);
+    assert.ok(final.includes("Health: in-process block of group-a"), final);
+    assert.match(final, /a-finding in the pager/);
+    assert.match(final, /Workflow failed: group-b broke/);
+    assert.ok(final.endsWith("\n\nStill running in this session:\n- every run but group-a, group-b, group-c"), final);
+    const details = log.sent[2]?.details;
+    assert.ok(isRecord(details) && isRecord(details.wakeGroup));
+    assert.equal(details.wakeGroup.name, "reviews");
+    assert.deepEqual([...(details.wakeGroup.runIds as string[])].sort(), ["group-a", "group-b", "group-c"]);
+    // The group's one wake continues the Dynamax request, armed just before its message.
+    assert.deepEqual(log.events.filter((event) => event.startsWith("arm")), ["arm 40000"]);
+    assert.equal(log.events.at(-2), "arm 40000");
+  } finally {
+    for (const gate of Object.values(gates)) gate.resolve();
+    await coordinator.sessionShutdown(ctx);
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test("a wake group survives a restart mid-group: the recovered last member wakes once with every member's result", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "pi-workflow-background-wake-group-restart-"));
+  const harness: SessionHarness = { branch: [], idle: true };
+  const ctx = context(cwd, "session-wake-group-restart", harness);
+  const store = new ProjectWorkflowRunStore(cwd);
+  const firstLog = deliveryLog();
+  const first = loggingCoordinator(harness, firstLog);
+  const origin = backgroundOrigin(ctx, 1, true, { wakeGroup: "batch" });
+  try {
+    await startOriginRun(first, ctx, "batch-b", origin, async (api) => await raceWithAbort(() => new Promise<never>(() => {}), api.signal));
+    await startOriginRun(first, ctx, "batch-a", origin, async () => ({ summary: "Batch A done." }));
+    await waitFor(async () => (await store.load("batch-a"))?.background?.delivery.state === "delivered");
+    assert.equal(firstLog.triggers[0], false);
+    assert.match(firstLog.sent[0]?.content ?? "", /Wake group batch: 1 run still to settle/);
+
+    // The host process ends while batch-b still runs; the group lives on in the records and the session.
+    await first.sessionShutdown(ctx);
+    assert.equal((await store.load("batch-b"))?.state, "paused");
+    assert.equal(firstLog.sent.length, 1);
+
+    const recoveredLog = deliveryLog();
+    const recovered = loggingCoordinator(harness, recoveredLog);
+    await recovered.sessionStarted(ctx);
+    await recovered.sessionStarted(ctx);
+
+    assert.equal(recoveredLog.sent.length, 1);
+    assert.deepEqual(recoveredLog.triggers, [true]);
+    const final = recoveredLog.sent[0]?.content ?? "";
+    assert.match(final, /^# Background wake group: batch\n\nAll 2 runs in this wake group have settled/);
+    assert.match(final, /Run ID: batch-a\nState: completed/);
+    assert.match(final, /Run ID: batch-b\nState: paused/);
+    assert.match(final, /Batch A done\./);
+    assert.equal((await store.load("batch-b"))?.background?.delivery.state, "delivered");
+    // No member started under Dynamax, so the wake continues no request.
+    assert.deepEqual(recoveredLog.events.filter((event) => event.startsWith("arm")), []);
+  } finally {
+    await first.sessionShutdown(ctx);
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test("wake group members that settled together deliver one final message, and the member it carried sends nothing more", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "pi-workflow-background-wake-group-together-"));
+  const harness: SessionHarness = { branch: [], idle: true };
+  const ctx = context(cwd, "session-wake-group-together", harness);
+  const store = new ProjectWorkflowRunStore(cwd);
+  try {
+    for (const runId of ["together-a", "together-b"]) {
+      await runWorkflow(ctx, workflow(runId, async () => ({ summary: `${runId} done.` })), "", {
+        runId,
+        background: backgroundOrigin(ctx, 1, true, { wakeGroup: "together" }),
+      });
+    }
+    const log = deliveryLog();
+    const coordinator = loggingCoordinator(harness, log);
+    await coordinator.sessionStarted(ctx);
+    await coordinator.sessionStarted(ctx);
+
+    assert.equal(log.sent.length, 1);
+    assert.deepEqual(log.triggers, [true]);
+    assert.match(log.sent[0]?.content ?? "", /^# Background wake group: together\n\nAll 2 runs/);
+    assert.match(log.sent[0]?.content ?? "", /together-a done\.[\s\S]*together-b done\.|together-b done\.[\s\S]*together-a done\./);
+    for (const runId of ["together-a", "together-b"]) {
+      assert.equal((await store.load(runId))?.background?.delivery.state, "delivered", runId);
+    }
+
+    // After a restart the session still shows which runs the final delivery carried.
+    const recoveredLog = deliveryLog();
+    for (const runId of ["together-a", "together-b"]) {
+      const record = await store.load(runId);
+      if (!record?.background) throw new Error(`expected ${runId}`);
+      await store.save({ ...record, background: { ...record.background, delivery: { state: "pending" } } });
+    }
+    await loggingCoordinator(harness, recoveredLog).sessionStarted(ctx);
+    assert.equal(recoveredLog.sent.length, 0);
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test("a wake group waiting on a member's scheduled resume delivers its final message once the user stops that member", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "pi-workflow-background-wake-group-stopped-"));
+  const harness: SessionHarness = { branch: [], idle: true };
+  const ctx = context(cwd, "session-wake-group-stopped", harness);
+  const store = new ProjectWorkflowRunStore(cwd);
+  const usage = { agents: [], totals: emptyWorkflowUsageTotals(), assistantMessages: 0 };
+  const limit = new WorkflowProviderUsageLimitError({ stopReason: "error", providerMessage: "HTTP 429", provider: "openai" });
+  try {
+    const options = resolveWorkflowRunOptions({ background: backgroundOrigin(ctx, 1, true, { wakeGroup: "held" }), autoResumeOnUsageLimit: true });
+    for (const runId of ["held-done", "held-paused"]) {
+      const queued = createWorkflowRunRecord({ runId, workflow: workflow(runId, async () => undefined), options, progress: progress(runId) });
+      const running = transitionWorkflowRun(queued, { state: "running", progress: progress(runId), at: 2 });
+      await store.save(runId === "held-done"
+        ? transitionWorkflowRun(running, { state: "completed", progress: progress(runId), usage, result: { summary: "Held done." }, at: 3 })
+        : transitionWorkflowRun(running, { state: "paused", progress: progress(runId), ...createProviderUsageLimitPauseRecord(limit, options, true), at: 3 }));
+    }
+    const log = deliveryLog();
+    const coordinator = loggingCoordinator(harness, log);
+    await coordinator.sessionStarted(ctx);
+
+    // Both deliver silently: the group waits on the paused member's scheduled resume.
+    assert.deepEqual(log.triggers, [false, false]);
+    const paused = log.sent.find((message) => isRecord(message.details) && message.details.runId === "held-paused")?.content ?? "";
+    assert.match(paused, /Wake group held: this run's scheduled resume still to settle;/);
+    const done = log.sent.find((message) => isRecord(message.details) && message.details.runId === "held-done")?.content ?? "";
+    assert.match(done, /Wake group held: 1 run still to settle;/);
+
+    // The user stops the paused member instead, so no resume will settle in its place.
+    const record = await store.load("held-paused");
+    if (!record) throw new Error("expected the paused member");
+    await store.save(stopWorkflowRunRecord(record));
+    await coordinator.durableRunSettled(ctx, "held-paused");
+
+    assert.equal(log.sent.length, 3);
+    assert.equal(log.triggers[2], true, "the completed member still wakes the agent");
+    const final = log.sent[2]?.content ?? "";
+    assert.match(final, /^# Background wake group: held\n\nAll 2 runs in this wake group have settled/);
+    assert.match(final, /Run ID: held-paused\nState: stopped/);
+    assert.match(final, /Held done\./);
+    assert.equal((await store.load("held-paused"))?.background?.delivery.state, "delivered");
+
+    // Settling it again sends nothing more: the final delivery carried it.
+    await coordinator.durableRunSettled(ctx, "held-paused");
+    assert.equal(log.sent.length, 3);
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test("a woken delivery of a run whose result the host already read lands silently with its summary", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "pi-workflow-background-observed-"));
+  const harness: SessionHarness = { branch: [], idle: true };
+  const ctx = context(cwd, "session-observed", harness);
+  try {
+    for (const runId of ["observed-run", "unobserved-run"]) {
+      await runWorkflow(ctx, workflow(runId, async () => ({ summary: `${runId} done.`, detail: `${runId} detail` })), "", {
+        runId,
+        background: backgroundOrigin(ctx, 1, true, { dynamaxContinuation: true }),
+      });
+    }
+    const log = deliveryLog();
+    const coordinator = loggingCoordinator(harness, log);
+    // The host read observed-run's result in a workflow_runs wait during its turn.
+    coordinator.resultObserved(ctx, "observed-run");
+    await coordinator.sessionStarted(ctx);
+
+    const sent = (runId: string) => {
+      const index = log.sent.findIndex((message) => isRecord(message.details) && message.details.runId === runId);
+      return { content: log.sent[index]?.content ?? "", trigger: log.triggers[index] };
+    };
+    assert.equal(sent("observed-run").trigger, false);
+    assert.match(sent("observed-run").content, /observed-run done\./);
+    assert.doesNotMatch(sent("observed-run").content, /observed-run detail/, "the silent delivery keeps the summary");
+    assert.equal(sent("unobserved-run").trigger, true);
+    assert.match(sent("unobserved-run").content, /unobserved-run detail/);
+    // Only the waking delivery continues the Dynamax request.
+    assert.deepEqual(log.events.filter((event) => event.startsWith("arm")), ["arm none"]);
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test("a waking delivery sent while the agent is busy is steered into the running turn, so it arms no continuation", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "pi-workflow-background-busy-continuation-"));
+  const harness: SessionHarness = { branch: [], idle: true };
+  const ctx = context(cwd, "session-busy-continuation", harness);
+  try {
+    await runWorkflow(ctx, workflow("busy-run", async () => ({ summary: "Busy done." })), "", {
+      runId: "busy-run",
+      background: backgroundOrigin(ctx, 1, true, { dynamaxContinuation: true, turnBudgetRemaining: 10_000 }),
+    });
+    const log = deliveryLog();
+    // The user's prompt starts a turn while the delivery is being written.
+    const coordinator = loggingCoordinator(harness, log, () => {
+      harness.idle = false;
+      return [];
+    });
+    await coordinator.sessionStarted(ctx);
+    assert.deepEqual(log.events, ["send busy-run"]);
+    assert.deepEqual(log.triggers, [true]);
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test("a waking delivery of a run started under Dynamax arms its continuation with the pool its own output left", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "pi-workflow-background-continuation-"));
+  const harness: SessionHarness = { branch: [], idle: true };
+  const ctx = context(cwd, "session-continuation", harness);
+  const store = new ProjectWorkflowRunStore(cwd);
+  const usage = (output: number) => ({ agents: [], totals: { ...emptyWorkflowUsageTotals(), output }, assistantMessages: 0 });
+  const runs: Array<[string, WorkflowBackgroundOrigin, "completed" | "stopped", number]> = [
+    ["continued-run", backgroundOrigin(ctx, 1, true, { dynamaxContinuation: true, turnBudgetRemaining: 50_000 }), "completed", 12_000],
+    ["unpooled-run", backgroundOrigin(ctx, 1, true, { dynamaxContinuation: true }), "completed", 3_000],
+    ["overspent-run", backgroundOrigin(ctx, 1, true, { dynamaxContinuation: true, turnBudgetRemaining: 5_000 }), "completed", 9_000],
+    // The user stopped it, so it wakes nothing to continue.
+    ["stopped-run", backgroundOrigin(ctx, 1, true, { dynamaxContinuation: true, turnBudgetRemaining: 50_000 }), "stopped", 0],
+    ["silent-run", backgroundOrigin(ctx, 1, false), "completed", 0],
+  ];
+  try {
+    for (const [runId, origin, state, output] of runs) {
+      const queued = createWorkflowRunRecord({ runId, workflow: workflow(runId, async () => undefined), options: resolveWorkflowRunOptions({ background: origin }), progress: progress(runId) });
+      const running = transitionWorkflowRun(queued, { state: "running", progress: progress(runId), at: 2 });
+      await store.save(state === "completed"
+        ? transitionWorkflowRun(running, { state, progress: progress(runId), usage: usage(output), result: { summary: "done" }, at: 3 })
+        : transitionWorkflowRun(running, { state, progress: progress(runId), usage: usage(output), error: new Error("stopped"), at: 3 }));
+    }
+    const log = deliveryLog();
+    await loggingCoordinator(harness, log).sessionStarted(ctx);
+
+    const armedBefore = (runId: string) => {
+      const index = log.events.indexOf(`send ${runId}`);
+      assert.ok(index >= 0, runId);
+      return index > 0 && log.events[index - 1]?.startsWith("arm") ? log.events[index - 1] : undefined;
+    };
+    assert.equal(armedBefore("continued-run"), "arm 38000");
+    assert.equal(armedBefore("unpooled-run"), "arm none");
+    assert.equal(armedBefore("overspent-run"), "arm 0");
+    assert.equal(armedBefore("stopped-run"), undefined);
+    assert.equal(armedBefore("silent-run"), undefined);
+    assert.equal(log.events.filter((event) => event.startsWith("arm")).length, 3);
+
+    // A resumed run's remainder already counts the run it resumed; runs started in one turn share its pool.
+    const records = await store.list();
+    const continued = records.find((record) => record.runId === "continued-run");
+    if (!continued) throw new Error("expected the continued run");
+    const resumed = { ...continued, runId: "continued-resume", options: { ...continued.options, resumeFromRunId: "continued-run" } };
+    assert.equal(remainingTurnBudget([continued, { ...resumed, background: { ...resumed.background!, origin: { ...resumed.background!.origin, turnBudgetRemaining: 38_000 } } }]), 26_000);
+    assert.equal(remainingTurnBudget([continued, { ...continued, runId: "sibling" }]), 26_000);
+    assert.equal(remainingTurnBudget(records.filter((record) => record.runId === "unpooled-run")), undefined);
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test("a background origin keeps its wake group and Dynamax continuation through its record; malformed ones are rejected", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "pi-workflow-background-origin-fields-"));
+  const ctx = context(cwd, "session-origin-fields", { branch: [], idle: false });
+  try {
+    const origin = backgroundOrigin(ctx, 1, true, { wakeGroup: "reviews:batch-1", dynamaxContinuation: true, turnBudgetRemaining: 1_234.7 });
+    assert.deepEqual(createPersistedWorkflowBackground(origin)?.origin, {
+      sessionId: "session-origin-fields",
+      requestedAt: 1,
+      wakeOnComplete: true,
+      wakeGroup: "reviews:batch-1",
+      dynamaxContinuation: true,
+      turnBudgetRemaining: 1_234,
+    });
+    await runWorkflow(ctx, workflow("origin-fields", async () => ({ summary: "kept" })), "", { runId: "origin-fields-run", background: origin });
+    const stored = await new ProjectWorkflowRunStore(cwd).load("origin-fields-run");
+    assert.equal(stored?.background?.origin.wakeGroup, "reviews:batch-1");
+    assert.equal(stored?.background?.origin.dynamaxContinuation, true);
+    assert.equal(stored?.background?.origin.turnBudgetRemaining, 1_234);
+
+    // A wake group is a short label, never free text.
+    for (const label of ["a", "reviews.v2_x:y-z", "9".repeat(64)]) assert.equal(isWakeGroup(label), true, label);
+    for (const label of ["", "-lead", "has space", "x".repeat(65), "naïve", "line\nbreak"]) assert.equal(isWakeGroup(label), false, label);
+    assert.equal(createPersistedWorkflowBackground({ sessionId: "s", requestedAt: 1, wakeGroup: "has space" })?.origin.wakeGroup, undefined);
+    const valid = { origin: { sessionId: "s", requestedAt: 1 }, delivery: { state: "pending" } };
+    assert.equal(isPersistedWorkflowBackground(valid), true);
+    for (const origin of [{ wakeGroup: "has space" }, { wakeGroup: 7 }, { dynamaxContinuation: "yes" }, { turnBudgetRemaining: -1 }, { turnBudgetRemaining: Number.NaN }]) {
+      assert.equal(isPersistedWorkflowBackground({ ...valid, origin: { ...valid.origin, ...origin } }), false, JSON.stringify(origin));
+    }
   } finally {
     await rm(cwd, { recursive: true, force: true });
   }

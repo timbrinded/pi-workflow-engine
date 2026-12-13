@@ -31,6 +31,7 @@ import {
   clearDynamax,
   createDynamaxRuntime,
   createDynamaxState,
+  DYNAMAX_CONTINUATION_REMINDER,
   DYNAMAX_REMINDER,
   DYNAMAX_SECTION,
   DYNAMAX_STICKY_REMINDER,
@@ -44,6 +45,7 @@ import {
   isDynamaxActive,
   markDynamaxOneShot,
   registerDynamax,
+  takeDynamaxContinuation,
   updateDynamaxSurfaces,
 } from "../.pi/extensions/pi-workflow-engine/src/dynamax.ts";
 import { sessionKey } from "../.pi/extensions/pi-workflow-engine/src/session-identity.ts";
@@ -586,6 +588,125 @@ test("sticky Dynamax is a standing default, distinct from the one-request opt-in
   applyDynamaxPromptSection(sections, state, "user");
   assert.equal(sections[DYNAMAX_SECTION], DYNAMAX_STICKY_REMINDER);
   assert.equal(state.oneShotPending, false);
+});
+
+test("only sticky Dynamax permits backgrounding an independent phase, in constant reminder text", () => {
+  assert.match(DYNAMAX_STICKY_REMINDER, /independent long-running phase with background: true; its completion wakes you/);
+  assert.match(DYNAMAX_STICKY_REMINDER, /share a wakeGroup wake you once, when the last of them settles/);
+  // The one-request opt-in keeps the tool guideline's rule: background only when the user asks.
+  assert.doesNotMatch(DYNAMAX_REMINDER, /background/);
+  assert.doesNotMatch(DYNAMAX_CONTINUATION_REMINDER, /background: true/);
+  assert.match(DYNAMAX_CONTINUATION_REMINDER, /continues the dynamax request whose background workflow just finished/);
+});
+
+test("a background wake continues a one-shot Dynamax request in the custom-message turn it starts, with what its pool left", async () => {
+  const captured = captureDynamax("ctrl+shift+x");
+  const input = captured.handlers.get("input")?.[0];
+  if (!input) throw new Error("expected the Dynamax input handler");
+  const { ctx, ui } = createFakeContext("continuation");
+  const run = async (messageType: "user" | "custom") => {
+    const sections: Record<string, string> = {};
+    await emit(captured, "before_agent_start", { messageType, systemPrompt: "base", systemPromptOptions: { selectedTools: ["workflow"], sections } }, ctx);
+    return sections[DYNAMAX_SECTION];
+  };
+  const settle = () => emit(captured, "agent_settled", { type: "agent_settled", aborted: false }, ctx);
+
+  await input({ source: "interactive", text: "dynamax +500k audit the parser in the background" }, ctx);
+  assert.equal(await run("user"), DYNAMAX_REMINDER);
+  await settle();
+  assert.equal(captured.handle.isActive(ctx), false);
+  assert.equal(captured.handle.turnBudget(ctx), undefined);
+
+  // The background run the request started finishes and its delivery wakes the agent.
+  captured.handle.armContinuation(ctx, { budgetRemaining: 120_000, requestedAt: 1 });
+  assert.equal(captured.handle.isActive(ctx), true);
+  assert.equal(ui.statuses.get(DYNAMAX_STATUS_KEY), "◆ dynamax · this turn");
+  assert.equal(await run("custom"), DYNAMAX_CONTINUATION_REMINDER);
+  // The woken turn gets the pool its run left, and is active, so a background run it starts wakes the agent in turn.
+  assert.equal(captured.handle.turnBudget(ctx)?.total, 120_000);
+  assert.equal(captured.handle.isActive(ctx), true);
+  await settle();
+  assert.equal(captured.handle.isActive(ctx), false);
+  assert.equal(captured.handle.turnBudget(ctx), undefined);
+  assert.equal(await run("custom"), undefined, "the continuation covers one woken turn");
+
+  // A request that set no pool continues without one.
+  captured.handle.armContinuation(ctx, { requestedAt: 1 });
+  assert.equal(await run("custom"), DYNAMAX_CONTINUATION_REMINDER);
+  assert.equal(captured.handle.turnBudget(ctx), undefined);
+  await settle();
+});
+
+test("waking deliveries sent together each continue the request in their own woken turn, with their own run's pool", async () => {
+  const captured = captureDynamax("ctrl+shift+x");
+  const { ctx } = createFakeContext("continuation-flush");
+  const run = async (messageType: "user" | "custom") => {
+    const sections: Record<string, string> = {};
+    await emit(captured, "before_agent_start", { messageType, systemPrompt: "base", systemPromptOptions: { selectedTools: ["workflow"], sections } }, ctx);
+    return sections[DYNAMAX_SECTION];
+  };
+  const settle = () => emit(captured, "agent_settled", { type: "agent_settled", aborted: false }, ctx);
+
+  // Two ungrouped runs settle while the agent works; one agent_settled flush sends both deliveries, and pi then
+  // starts one woken turn per delivery, in order.
+  captured.handle.armContinuation(ctx, { budgetRemaining: 10_000, requestedAt: 1 });
+  captured.handle.armContinuation(ctx, { budgetRemaining: 90_000, requestedAt: 1 });
+  assert.equal(await run("custom"), DYNAMAX_CONTINUATION_REMINDER);
+  assert.equal(captured.handle.turnBudget(ctx)?.total, 10_000, "the first wake keeps its own run's pool");
+  await settle();
+  assert.equal(await run("custom"), DYNAMAX_CONTINUATION_REMINDER, "the second wake still continues the request");
+  assert.equal(captured.handle.turnBudget(ctx)?.total, 90_000);
+  await settle();
+  assert.equal(captured.handle.isActive(ctx), false);
+});
+
+test("after /workflow:dynamax off, a wake from a run requested earlier continues nothing; a later request's still does", async () => {
+  const captured = captureDynamax("ctrl+shift+x");
+  const command = captured.commands.get("workflow:dynamax");
+  if (!command) throw new Error("expected /workflow:dynamax command");
+  const { ctx, ui } = createFakeContext("continuation-off");
+  const run = async (messageType: "user" | "custom") => {
+    const sections: Record<string, string> = {};
+    await emit(captured, "before_agent_start", { messageType, systemPrompt: "base", systemPromptOptions: { selectedTools: ["workflow"], sections } }, ctx);
+    return sections[DYNAMAX_SECTION];
+  };
+
+  const before = Date.now();
+  await command.handler("off", ctx);
+  captured.handle.armContinuation(ctx, { budgetRemaining: 50_000, requestedAt: before });
+  assert.equal(captured.handle.isActive(ctx), false, "the user's off outranks the run's request");
+  assert.equal(ui.statuses.get(DYNAMAX_STATUS_KEY), undefined);
+  assert.equal(await run("custom"), undefined);
+  assert.equal(captured.handle.turnBudget(ctx), undefined);
+
+  captured.handle.armContinuation(ctx, { requestedAt: Date.now() + 1 });
+  assert.equal(await run("custom"), DYNAMAX_CONTINUATION_REMINDER);
+});
+
+test("a user prompt drops pending continuations, sticky mode keeps its own text, and off clears them", () => {
+  const typed = createDynamaxState();
+  typed.continuations.push({ budgetRemaining: 5_000 }, {});
+  assert.equal(takeDynamaxContinuation(typed, "user"), undefined);
+  assert.deepEqual(typed.continuations, [], "a typed prompt starts a new request");
+  const user: Record<string, string> = {};
+  assert.equal(applyDynamaxPromptSection(user, typed, "user"), false);
+  assert.deepEqual(user, {});
+
+  const sticky = createDynamaxState();
+  enableDynamaxSticky(sticky);
+  sticky.continuations.push({});
+  const continuation = takeDynamaxContinuation(sticky, "custom");
+  assert.deepEqual(continuation, {});
+  const custom: Record<string, string> = {};
+  assert.equal(applyDynamaxPromptSection(custom, sticky, "custom", continuation !== undefined), true);
+  assert.equal(custom[DYNAMAX_SECTION], DYNAMAX_STICKY_REMINDER, "the sticky section stays cache-stable");
+
+  const cleared = createDynamaxState();
+  cleared.continuations.push({});
+  assert.equal(isDynamaxActive(cleared), true);
+  clearDynamax(cleared, 42);
+  assert.equal(isDynamaxActive(cleared), false);
+  assert.equal(cleared.switchedOffAt, 42);
 });
 
 test("a run a custom message starts keeps sticky Dynamax but never consumes the one-shot", () => {

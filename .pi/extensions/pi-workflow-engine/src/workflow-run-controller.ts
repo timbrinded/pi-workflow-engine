@@ -4,7 +4,7 @@ import type {
   ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import type { AutocompleteItem } from "@earendil-works/pi-tui";
-import { BackgroundWorkflowCoordinator, type BackgroundRunTranscript } from "./background-workflows.ts";
+import { BackgroundWorkflowCoordinator, remainingTurnBudget, type BackgroundRunTranscript } from "./background-workflows.ts";
 import { backgroundUnavailableResult, startBackgroundWorkflowTool } from "./background-workflow-tool.ts";
 import { validateWorkflowRunId, WORKFLOW_RUNS_DIR } from "./journal.ts";
 import { resolveWorkflowRunOptions, type ResolvedWorkflowRunOptions } from "./options.ts";
@@ -181,7 +181,11 @@ export class WorkflowRunController {
       ctx.ui.notify(formatWorkflowRunDetails(record, (await this.history(ctx)).runs), "info");
       return;
     }
-    await showWorkflowInspector(ctx.ui, () => record.progress, { text: retainedWorkflowRunOutcome(record), state: record.state });
+    await showWorkflowInspector(ctx.ui, () => record.progress, {
+      text: retainedWorkflowRunOutcome(record),
+      state: record.state,
+      chainedFrom: record.chainedFrom,
+    });
   }
 
   private async perform(
@@ -224,17 +228,19 @@ export class WorkflowRunController {
         return;
       }
       this.usageLimitScheduler.cancel(runId);
-      const message = await this.relaunch(ctx, record, action);
+      const message = await this.relaunch(ctx, record, action, false);
       ctx.ui.notify(message, "info");
     } catch (error) {
       ctx.ui.notify(`Workflow ${action} failed: ${unknownErrorMessage(error)}`, "error");
     }
   }
 
+  /** `automatic`: a scheduled provider-limit resume, which continues the original request; else the user's own relaunch. */
   private async relaunch(
     ctx: ExtensionContext,
     record: WorkflowRunRecord,
     action: "resume" | "restart",
+    automatic: boolean,
   ): Promise<string> {
     const unavailable = backgroundUnavailableResult(ctx.mode);
     if (unavailable) throw new Error(unavailable.content[0].text);
@@ -261,13 +267,24 @@ export class WorkflowRunController {
       budget: record.options.budget ?? undefined,
       resumeFromRunId: action === "resume" ? record.runId : undefined,
     });
+    const origin = record.background?.origin;
+    // An automatic resume continues the original request, so its wake continues the original's Dynamax request
+    // with what the original left of the turn's pool, as of that request. A relaunch the user starts is their own
+    // request: it continues none.
+    const continues = automatic && origin?.dynamaxContinuation === true;
     const result = await startBackgroundWorkflowTool({
       coordinator: this.background,
       ctx,
       name: workflow.meta.name,
       options,
-      // A relaunch continues the original run, so it delivers the way that run would have.
-      wakeOnComplete: record.background?.origin.wakeOnComplete === true,
+      // A relaunch continues the original run, so it delivers the way that run would have: in its wake group.
+      wakeOnComplete: origin?.wakeOnComplete === true,
+      requestedAt: automatic ? origin?.requestedAt : undefined,
+      delivery: {
+        wakeGroup: origin?.wakeGroup,
+        dynamaxContinuation: continues,
+        turnBudgetRemaining: continues ? remainingTurnBudget([record]) : undefined,
+      },
       execute: (backgroundCtx, backgroundOptions, remember) =>
         this.dependencies.execute(backgroundCtx, workflow.meta.name, workflow, backgroundOptions, remember),
     });
@@ -317,8 +334,28 @@ export class WorkflowRunController {
     ) {
       return;
     }
-    const message = await this.relaunch(ctx, record, "resume");
+    let message: string;
+    try {
+      message = await this.relaunch(ctx, record, "resume", true);
+    } catch (error) {
+      await this.abandonAutoResume(ctx, runId, attempt).catch((abandonError: unknown) => {
+        this.log(`[workflow:${runId}] could not retire the automatic resume that failed to start: ${unknownErrorMessage(abandonError)}`);
+      });
+      throw error;
+    }
     ctx.ui.notify(message, "info");
+  }
+
+  /**
+   * An automatic resume that could not start is spent, like one that started and failed: the paused record stops
+   * promising it, so it offers the manual resume call instead, and a wake group stops waiting on the run.
+   */
+  private async abandonAutoResume(ctx: ExtensionContext, runId: string, attempt: number): Promise<void> {
+    const store = this.storeForCwd(ctx.cwd);
+    const record = await store.load(runId);
+    if (record?.state !== "paused" || record.pause?.autoResume !== true || record.pause.attempt !== attempt) return;
+    await store.save({ ...record, updatedAt: Date.now(), pause: { ...record.pause, autoResume: false } });
+    await this.background.durableRunSettled(ctx, runId);
   }
 
   private async loadRecord(cwd: string, runId: string): Promise<WorkflowRunRecord | undefined> {

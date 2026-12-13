@@ -34,6 +34,8 @@ export interface WorkflowAgentUsage {
   readonly phase?: string;
   readonly provider?: string;
   readonly model?: string;
+  /** No `model`, `profile` or phase profile routed the agent, so it ran on the host model. */
+  readonly hostFallback?: boolean;
   readonly assistantMessages: number;
   readonly usage: WorkflowUsageTotals;
 }
@@ -44,8 +46,16 @@ export interface WorkflowUsageSnapshot {
   readonly assistantMessages: number;
 }
 
+export interface WorkflowAgentSessionUsage {
+  readonly label: string;
+  readonly phase?: string;
+  readonly messages: readonly unknown[];
+  /** The agent had no `model`, `profile` or phase profile, so it ran on the host model. */
+  readonly hostFallback?: boolean;
+}
+
 export interface WorkflowUsageSink {
-  recordAgentSession(input: { label: string; phase?: string; messages: readonly unknown[] }): void;
+  recordAgentSession(input: WorkflowAgentSessionUsage): void;
   snapshot(): WorkflowUsageSnapshot;
 }
 
@@ -77,7 +87,7 @@ export class WorkflowUsageRecorder implements WorkflowUsageSink {
 
   constructor(private readonly onSnapshot?: (snapshot: WorkflowUsageSnapshot) => void) {}
 
-  recordAgentSession(input: { label: string; phase?: string; messages: readonly unknown[] }): void {
+  recordAgentSession(input: WorkflowAgentSessionUsage): void {
     const assistantMessages = input.messages.flatMap((message) => {
       const parsed = parseAssistantUsageMessage(message);
       return parsed ? [parsed] : [];
@@ -96,6 +106,7 @@ export class WorkflowUsageRecorder implements WorkflowUsageSink {
       phase: input.phase,
       provider: latestMetadata?.provider,
       model: latestMetadata?.model,
+      ...(input.hostFallback === true ? { hostFallback: true } : {}),
       assistantMessages: assistantMessages.length,
       usage,
     });
@@ -140,12 +151,37 @@ export function workflowUsageForPi(snapshot: unknown): Usage | undefined {
   return { input, output, cacheRead, cacheWrite, totalTokens, cost: { ...cost } };
 }
 
-export function formatWorkflowUsageLine(snapshot: unknown): string | undefined {
+export interface WorkflowUsageLineOptions {
+  /** Add the model mix the host model reads: each model's agent count, and the agents that fell back to the host model. */
+  readonly models?: boolean;
+}
+
+export function formatWorkflowUsageLine(snapshot: unknown, options: WorkflowUsageLineOptions = {}): string | undefined {
   if (!hasWorkflowUsage(snapshot)) return undefined;
   const parts = formatWorkflowUsageComponents(snapshot.totals);
   parts.push(`cost $${snapshot.totals.cost.total.toFixed(3)}`);
   parts.push(`agents ${snapshot.agents.length}`);
+  if (options.models === true) parts.push(...formatModelMix(snapshot.agents));
   return `Usage: ${parts.join(" · ")}`;
+}
+
+/**
+ * `models anthropic/claude-sonnet-4-5 ×5, openai/gpt-5-mini ×2`, most-used first, then how many agents fell back
+ * to the host model because nothing routed them: the cost a missing `profile` hides.
+ */
+function formatModelMix(agents: readonly WorkflowAgentUsage[]): string[] {
+  const counts = new Map<string, number>();
+  for (const agent of agents) {
+    const model = agent.provider !== undefined && agent.model !== undefined ? `${agent.provider}/${agent.model}` : (agent.model ?? agent.provider);
+    if (model !== undefined) counts.set(model, (counts.get(model) ?? 0) + 1);
+  }
+  const parts: string[] = [];
+  // A stable sort keeps first-seen order between models with the same count.
+  const mix = [...counts].sort(([, left], [, right]) => right - left);
+  if (mix.length > 0) parts.push(`models ${mix.map(([model, count]) => `${model} ×${count}`).join(", ")}`);
+  const fallbacks = agents.filter((agent) => agent.hostFallback === true).length;
+  if (fallbacks > 0) parts.push(`${fallbacks} fell back to the host model (no model or profile)`);
+  return parts;
 }
 
 function formatWorkflowUsageComponents(totals: WorkflowUsageTotals): string[] {
@@ -182,6 +218,7 @@ function isWorkflowAgentUsage(value: unknown): value is WorkflowAgentUsage {
   if (value.phase !== undefined && typeof value.phase !== "string") return false;
   if (value.provider !== undefined && typeof value.provider !== "string") return false;
   if (value.model !== undefined && typeof value.model !== "string") return false;
+  if (value.hostFallback !== undefined && typeof value.hostFallback !== "boolean") return false;
   if (!isFiniteNumber(value.assistantMessages)) return false;
   return isWorkflowUsageTotals(value.usage);
 }

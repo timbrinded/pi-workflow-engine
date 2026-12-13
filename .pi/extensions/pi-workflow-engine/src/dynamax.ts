@@ -20,6 +20,19 @@ export interface DynamaxState {
   sticky: boolean;
   oneShotPending: boolean;
   turnActive: boolean;
+  /**
+   * Waking deliveries of background runs started under Dynamax, oldest first. pi starts one turn per delivery, in
+   * the order they were sent, and each such turn continues its run's request with the pool that run left.
+   */
+  continuations: DynamaxPendingContinuation[];
+  /** When the user last switched Dynamax off: a run requested before then continues nothing when it wakes the agent. */
+  switchedOffAt?: number;
+}
+
+/** A woken turn still to start that continues a Dynamax request. */
+export interface DynamaxPendingContinuation {
+  /** What the request's turn pool has left for the woken turn; absent when the request set no pool. */
+  readonly budgetRemaining?: number;
 }
 
 /** The output-token pool a `+500k`-style directive in the user's prompt sets for that turn's workflow runs. */
@@ -50,8 +63,14 @@ export interface DynamaxHandle {
   markOneShot(ctx: ExtensionContext): void;
   /** The current turn's output-token pool, when the user's prompt set one. */
   turnBudget(ctx: ExtensionContext): DynamaxTurnBudget | undefined;
-  /** Whether Dynamax covers this session now: sticky, a pending one-shot, or a one-shot turn in progress. */
+  /** Whether Dynamax covers this session now: sticky, a pending one-shot or continuation, or such a turn in progress. */
   isActive(ctx: ExtensionContext): boolean;
+  /**
+   * Opt in the turn a background run's waking delivery starts, which continues the Dynamax request the run
+   * started under (made at `requestedAt`), and give that turn the pool the request has left. A request the user
+   * switched Dynamax off after continues nothing.
+   */
+  armContinuation(ctx: ExtensionContext, continuation: { readonly budgetRemaining?: number; readonly requestedAt: number }): void;
 }
 
 export const DYNAMAX_TOKEN_PATTERN = /(^|[^A-Za-z0-9_])dynamax([^A-Za-z0-9_]|$)/i;
@@ -98,10 +117,17 @@ export const DYNAMAX_STICKY_REMINDER =
   "Dynamax is on for this session. Orchestrate every substantive task with the workflow tool by default: " +
   "scout inline first to find the work list, then run one single-phase workflow per phase (understand, design, implement, review) " +
   "and read each result before choosing the next. Lean toward adversarial verification of findings. " +
+  "You may run an independent long-running phase with background: true; its completion wakes you, " +
+  "and runs that share a wakeGroup wake you once, when the last of them settles. " +
   "Work without a workflow only for conversational turns and trivial or already-verified edits.";
 
+/** The turn a background run's completion starts, when the run began under a one-request opt-in. */
+export const DYNAMAX_CONTINUATION_REMINDER =
+  "This turn continues the dynamax request whose background workflow just finished, so the workflow tool is still permitted: " +
+  "keep orchestrating that request with it, within what is left of any output-token budget the user set.";
+
 export function createDynamaxState(): DynamaxState {
-  return { sticky: false, oneShotPending: false, turnActive: false };
+  return { sticky: false, oneShotPending: false, turnActive: false, continuations: [] };
 }
 
 export function createDynamaxRuntime(): DynamaxRuntime {
@@ -169,20 +195,23 @@ export function enableDynamaxSticky(state: DynamaxState): void {
   state.sticky = true;
 }
 
-export function clearDynamax(state: DynamaxState): void {
+/** The user switched Dynamax off at `at`, so a background run requested before then no longer continues its request. */
+export function clearDynamax(state: DynamaxState, at = Date.now()): void {
   state.sticky = false;
   state.oneShotPending = false;
   state.turnActive = false;
+  state.continuations = [];
+  state.switchedOffAt = at;
 }
 
 export function isDynamaxActive(state: DynamaxState): boolean {
-  return state.sticky || state.oneShotPending || state.turnActive;
+  return state.sticky || state.oneShotPending || state.turnActive || state.continuations.length > 0;
 }
 
 export function describeDynamaxState(state: DynamaxState): string {
   const sticky = state.sticky ? "on" : "off";
   const oneShot = state.oneShotPending ? "pending" : "clear";
-  const turn = state.turnActive ? "; active for current turn" : "";
+  const turn = state.turnActive ? "; active for current turn" : state.continuations.length > 0 ? "; continuing after a background run" : "";
   return `sticky ${sticky}; one-shot ${oneShot}${turn}`;
 }
 
@@ -192,7 +221,9 @@ export function describeDynamaxState(state: DynamaxState): string {
  * status (`◆ repo-scan · Scan 2/3 · 4s`), so this one only states the mode.
  */
 export function dynamaxStatusText(state: DynamaxState, theme: Theme): string {
-  const mode = state.sticky ? undefined : state.oneShotPending ? "next prompt" : state.turnActive ? "this turn" : undefined;
+  const mode = state.sticky
+    ? undefined
+    : state.oneShotPending ? "next prompt" : state.turnActive || state.continuations.length > 0 ? "this turn" : undefined;
   const label = `${theme.fg("accent", GLYPH.workflow)} ${theme.fg("accent", "dynamax")}`;
   return mode ? `${label}${dot(theme)}${theme.fg("muted", mode)}` : label;
 }
@@ -203,19 +234,35 @@ export function dynamaxStatusText(state: DynamaxState, theme: Theme): string {
  *
  * Sticky mode covers every run, including one a custom message started (`sendMessage` with
  * `triggerTurn`, such as a background completion). Only a user prompt consumes the one-shot: the
- * opt-in belongs to the request the user typed it in.
+ * opt-in belongs to the request the user typed it in. `continuing` covers the run a waking delivery
+ * started, which took up a continuation ({@link takeDynamaxContinuation}).
  */
 export function applyDynamaxPromptSection(
   sections: Record<string, string>,
   state: DynamaxState,
   messageType: BeforeAgentStartEvent["messageType"] = "user",
+  continuing = false,
 ): boolean {
   const oneShot = messageType === "user" && state.oneShotPending;
-  if (!state.sticky && !oneShot) return false;
+  if (!state.sticky && !oneShot && !continuing) return false;
   if (oneShot) state.oneShotPending = false;
   state.turnActive = true;
-  sections[DYNAMAX_SECTION] = state.sticky ? DYNAMAX_STICKY_REMINDER : DYNAMAX_REMINDER;
+  // Each text is constant, so the section stays cache-stable for as long as it applies.
+  sections[DYNAMAX_SECTION] = state.sticky ? DYNAMAX_STICKY_REMINDER : oneShot ? DYNAMAX_REMINDER : DYNAMAX_CONTINUATION_REMINDER;
   return true;
+}
+
+/**
+ * The continuation a run takes up. A run a custom message starts takes the oldest pending one: pi starts one
+ * run per waking delivery, in the order they were sent. A user prompt starts a new request, so it drops them all.
+ */
+export function takeDynamaxContinuation(
+  state: DynamaxState,
+  messageType: BeforeAgentStartEvent["messageType"],
+): DynamaxPendingContinuation | undefined {
+  if (messageType === "custom") return state.continuations.shift();
+  state.continuations = [];
+  return undefined;
 }
 
 export function registerDynamax(pi: ExtensionAPI, shortcuts: DynamaxShortcuts, options: DynamaxRegistrationOptions): DynamaxHandle {
@@ -226,6 +273,13 @@ export function registerDynamax(pi: ExtensionAPI, shortcuts: DynamaxShortcuts, o
   const markOneShot = (ctx: ExtensionContext): void => {
     const runtime = getDynamaxRuntime(runtimes, ctx);
     markDynamaxOneShot(runtime.state);
+    updateDynamaxSurfaces(ctx, runtime);
+  };
+  const armContinuation: DynamaxHandle["armContinuation"] = (ctx, { budgetRemaining, requestedAt }) => {
+    const runtime = getDynamaxRuntime(runtimes, ctx);
+    const switchedOffAt = runtime.state.switchedOffAt;
+    if (switchedOffAt !== undefined && requestedAt <= switchedOffAt) return;
+    runtime.state.continuations.push(budgetRemaining === undefined ? {} : { budgetRemaining });
     updateDynamaxSurfaces(ctx, runtime);
   };
   const installEditor = (ctx: ExtensionContext): void => {
@@ -316,7 +370,12 @@ export function registerDynamax(pi: ExtensionAPI, shortcuts: DynamaxShortcuts, o
     // subagent prompt must neither permit that tool nor consume the one-shot.
     if (!options.selectedTools.includes(WORKFLOW_TOOL_NAME)) return undefined;
     const runtime = getDynamaxRuntime(runtimes, ctx);
-    if (!applyDynamaxPromptSection(options.sections, runtime.state, event.messageType)) return undefined;
+    const continuation = takeDynamaxContinuation(runtime.state, event.messageType);
+    if (!applyDynamaxPromptSection(options.sections, runtime.state, event.messageType, continuation !== undefined)) return undefined;
+    // A woken turn's own runs draw from the pool its run left; agent_settled clears it as for any turn.
+    if (continuation !== undefined) {
+      runtime.turnBudget = continuation.budgetRemaining === undefined ? undefined : createDynamaxTurnBudget(continuation.budgetRemaining);
+    }
     updateDynamaxSurfaces(ctx, runtime);
     return appendSectionToForcedPrompt(options, DYNAMAX_SECTION);
   });
@@ -370,6 +429,7 @@ export function registerDynamax(pi: ExtensionAPI, shortcuts: DynamaxShortcuts, o
     markOneShot,
     turnBudget: (ctx) => getDynamaxRuntime(runtimes, ctx).turnBudget,
     isActive: (ctx) => isDynamaxActive(getDynamaxRuntime(runtimes, ctx).state),
+    armContinuation,
   };
 }
 

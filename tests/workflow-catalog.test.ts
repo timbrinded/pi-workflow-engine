@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "bun:test";
-import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { formatWorkflowCatalog, WORKFLOWS_SECTION, WorkflowCatalogPrompt } from "../.pi/extensions/pi-workflow-engine/src/workflow-catalog.ts";
 import { BUILTIN_WORKFLOW_DEFINITIONS } from "../.pi/extensions/pi-workflow-engine/src/workflows.ts";
 import type { WorkflowMeta } from "../.pi/extensions/pi-workflow-engine/src/types.ts";
@@ -90,6 +90,22 @@ test("the size guideline closes the catalog, falls back to the default, and is l
   assert.match(logs.at(-1) ?? "", /using medium: bad settings/);
 });
 
+test("the capacity line sits between the workflows and the size guideline, and a failure leaves only it out", async () => {
+  const logs: string[] = [];
+  const workflows: WorkflowMeta[] = [{ name: "one", description: "First." }];
+  const render = (capacity: () => Promise<string | undefined>) =>
+    new WorkflowCatalogPrompt({ discover: async () => workflows, size: () => "small", capacity, log: (message) => logs.push(message) })
+      .section(sessionContext("catalog-capacity"));
+
+  assert.match((await render(async () => "Workflow capacity: probe.")) ?? "", /^Registered[^\n]*\n- one: First\.\n\nWorkflow capacity: probe\.\n\nWorkflow size guideline: small/);
+  const failed = (await render(async () => {
+    throw new Error("registry offline");
+  })) ?? "";
+  assert.doesNotMatch(failed, /Workflow capacity/);
+  assert.match(failed, /- one: First\.\n\nWorkflow size guideline: small/);
+  assert.match(logs.at(-1) ?? "", /workflow capacity unavailable: registry offline/);
+});
+
 test("runs that can call the workflow tool get the same catalog section every turn", async () => {
   const extension = captureWorkflowExtension();
   const ctx = sessionContext("catalog-extension");
@@ -100,6 +116,8 @@ test("runs that can call the workflow tool get the same catalog section every tu
     assert.ok(catalog.includes(`- ${module.meta.name}: ${module.meta.description} ${module.meta.whenToUse}`));
   }
   assert.equal(first.forceSystemPrompt, undefined, "a section patch keeps pi's cached prompt head");
+
+  assert.match(catalog, /\n\nWorkflow capacity: per run, at most \d+ agents in all \(maxAgents\)[^\n]*pi's default tools, edit and write included, in the shared checkout\./);
 
   const second = await extension.beforeAgentStart({ selectedTools: ["read", "workflow"], sections: {} }, ctx);
   assert.equal(second.sections[WORKFLOWS_SECTION], catalog);
@@ -136,4 +154,31 @@ test("the catalog is appended to a prompt an earlier extension forced", async ()
   );
 
   assert.match(forced.forceSystemPrompt ?? "", new RegExp(`^Forced\\.\\n\\n<${WORKFLOWS_SECTION}>\\nRegistered workflows[\\s\\S]*</${WORKFLOWS_SECTION}>$`));
+});
+
+test("changing a model profile rebuilds the session's catalog, so its capacity line names the new route", async () => {
+  const cwd = mkdtempSync(join(tmpdir(), "pi-workflow-catalog-models-"));
+  try {
+    const extension = captureWorkflowExtension();
+    const notifications: string[] = [];
+    const ctx = {
+      ...sessionContext("catalog-models", cwd),
+      model: undefined,
+      modelRegistry: { find: (provider: string, id: string) => ({ provider, id }) },
+      ui: { notify: (message: string) => notifications.push(message) },
+    } as unknown as ExtensionCommandContext;
+    const section = async () => (await extension.beforeAgentStart({ selectedTools: ["workflow"], sections: {} }, ctx)).sections[WORKFLOWS_SECTION] ?? "";
+
+    assert.match(await section(), /big = host model \(high effort\)/);
+    await extension.commands.get("workflow:models")?.handler("set big openai/gpt-5.5 xhigh --project", ctx);
+    assert.match(notifications.at(-1) ?? "", /big updated in project config/);
+    assert.match(await section(), /big = openai\/gpt-5\.5 \(xhigh effort\)/);
+
+    // Showing the routes changes nothing, so the cached text stays even when the file changed under it.
+    writeFileSync(join(cwd, ".pi", "workflow-models.json"), JSON.stringify({ profiles: { big: { model: "openai/gpt-6" } } }));
+    await extension.commands.get("workflow:models")?.handler("status", ctx);
+    assert.match(await section(), /big = openai\/gpt-5\.5 \(xhigh effort\)/);
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
 });

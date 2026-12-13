@@ -206,7 +206,7 @@ test("only warning kinds that occurred appear in the snapshot", () => {
   assert.deepEqual(diagnostics.snapshot().warnings, { schema_reprompt: 2, journal_write_failed: 1 });
 });
 
-test("timing reports wall time, summed agent time, the slowest agents, peak concurrency and queue wait p95", () => {
+test("timing reports wall time, summed agent time, the slowest agents, peak concurrency, queue wait p95 and its total", () => {
   let now = 1_000;
   const waits = Array.from({ length: 20 }, (_, index) => index * 10);
   const diagnostics = new RunDiagnostics({
@@ -225,6 +225,7 @@ test("timing reports wall time, summed agent time, the slowest agents, peak conc
     peakConcurrency: 6,
     concurrencyCap: 8,
     queueWaitP95Ms: 180,
+    queueWaitMs: 1_900,
     slowestAgents: [
       { label: "synth", durationMs: 900 },
       { label: "verify", durationMs: 500 },

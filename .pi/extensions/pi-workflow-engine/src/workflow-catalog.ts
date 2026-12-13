@@ -7,11 +7,17 @@ import { DEFAULT_WORKFLOW_SIZE_GUIDELINE, workflowSizeGuidelineLine, type Workfl
 /** System prompt section pi wraps as `<workflows>`: the registered workflows the host may run by name. */
 export const WORKFLOWS_SECTION = "workflows";
 
+/** The lines after the workflow list: what a run can do, then how large to make one. */
+export interface WorkflowCatalogGuidance {
+  readonly capacity?: string;
+  readonly size?: string;
+}
+
 /**
- * One line per workflow, sorted by name, then the size guideline, so the section text depends only on
- * what is registered and configured.
+ * One line per workflow, sorted by name, then the capacity line and the size guideline, so the section text
+ * depends only on what is registered and configured.
  */
-export function formatWorkflowCatalog(workflows: Iterable<WorkflowMeta>, sizeLine?: string): string | undefined {
+export function formatWorkflowCatalog(workflows: Iterable<WorkflowMeta>, guidance: WorkflowCatalogGuidance = {}): string | undefined {
   const lines = [...workflows]
     // Code-unit order rather than localeCompare, whose result depends on the host locale.
     .sort((left, right) => (left.name < right.name ? -1 : left.name > right.name ? 1 : 0))
@@ -24,20 +30,23 @@ export function formatWorkflowCatalog(workflows: Iterable<WorkflowMeta>, sizeLin
   if (lines.length > 0) {
     blocks.push(["Registered workflows the workflow tool runs by `name`, passing the target or instructions as `args` (only once the user opted into workflow orchestration):", ...lines].join("\n"));
   }
-  if (sizeLine) blocks.push(sizeLine);
+  if (guidance.capacity) blocks.push(guidance.capacity);
+  if (guidance.size) blocks.push(guidance.size);
   return blocks.length > 0 ? blocks.join("\n\n") : undefined;
 }
 
 export interface WorkflowCatalogSources {
   readonly discover: (ctx: ExtensionContext) => Promise<Iterable<WorkflowMeta>>;
   readonly size: (ctx: ExtensionContext) => WorkflowSizeGuideline;
+  /** The `Workflow capacity:` line; it is cached with the rest, so it may hold only facts stable for a session. */
+  readonly capacity?: (ctx: ExtensionContext) => Promise<string | undefined>;
   readonly log?: (message: string) => void;
 }
 
 /**
  * The catalog section for each session, built once from discovery and settings and then reused, so every
- * run in the session sends identical text and keeps the provider's prompt cache. A new session start or a
- * size change rebuilds it.
+ * run in the session sends identical text and keeps the provider's prompt cache. A new session start, a
+ * size change or a model profile change rebuilds it.
  */
 export class WorkflowCatalogPrompt {
   private readonly sessions = new Map<string, Promise<string | undefined>>();
@@ -60,7 +69,7 @@ export class WorkflowCatalogPrompt {
     this.sessions.delete(sessionKey(ctx));
   }
 
-  // The catalog only advertises workflows and a guideline; neither failure may block the prompt.
+  // The catalog only advertises workflows, capacity and a guideline; no failure may block the prompt.
   private async build(ctx: ExtensionContext): Promise<string | undefined> {
     let size = DEFAULT_WORKFLOW_SIZE_GUIDELINE;
     try {
@@ -74,6 +83,12 @@ export class WorkflowCatalogPrompt {
     } catch (error) {
       this.log(`[workflow] workflow catalog unavailable: ${unknownErrorMessage(error)}`);
     }
-    return formatWorkflowCatalog(workflows, workflowSizeGuidelineLine(size));
+    let capacity: string | undefined;
+    try {
+      capacity = await this.sources.capacity?.(ctx);
+    } catch (error) {
+      this.log(`[workflow] workflow capacity unavailable: ${unknownErrorMessage(error)}`);
+    }
+    return formatWorkflowCatalog(workflows, { capacity, size: workflowSizeGuidelineLine(size) });
   }
 }

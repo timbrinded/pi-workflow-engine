@@ -85,8 +85,17 @@ export function availableWorkflowRunActions(
   return actions;
 }
 
+/**
+ * A relaunch passes no input: neither args, which no record keeps, nor the results of the runs it chained from,
+ * which a relaunch would have to take on the record's word. Such a run resumes through the workflow tool.
+ */
 export function canRelaunchWorkflowRun(record: WorkflowRunRecord): boolean {
-  return hasRelaunchableWorkflowSource(record) && record.options.argumentsPresent === false;
+  return hasRelaunchableWorkflowSource(record) && record.options.argumentsPresent === false && !isChainedWorkflowRun(record);
+}
+
+/** A run that read earlier runs' results through `inputFromRun`. */
+export function isChainedWorkflowRun(record: WorkflowRunRecord): boolean {
+  return (record.chainedFrom?.length ?? 0) > 0;
 }
 
 /**
@@ -155,6 +164,7 @@ export function formatWorkflowRunDetails(
   ];
   const resumedAs = runs.resumedAs.get(record.runId);
   if (resumedAs) lines.push(`Resumed as: ${resumedAs}`);
+  if (isChainedWorkflowRun(record)) lines.push(`Chained from: ${record.chainedFrom?.join(", ")}`);
   if (usage) lines.push(usage);
   if (record.options.resumeEditedWorkflow) lines.push("Edited-workflow resume: enabled");
   const cachedAgents = record.progress.counters.find((counter) => counter.key === "resume.cached")?.value ?? 0;

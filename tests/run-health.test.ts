@@ -48,6 +48,29 @@ test("a clean run reads as one Health line, with its timing when the run reporte
   assert.deepEqual(formatRunHealth(snapshot({}), undefined, { audience: "transcript" }), ["Health: no agents ran"]);
 });
 
+test("the Time line says a cap below the default throttled the run once agents spent over a quarter of their time waiting", () => {
+  const clean = snapshot({ Find: [row("a")] });
+  const time = (timing: Partial<typeof TIMING> & { readonly queueWaitMs?: number }) =>
+    formatRunHealth(clean, { counts: {}, warnings: {}, timing: { ...TIMING, ...timing } }, { audience: "record" })[1] ?? "";
+
+  // 1 is below every machine's default, which is at least 2.
+  assert.match(time({ concurrencyCap: 1, peakConcurrency: 1, agentMs: 600_000, queueWaitMs: 400_000 }), / · concurrency 1 throttled this run \(40% of agent time waiting for a slot\)$/);
+  assert.doesNotMatch(time({ concurrencyCap: 1, peakConcurrency: 1, agentMs: 600_000, queueWaitMs: 100_000 }), /throttled/, "a short wait is not throttling");
+  assert.doesNotMatch(time({ concurrencyCap: 64, peakConcurrency: 64, agentMs: 600_000, queueWaitMs: 900_000 }), /throttled/, "a cap above the default throttled nothing the host lowered");
+  assert.doesNotMatch(time({ concurrencyCap: 1, peakConcurrency: 1 }), /throttled/, "a record without the summed wait cannot tell");
+
+  // The user's own PI_WORKFLOW_CONCURRENCY is the default a call's override is measured against, not a throttle.
+  const saved = process.env.PI_WORKFLOW_CONCURRENCY;
+  process.env.PI_WORKFLOW_CONCURRENCY = "2";
+  try {
+    assert.doesNotMatch(time({ concurrencyCap: 2, peakConcurrency: 2, agentMs: 600_000, queueWaitMs: 400_000 }), /throttled/);
+    assert.match(time({ concurrencyCap: 1, peakConcurrency: 1, agentMs: 600_000, queueWaitMs: 400_000 }), /concurrency 1 throttled this run/);
+  } finally {
+    if (saved === undefined) delete process.env.PI_WORKFLOW_CONCURRENCY;
+    else process.env.PI_WORKFLOW_CONCURRENCY = saved;
+  }
+});
+
 test("a degraded run names every non-zero outcome, its failures, warnings and recent log lines", () => {
   const degraded = snapshot(
     {
@@ -152,6 +175,23 @@ test("failure lines stop at five, and a failed run shows its log even with every
     "Recent log (last 1):",
     "  run id: x",
   ]);
+});
+
+test("a live run's Health block reads queued and running agents as in progress and leaves the log to its digest", () => {
+  const live = snapshot(
+    { Find: [row("a"), row("b", { status: "running" }), row("c", { status: "queued" }), row("d", { status: "failed", errorCode: "WORKFLOW_PROVIDER_ERROR", error: "503" })] },
+    ["run id: live"],
+  );
+  assert.deepEqual(formatRunHealth(live, undefined, { audience: "transcript", live: true }), [
+    "Health: 1/4 agents ok · 1 failed (WORKFLOW_PROVIDER_ERROR ×1) · 2 in progress",
+    "- d [Find] WORKFLOW_PROVIDER_ERROR: 503",
+  ]);
+  assert.deepEqual(formatRunHealth(snapshot({}), undefined, { audience: "transcript", live: true }), ["Health: no agents yet"]);
+  // A settled run's leftover rows are still unfinished work, with its log.
+  assert.deepEqual(formatRunHealth(live, undefined, { audience: "transcript" }).slice(0, 1), [
+    "Health: 1/4 agents ok · 1 failed (WORKFLOW_PROVIDER_ERROR ×1) · 2 unfinished",
+  ]);
+  assert.match(formatRunHealth(live, undefined, { audience: "transcript" }).join("\n"), /Recent log \(last 1\):\n {2}run id: live/);
 });
 
 test("refused rows count apart from failures, and limit refusals are named", () => {

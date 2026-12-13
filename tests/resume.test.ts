@@ -19,7 +19,14 @@ import {
   workflowJournalPath,
 } from "../.pi/extensions/pi-workflow-engine/src/journal.ts";
 import { workflowRunRecordPath } from "../.pi/extensions/pi-workflow-engine/src/workflow-run-store.ts";
-import type { LoadedWorkflow, WorkflowModule, WorkflowProgressEvent, WorkflowRef, WorkflowRunMetadata } from "../.pi/extensions/pi-workflow-engine/src/types.ts";
+import type {
+  LoadedWorkflow,
+  WorkflowModule,
+  WorkflowProgressEvent,
+  WorkflowRef,
+  WorkflowRunInput,
+  WorkflowRunMetadata,
+} from "../.pi/extensions/pi-workflow-engine/src/types.ts";
 import { compileInlineWorkflow } from "../.pi/extensions/pi-workflow-engine/src/inline-workflow.ts";
 import { captureRepositoryResumeContext } from "../.pi/extensions/pi-workflow-engine/src/resume-context.ts";
 import { captureSourceTreeFingerprint } from "../.pi/extensions/pi-workflow-engine/src/tree-fingerprint.ts";
@@ -210,6 +217,7 @@ async function runWithJournal(input: {
   readonly resolveWorkflow?: (ref: WorkflowRef) => Promise<LoadedWorkflow>;
   readonly resumeEditedWorkflow?: boolean;
   readonly onProgress?: (progress: CaptureProgress) => void;
+  readonly fromRuns?: readonly WorkflowRunInput[];
 }): Promise<unknown> {
   const progress = createProgress();
   const journal = await createWorkflowJournal({
@@ -225,7 +233,7 @@ async function runWithJournal(input: {
     createSession: input.createSession,
   });
 
-  const result = await runWorkflowWithContext(rc, progress, input.mod, "", contextOpts(input.resolveWorkflow));
+  const result = await runWorkflowWithContext(rc, progress, input.mod, "", { ...contextOpts(input.resolveWorkflow), fromRuns: input.fromRuns });
   input.onProgress?.(progress);
   return result;
 }
@@ -271,6 +279,29 @@ test("resume with the same workflow replays all completed agent results from jou
   assert.deepEqual(resumedResult, ["live:first", "live:second"]);
   assert.deepEqual(livePrompts, []);
   assert.equal((await loadJournalEntries(workflowJournalPath(cwd, "second-run"))).length, 2);
+});
+
+test("a resume given the same earlier run results replays the calls built from them, and different values run live", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "pi-workflow-resume-from-runs-"));
+  const livePrompts: string[] = [];
+  const mod = workflowModule("chained", async (api) =>
+    api.agent(`Summarize ${JSON.stringify(api.fromRuns)}`, { resume: "read-only", resumeInputs: ["."] }));
+  const run = (writeRunId: string, fromRuns: readonly WorkflowRunInput[], resumeFrom?: string) =>
+    runWithJournal({ cwd, mod, resumeFrom, writeRunId, fromRuns, createSession: createLiveTextSession((prompt) => livePrompts.push(prompt)) });
+  try {
+    const phaseOne = [{ runId: "phase-1", value: { rows: [1, 2, 3] } }];
+    await run("first-run", phaseOne);
+    assert.deepEqual(livePrompts, ['Summarize {"phase-1":{"rows":[1,2,3]}}']);
+
+    livePrompts.length = 0;
+    await run("second-run", phaseOne, "first-run");
+    assert.deepEqual(livePrompts, [], "the same values give the same prompt, so the call replays");
+
+    await run("third-run", [{ runId: "phase-1", value: { rows: [4] } }], "first-run");
+    assert.deepEqual(livePrompts, ['Summarize {"phase-1":{"rows":[4]}}']);
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
 });
 
 test("workflows with explicitly unverifiable provenance never replay cached agents", async () => {

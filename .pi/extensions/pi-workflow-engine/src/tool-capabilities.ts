@@ -22,6 +22,26 @@ export function matchesAgentToolHint(tool: ToolInfo, hint: AgentToolHint): boole
   return hint === "search" ? isSearchLikeTool(tool) : isExternalSearchLikeTool(tool);
 }
 
+export const AGENT_TOOL_HINTS: readonly AgentToolHint[] = ["search", "external-search"];
+
+/** A tool a hint adds to an agent; a host MCP tool reaches agents only in synchronous `workflow` tool runs. */
+export interface ToolHintMatch {
+  readonly name: string;
+  readonly mcp: boolean;
+}
+
+/**
+ * The tools of `installed` each hint would add to an agent, as `validateOnly` reports them. Host MCP tools count
+ * only for `external-search`: a local `search` hint never bridges one, because a host tool runs in the host's
+ * working directory rather than the agent's.
+ */
+export function toolHintMatches(installed: readonly ToolInfo[]): Readonly<Record<AgentToolHint, readonly ToolHintMatch[]>> {
+  const matches = (hint: AgentToolHint) => installed
+    .filter((tool) => (hint === "external-search" || !isMcpToolName(tool.name)) && matchesAgentToolHint(tool, hint))
+    .map((tool) => ({ name: tool.name, mcp: isMcpToolName(tool.name) }));
+  return { search: matches("search"), "external-search": matches("external-search") };
+}
+
 function isExternalSearchLikeTool(tool: ToolInfo): boolean {
   if (isMutationLikeToolName(tool.name) || isPiLocalTool(tool)) return false;
   // MCP servers declare these hints: a tool that changes its environment or stays in a closed domain is not web research.

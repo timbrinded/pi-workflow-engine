@@ -10,7 +10,7 @@ import { createBudget } from "./budget.ts";
 import { runAgent, type AgentExecutionOptions, type RunContext } from "./agent-runner.ts";
 import { runClassifier } from "./classify.ts";
 import { ProgressTracker } from "./progress.ts";
-import { RunDiagnostics, scriptName } from "./run-diagnostics.ts";
+import { RUN_ID_LOG_PREFIX, RunDiagnostics, scriptName } from "./run-diagnostics.ts";
 import { workflowErrorLocation } from "./script-error-location.ts";
 import { createPerfRecorder, formatPerfSummary, type PerfSink } from "./perf.ts";
 import { createWorkflowUsageRecorder, type WorkflowUsageSink } from "./usage.ts";
@@ -18,7 +18,17 @@ import {
   resolveWorkflowRunOptions,
   type ResolvedWorkflowRunOptions,
 } from "./options.ts";
-import type { AgentOptions, IsolatedAgentResult, LoadedWorkflow, WorkflowApi, WorkflowMeta, WorkflowProgressEvent, WorkflowRef, WorkflowRunOptions } from "./types.ts";
+import type {
+  AgentOptions,
+  IsolatedAgentResult,
+  LoadedWorkflow,
+  WorkflowApi,
+  WorkflowMeta,
+  WorkflowProgressEvent,
+  WorkflowRef,
+  WorkflowRunInput,
+  WorkflowRunOptions,
+} from "./types.ts";
 import { showWorkflowInspector } from "./ui/workflow-inspector.ts";
 import { createWorkflowJournal, createWorkflowRunId, pruneWorkflowJournals, workflowJournalPath } from "./journal.ts";
 import { WorktreeRegistry } from "./worktree.ts";
@@ -68,6 +78,8 @@ export interface WorkflowContextOptions {
   progressPrefix?: string;
   /** Namespace applied to child structured progress keys/lanes/logs. */
   progressNamespace?: string;
+  /** Completed runs' results the top-level script reads as `api.fromRuns`; a sub-workflow gets none. */
+  fromRuns?: readonly WorkflowRunInput[];
 }
 
 type Outcome<T> =
@@ -118,6 +130,7 @@ export async function runResolvedWorkflow(
   const semaphore = new Semaphore(resolvedOptions.concurrency);
   const diagnostics = new RunDiagnostics({ semaphore });
   const script = await sealRunScript(ctx.cwd, runId, mod, diagnostics);
+  const chainedFrom = resolvedOptions.fromRuns?.map((run) => run.runId) ?? [];
   let persistenceFailureReported = false;
   const initialRecord = createWorkflowRunRecord({
     runId,
@@ -127,6 +140,7 @@ export async function runResolvedWorkflow(
     argumentsPresent: workflowInputPresent(input),
     scriptPersisted: script.path !== undefined,
     scriptSeal: script.seal,
+    chainedFrom,
   });
   const durableRun = new DurableWorkflowRun(
     runStore,
@@ -143,6 +157,7 @@ export async function runResolvedWorkflow(
     snapshot: () => progress.snapshot(),
     state: () => durableRun.state,
     skipAgent: (agentId: number) => progress.skipAgent(agentId),
+    diagnostics: () => diagnostics.snapshot(),
   };
   const worktrees = dependencies.worktrees ?? new WorktreeRegistry(ctx.cwd);
   const runAbortController = new AbortController();
@@ -151,7 +166,7 @@ export async function runResolvedWorkflow(
   const workflowOutcome = await captureOutcome(async () => {
     await notifyLifecycleObserver(progress, "progress source callback", () => resolvedOptions.onProgressSource?.(progressSource));
     if (resolvedOptions.inspect && ctx.hasUI && ctx.mode === "tui") {
-      void showWorkflowInspector(ctx.ui, progressSource.snapshot, () => ({ state: progressSource.state() }), progressSource)
+      void showWorkflowInspector(ctx.ui, progressSource.snapshot, () => ({ state: progressSource.state(), chainedFrom }), progressSource)
         .catch((error: unknown) => {
           try {
             progress.log(`inspector failed: ${unknownErrorMessage(error)}`);
@@ -171,9 +186,10 @@ export async function runResolvedWorkflow(
         journalPath,
         recordPath: workflowRunRecordPath(ctx.cwd, runId),
         ...(script.path === undefined ? {} : { scriptPath: script.path }),
+        ...(chainedFrom.length === 0 ? {} : { chainedFrom }),
       }),
     );
-    progress.log(resolvedOptions.resumeFromRunId ? `run id: ${runId} (resuming from ${resolvedOptions.resumeFromRunId})` : `run id: ${runId}`);
+    progress.log(resolvedOptions.resumeFromRunId ? `${RUN_ID_LOG_PREFIX}${runId} (resuming from ${resolvedOptions.resumeFromRunId})` : `${RUN_ID_LOG_PREFIX}${runId}`);
     const modelProfiles = dependencies.modelProfiles ?? resolveWorkflowModelProfiles({
       cwd: ctx.cwd,
       modelRegistry: ctx.modelRegistry,
@@ -211,6 +227,7 @@ export async function runResolvedWorkflow(
         resolveWorkflow: resolvedOptions.resolveWorkflow,
         depth: 0,
         progressPrefix: "",
+        fromRuns: resolvedOptions.fromRuns,
       }),
     );
   });
@@ -528,6 +545,8 @@ export async function runWorkflowWithContext(
     progress: scope.event,
     args,
     input,
+    // Keyed by run id; a sub-workflow is passed none.
+    fromRuns: Object.fromEntries((opts.fromRuns ?? []).map((run) => [run.runId, run.value])),
     cwd: rc.cwd,
     budget: rc.budget,
     agents: { max: rc.agentLimiter.maxAgents, remaining: () => rc.agentLimiter.remaining() },

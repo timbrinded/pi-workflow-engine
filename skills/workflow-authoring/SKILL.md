@@ -33,7 +33,7 @@ export default async function run(api) {
 - Exactly one `export default` follows the meta: an `async function` or `async (api) => { ... }` with a block body. Nothing may follow it but `;` and comments. Put helpers and constants inside the function body.
 - No `import` statements, no dynamic `import()`, no other exports.
 - `Type` (TypeBox) is an injected global: write `Type.Object(...)` directly. It is not a property of `api`. Using the injected `Type` keeps schemas on pi's bundled TypeBox, so validation works.
-- The return value becomes the tool result. Return a string or an object with a short `summary` first; the result the host model sees is truncated when it is very large, so return conclusions, not raw transcripts.
+- The return value becomes the tool result. Return a string or an object with a short `summary` first; the result the host model sees is truncated when it is very large, so return conclusions, not raw transcripts. A later workflow can still read the whole value (see [Chaining phases](#chaining-phases)).
 
 ## The api
 
@@ -49,6 +49,7 @@ export default async function run(api) {
 | `budget` | `{ total, spent(), remaining() }` in output tokens; `total` is `null` when the run has no budget. |
 | `agents` | `{ max, remaining() }`: the run's live-agent limit and the admissions left before `agent()` throws. It is a live reading, not a reservation: agents running alongside, and retries, take admissions too, and journal replays take none, so a resumed run reads more. |
 | `input` | The arguments verbatim: the `/workflow` command's string, or the JSON value the tool call or `workflow()` passed; `""` when none was given. |
+| `fromRuns` | The full results of the earlier runs the tool call named with `inputFromRun`, keyed by run ID and uncut; `{}` when it named none, and in a sub-workflow. |
 | `args`, `cwd`, `signal` | The arguments as text (a string as is, any other JSON value as JSON text, `""` when none), the host working directory, and the run's abort signal. |
 
 Agent options:
@@ -121,8 +122,10 @@ Host-written scripts in practice reached for `Promise.all` and never for `pipeli
 ## Plan the run
 
 - **Scout inline first, then orchestrate.** Use your own tools to find the work list (the files, failing tests, or findings) before writing the script, then fan out over that concrete list. Embed the list in the script or pass it as a JSON `args` value and read it from `api.input`.
-- **One single-phase workflow per turn.** For multi-phase work (understand, design, implement, review), run one workflow per phase and read each result before choosing the next, rather than one script that guesses every phase in advance.
+- **One single-phase workflow per turn.** For multi-phase work (understand, design, implement, review), run one workflow per phase and read each result before choosing the next, rather than one script that guesses every phase in advance. Hand each phase's result to the next with `inputFromRun` (below).
 - **Scale to the request and the size guideline.** A focused question needs a few agents, a broad sweep more. The `<workflows>` section's size guideline line (set by the user with `/workflow:size`) bounds each workflow unless the user asks for more. The run's `maxAgents` limit (default 64) is a separate hard backstop, not a target. Under a tight limit, size a fan-out from `api.agents.remaining()` and keep the agents later stages need, such as a final synthesize, rather than letting the fan-out spend them; the built-in review workflows batch verification this way.
+- **Read the capacity line.** The `<workflows>` section's `Workflow capacity:` line states a run's `maxAgents`, concurrency and per-agent timeout, each profile's route, whether `api.classify` and worktree isolation are available, and what an agent with no `tools` gets. Size and route the script against it. Leave `concurrency`, `parallelSubmissionLimit` and `perf` unset unless the user asks or a provider rate-limits: a lower cap only makes agents wait for a slot.
+- **Check a script before running it.** `validateOnly: true` with `script`, `scriptPath` or `name` starts no run, agent or record and spends no budget. It returns the meta and phases, the static `agent(` call-site count, lint errors and warnings with their lines, the capacity line, and the installed tools each `toolHints` category matches (MCP tools reach only synchronous runs). Use it for a large script, or before relying on `toolHints: ["external-search"]`.
 - **Use `classify()` as a cheap gate** between stages: dedupe, triage, or route items without a full agent. It rejects when no classifier model is configured, so call it inside `api.parallel` or a `try`/`catch` and fall back to an agent or to keeping the item. Results are not journaled, so a resumed run classifies again.
 
 ```js
@@ -131,6 +134,18 @@ const answers = await api.classify(
   { label: `triage:${finding.id}` },
 );
 const keep = answers.real?.type === "bool" ? answers.real.probability > 0.5 : true;
+```
+
+## Chaining phases
+
+Pass an earlier run's result to the next workflow with `inputFromRun: "<runId>"` (or a list of run IDs) instead of copying it into `args` or the script; a truncated result names the call to make. The script reads each run's full result, uncut, as `api.fromRuns[runId]`. Only a run whose result or delivery reached this conversation qualifies, and it must have completed with a retained result, so `wait` on a background run with `workflow_runs` first. A resume passes the same `inputFromRun` again (the `Next:` line names it), so the calls built from those values replay; another session cannot make that call, so there `workflow_runs` names none. After a context compaction, a hidden ledger message lists this session's run IDs with their state and outcome.
+
+```js
+const scan = api.fromRuns[Object.keys(api.fromRuns)[0]];
+const files = Array.isArray(scan?.files) ? scan.files.slice(0, 20) : [];
+const reviews = await api.parallel(files.map((file) => () =>
+  api.agent(`Review ${file} for the defects the scan reported.`, { profile: "medium", label: `review:${file}` })));
+return { summary: `Reviewed ${files.length} files from the scan.`, reviews };
 ```
 
 ## Budget
@@ -151,6 +166,7 @@ Give `isolation: "worktree"` only to agents that edit files. The agent runs in a
 ## Diagnose a run
 
 - Every result, failure and background delivery opens with a Health block; read it before the result, because a run that returned normally can still have lost coverage. Its first line names every non-zero outcome, for example `Health: 27/30 agents ok · 2 failed (WORKFLOW_AGENT_TIMEOUT ×2) · 1 refused (budget) · 3 script errors · 5 null slots`. Below it come up to five failed agents (`- verify:db [Verify] WORKFLOW_AGENT_TIMEOUT: <message>`), script errors with the line that threw, engine and authoring warnings (each authoring line names examples and the fix), a `Time:` line, and for a failed or degraded run its recent log.
+- The `Time:` line ends with `concurrency N throttled this run` when a cap below the default kept agents waiting for a slot over a quarter of their time; drop the `concurrency` override next time unless a provider needs it. The `Usage:` line names the model mix (`models openai/gpt-5-mini ×12, ...`) and how many agents fell back to the host model because no `model`, `profile` or phase profile routed them.
 - An agent's code is an engine code such as `WORKFLOW_AGENT_TIMEOUT`, `WORKFLOW_STRUCTURED_OUTPUT_NONCOMPLIANCE`, `WORKFLOW_BUDGET_EXCEEDED` or `WORKFLOW_PROVIDER_ERROR`; `script` for a bug in the script; `stopped` when the run stopped or paused under it; else `error`.
 - Errors name the script's own line: `... at script line 12: ...` when it does not compile (a syntax or lint error), and `at script line 41: <that line>` when it throws.
 - A failed or degraded run ends with the exact next call, for example `workflow { scriptPath: ".pi/.workflow-runs/<runId>.script.js", resumeFromRunId: "<runId>", args: <the same args> }`, and how many completed calls will replay. Do what the `Next:` line asks first (fix the script, raise `maxAgents`, ask for a larger budget, or wait for a usage limit's time). Pass the same `args` again: no run keeps them.
@@ -165,8 +181,10 @@ Give `isolation: "worktree"` only to agents that edit files. The agent runs in a
 
 ## Run modes
 
-- `background: true` only when the user wants the run to continue after this tool call; the tool returns a run ID and the result arrives later as a message that opens with the run's Health block and names its record and journal (and script, for an inline run). Under Dynamax that message carries the full result or error and starts a new turn, so you wake to read it and choose the next step; otherwise it arrives silently for the next turn with only the summary, and the record holds the rest. `autoResumeOnUsageLimit: true` only for such a background run when the user wants bounded automatic continuation after a provider usage window.
+- `background: true` only when the user wants the run to continue after this tool call, or under sticky Dynamax for an independent long-running phase; the tool returns a run ID and the result arrives later as a message that opens with the run's Health block and names its record and journal (and script, for an inline run). Under Dynamax that message carries the full result or error and starts a new turn, so you wake to read it and choose the next step; that turn continues the same Dynamax request, with the `+N` pool that run's start left minus its own output (a per-run remainder, not a cap across the request). Otherwise it arrives silently for the next turn with only the summary, and the record holds the rest. `autoResumeOnUsageLimit: true` only for such a background run when the user wants bounded automatic continuation after a provider usage window.
+- Give background runs whose results you need together the same `wakeGroup` label (letters, digits, `.`, `_`, `:`, `-`): each member's result arrives silently until the last one settles, whose message carries every member's result and Health block and wakes you once. A start receipt and a waking message end with `Still running in this session:` lines; before acting on one run's result, check whether the others matter, and `wait` on them with `workflow_runs` if they do.
 - Every call provides exactly one of `name`, `script`, or `scriptPath`.
+- Check runs with the `workflow_runs` tool, not their files: `list` (this session's active runs, the project's recent ones and whether each can resume), `status` (a live run's health so far, phase, running agents and recent log; a finished run's outcome and resume call), `wait` (until the run settles, or with `until: "phase"` until its phase changes, for at most `waitMs`, default 60000), and `stop` (a background run this session started, only when the user asks or the run is clearly mis-scoped; a synchronous run cannot be stopped).
 
 ## Save a reusable workflow
 

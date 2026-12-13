@@ -8,7 +8,7 @@ import { runWorkflow } from "../.pi/extensions/pi-workflow-engine/src/engine.ts"
 import { resolveWorkflowRunOptions } from "../.pi/extensions/pi-workflow-engine/src/options.ts";
 import type { WorkflowProgressSnapshot } from "../.pi/extensions/pi-workflow-engine/src/progress-types.ts";
 import type { LoadedWorkflow, WorkflowRunMetadata } from "../.pi/extensions/pi-workflow-engine/src/types.ts";
-import { emptyWorkflowUsageTotals, type WorkflowUsageSnapshot } from "../.pi/extensions/pi-workflow-engine/src/usage.ts";
+import { createWorkflowUsageRecorder, emptyWorkflowUsageTotals, type WorkflowUsageSnapshot } from "../.pi/extensions/pi-workflow-engine/src/usage.ts";
 import {
   captureWorkflowRunResult,
   createWorkflowRunRecord,
@@ -357,6 +357,31 @@ test("persisted run records exclude raw prompts transcripts logs details and cre
   }
 });
 
+test("a run record keeps which agents fell back to the host model, for the usage line's model mix", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "pi-workflow-run-fallback-"));
+  try {
+    const recorder = createWorkflowUsageRecorder();
+    const message = { role: "assistant", provider: "openai", model: "gpt-5.5", usage: { input: 1, output: 1, cost: { total: 0.01 } } };
+    recorder.recordAgentSession({ label: "unrouted", hostFallback: true, messages: [message] });
+    recorder.recordAgentSession({ label: "routed", messages: [message] });
+    const runId = "fallback-record";
+    const running = transitionWorkflowRun(queuedRecord(runId), { state: "running", progress: progress(runId), at: 2 });
+    const completed = transitionWorkflowRun(running, {
+      state: "completed",
+      progress: progress(runId, { doneAt: 3 }),
+      usage: recorder.snapshot(),
+      result: { summary: "done" },
+      at: 3,
+    });
+    const store = new ProjectWorkflowRunStore(cwd);
+    await store.save(completed);
+
+    assert.deepEqual((await store.load(runId))?.usage?.agents.map((agent) => [agent.label, agent.hostFallback]), [["unrouted", true], ["routed", undefined]]);
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
 test("a run record keeps its health counts, row error codes and script error sites, never script errors or messages", async () => {
   const cwd = await mkdtemp(join(tmpdir(), "pi-workflow-run-health-"));
   try {
@@ -375,6 +400,7 @@ test("a run record keeps its health counts, row error codes and script error sit
       peakConcurrency: 1,
       concurrencyCap: 4,
       queueWaitP95Ms: 0,
+      queueWaitMs: 3,
       slowestAgents: [{ label: "verify:db", durationMs: 5 }],
     };
     const running = transitionWorkflowRun(queuedRecord(runId), { state: "running", progress: progress(runId), at: 2 });

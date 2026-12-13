@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "bun:test";
@@ -13,6 +13,7 @@ import {
 } from "../.pi/extensions/pi-workflow-engine/index.ts";
 import { normalizeWorkflowToolRequest } from "../.pi/extensions/pi-workflow-engine/src/workflow-tool-request.ts";
 import { DEFAULT_REVIEW_RESULTS_SHORTCUT } from "../.pi/extensions/pi-workflow-engine/src/dynamax-shortcuts.ts";
+import { DYNAMAX_CONTINUATION_REMINDER, DYNAMAX_REMINDER } from "../.pi/extensions/pi-workflow-engine/src/dynamax.ts";
 import { isRecord } from "../.pi/extensions/pi-workflow-engine/src/guards.ts";
 import { compileInlineWorkflow, InlineWorkflowCompileError } from "../.pi/extensions/pi-workflow-engine/src/inline-workflow.ts";
 import { parallel, pipeline } from "../.pi/extensions/pi-workflow-engine/src/concurrency.ts";
@@ -22,6 +23,7 @@ import { WORKFLOW_DIAGNOSIS_GUIDANCE } from "../.pi/extensions/pi-workflow-engin
 import { MAX_WORKFLOW_SCRIPT_FILE_BYTES } from "../.pi/extensions/pi-workflow-engine/src/workflow-script-file.ts";
 import { WORKFLOW_INSPECTOR_OVERLAY_OPTIONS } from "../.pi/extensions/pi-workflow-engine/src/ui/workflow-inspector.ts";
 import { captureWorkflowExtension, captureWorkflowTool } from "./workflow-extension-fixtures.ts";
+import { createToolInfo } from "./agent-runner-fixtures.ts";
 import { createTestTheme } from "./fixtures/theme.ts";
 
 const WORKFLOW_TOOL_TEST_CWD = mkdtempSync(join(tmpdir(), "pi-workflow-tool-tests-"));
@@ -165,6 +167,7 @@ function createFakeApi(overrides: Partial<WorkflowApi> = {}): WorkflowApi {
     progress() {},
     args: "",
     input: "",
+    fromRuns: {},
     cwd: process.cwd(),
     budget: { total: null, spent: () => 0, remaining: () => Infinity },
     agents: { max: 64, remaining: () => 64 },
@@ -644,6 +647,62 @@ export default async function run({ budget }) {
   assert.match(await budgetOf(), /budget null/);
 });
 
+test("validateOnly lints a script without running it: no record, agent or budget, every run option ignored", async () => {
+  const cwd = mkdtempSync(join(tmpdir(), "pi-workflow-tool-validate-"));
+  try {
+    const tool = captureWorkflowExtension(undefined, {
+      tools: [createToolInfo("grep", "Search file contents"), createToolInfo("mcp__tavily__search", "Search the web"), createToolInfo("mcp__off__search", "Search the web")],
+    }).tool;
+    // Only the MCP tools the host session can call reach a synchronous run's bridge.
+    const ctx = { ...HEADLESS_CTX, cwd, mode: "print", tools: [{ name: "mcp__tavily__search" }] } as unknown as ExtensionContext;
+    const script = 'export const meta = { name: "validate-probe", description: "", phases: [{ title: "Find", profile: "small" }] };\nexport default async (api) => {\n  await api.parallel([async () => { api.phase("Race"); return 1; }]);\n  return await Promise.all([api.agent("a"), api.agent("b")]);\n}\n';
+
+    // background in print mode and a resume of a missing run would each refuse the call; a preflight ignores them.
+    const rejected = await tool.execute("call-validate-lint", { script, validateOnly: true, background: true, resumeFromRunId: "missing" }, undefined, () => {}, ctx);
+    const text = toolResultText(rejected);
+    assert.ok(isRecord(rejected) && isRecord(rejected.details));
+    assert.equal(rejected.isError, true);
+    assert.deepEqual(rejected.details, { validateOnly: true, name: "validate-probe", phases: ["Find"], agentCallSites: 2, lintErrors: 1, lintWarnings: 1, error: "inline_lint_error" });
+    assert.match(text, /^Validated workflow script validate-probe without running it: no run record, agent or budget was used\.\n/);
+    assert.match(text, /\n- error at script line 4: Promise\.all over agent\(\) or workflow\(\) calls rejects on the first failure/);
+    assert.match(text, /\n- warning at script line 3: phase_in_fan_out: /);
+    assert.match(text, /\nWorkflow capacity: per run, at most \d+ agents in all \(maxAgents\)[^\n]*worktree isolation unavailable: the cwd is not in a git work tree;/);
+    assert.match(text, /\nTool hints: search → grep; external-search → mcp__tavily__search \(its MCP tools reach agents only in synchronous workflow tool runs\)$/);
+    assert.equal(existsSync(join(cwd, ".pi", ".workflow-runs")), false, "a preflight writes no run record");
+
+    const scriptPath = join(cwd, "clean.js");
+    writeFileSync(scriptPath, 'export const meta = { name: "clean-probe", description: "Clean." };\nexport default async (api) => {\n  return api.agent("a", { profile: "small", tools: ["read"] });\n}\n');
+    const clean = await tool.execute("call-validate-path", { scriptPath, validateOnly: true }, undefined, () => {}, ctx);
+    assert.ok(isRecord(clean));
+    assert.equal(clean.isError, undefined, toolResultText(clean));
+    assert.match(toolResultText(clean), /\nagent\(\) call sites: 1 \(a static count[^\n]*\nLint: clean\nWorkflow capacity: /);
+    assert.equal(existsSync(join(cwd, ".pi", ".workflow-runs")), false);
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test("validateOnly reads a registered workflow's meta, still fails an unknown name and reports a syntax error as a compile error", async () => {
+  const tool = captureWorkflowTool();
+  const ctx = { ...HEADLESS_CTX, tools: [] } as unknown as ExtensionContext;
+
+  const named = await tool.execute("call-validate-name", { name: "code-review", validateOnly: true }, undefined, () => {}, ctx);
+  assert.ok(isRecord(named) && isRecord(named.details));
+  assert.equal(named.details.name, "code-review");
+  assert.match(toolResultText(named), /^Validated registered workflow code-review without running it[^\n]*\nMeta: name "code-review" · phases /);
+  assert.match(toolResultText(named), /\nagent\(\) call sites: not counted for a registered workflow\nLint: not run /);
+
+  const unknown = await tool.execute("call-validate-unknown", { name: "does-not-exist", validateOnly: true }, undefined, () => {}, ctx);
+  assert.ok(isRecord(unknown) && isRecord(unknown.details));
+  assert.equal(unknown.details.error, "unknown_workflow");
+
+  const broken = await tool.execute("call-validate-syntax", { script: 'export const meta = { name: "broken" };\nexport default async () => {\n  const x = ;\n}', validateOnly: true }, undefined, () => {}, ctx);
+  assert.ok(isRecord(broken) && isRecord(broken.details));
+  assert.equal(broken.isError, true);
+  assert.equal(broken.details.error, "inline_compile_error");
+  assert.match(toolResultText(broken), /script line 3/);
+});
+
 test("workflow tool marks an unknown workflow as a failed call", async () => {
   const result = await captureWorkflowTool().execute("call-unknown", { name: "does-not-exist" }, undefined, () => {}, HEADLESS_CTX);
 
@@ -851,6 +910,96 @@ export default async function run() {
   assert.deepEqual(deliveryOptions(woken), { triggerTurn: true });
 });
 
+test("wakeGroup is a short label for background runs only, kept on the run's origin and named in its receipt", async () => {
+  const extension = captureWorkflowExtension();
+  const branch: unknown[] = [];
+  const ctx = {
+    ...HEADLESS_CTX,
+    mode: "rpc",
+    isIdle: () => true,
+    sessionManager: { ...createSessionManager("wake-group-tool-session"), getBranch: () => branch, getEntries: () => branch },
+  } as unknown as ExtensionContext;
+  const script = `
+export const meta = { name: "wake-group-tool", description: "Wake group probe" };
+export default async function run() {
+  return { summary: "Grouped." };
+}
+`;
+  const call = (params: { background?: boolean; wakeGroup?: string }) =>
+    extension.tool.execute("call-wake-group", { script, ...params }, undefined, () => {}, ctx);
+
+  const foreground = await call({ wakeGroup: "pair" });
+  assert.ok(isRecord(foreground));
+  assert.equal(foreground.isError, true);
+  assert.deepEqual(foreground.details, { error: "invalid_wake_group" });
+  assert.equal(toolResultText(foreground), "wakeGroup requires background: true.");
+  const prose = await call({ background: true, wakeGroup: "the two parser reviews" });
+  assert.ok(isRecord(prose));
+  assert.deepEqual(prose.details, { error: "invalid_wake_group" });
+
+  const started = await call({ background: true, wakeGroup: "pair" });
+  assert.ok(isRecord(started) && isRecord(started.details));
+  assert.equal(started.details.wakeGroup, "pair");
+  const runId = started.details.runId;
+  if (typeof runId !== "string") throw new Error("expected background run id");
+  assert.match(toolResultText(started), /\nWake group: pair; its members deliver together once the last of them settles\.$/);
+  const store = new ProjectWorkflowRunStore(WORKFLOW_TOOL_TEST_CWD);
+  await waitUntil(async () => (await store.load(runId))?.background?.delivery.state === "delivered", "grouped delivery");
+  assert.equal((await store.load(runId))?.background?.origin.wakeGroup, "pair");
+});
+
+test("a background run started under a one-shot dynamax wakes a turn that continues the request with what its pool left", async () => {
+  const extension = captureWorkflowExtension();
+  const input = extension.handlers.get("input")?.[0];
+  if (!input) throw new Error("expected the Dynamax input handler");
+  const branch: unknown[] = [];
+  let idle = false;
+  const ctx = {
+    ...HEADLESS_CTX,
+    mode: "rpc",
+    isIdle: () => idle,
+    sessionManager: { ...createSessionManager("background-continuation-session"), getBranch: () => branch, getEntries: () => branch },
+  } as unknown as ExtensionContext;
+  const emitSettled = async () => {
+    for (const handler of extension.handlers.get("agent_settled") ?? []) await handler({ type: "agent_settled", aborted: false }, ctx);
+  };
+  const dynamaxSection = async (messageType: "user" | "custom") =>
+    (await extension.beforeAgentStart({ selectedTools: ["workflow"], sections: {} }, ctx, messageType)).sections.dynamax;
+  const script = `
+export const meta = { name: "continuation-probe", description: "Reports its budget" };
+export default async function run({ budget }) {
+  return { summary: \`budget \${budget.total}\` };
+}
+`;
+  const store = new ProjectWorkflowRunStore(WORKFLOW_TOOL_TEST_CWD);
+
+  await input({ source: "interactive", text: "dynamax +50k audit it in the background" }, ctx);
+  assert.equal(await dynamaxSection("user"), DYNAMAX_REMINDER);
+  const started = await extension.tool.execute("call-continuation", { script, background: true }, undefined, () => {}, ctx);
+  const runId = isRecord(started) && isRecord(started.details) ? started.details.runId : undefined;
+  if (typeof runId !== "string") throw new Error("expected background run id");
+  const origin = (await store.load(runId))?.background?.origin;
+  assert.equal(origin?.wakeOnComplete, true);
+  assert.equal(origin?.dynamaxContinuation, true);
+  assert.equal(origin?.turnBudgetRemaining, 50_000);
+
+  // The turn that started it ends; the delivery then waits for the idle session.
+  await emitSettled();
+  assert.equal(await dynamaxSection("custom"), undefined, "a one-shot alone never covers a custom-message turn");
+  idle = true;
+  const deliveryIndex = () => extension.sentMessages.findIndex((message) => JSON.stringify(message).includes(runId));
+  await waitUntil(async () => {
+    if (deliveryIndex() >= 0) return true;
+    await emitSettled();
+    return deliveryIndex() >= 0;
+  }, "woken delivery");
+  assert.deepEqual(extension.sentMessageOptions[deliveryIndex()], { triggerTurn: true });
+
+  // The turn the delivery starts continues the request, drawing on the pool its background run left.
+  assert.equal(await dynamaxSection("custom"), DYNAMAX_CONTINUATION_REMINDER);
+  assert.match(toolResultText(await extension.tool.execute("call-continued", { script }, undefined, () => {}, ctx)), /budget 50000/);
+});
+
 test("a failed tool-invoked workflow stays available to /workflow:inspector", async () => {
   const extension = captureWorkflowExtension();
   const inspector = extension.commands.get("workflow:inspector");
@@ -870,7 +1019,8 @@ export default async function run({ phase, log }) {
   const failed = await extension.tool.execute("call-failing-inspect", { script }, undefined, () => {}, ctx);
   assert.ok(isRecord(failed));
   assert.equal(failed.isError, true);
-  assert.deepEqual(failed.details, { error: "workflow_failed", name: "failing-inspect-probe", message: "boom" });
+  assert.ok(isRecord(failed.details) && typeof failed.details.runId === "string", "a failed run keeps its run id in the session");
+  assert.deepEqual(failed.details, { error: "workflow_failed", name: "failing-inspect-probe", message: "boom", runId: failed.details.runId });
   assert.match(JSON.stringify(failed.content), /Workflow failing-inspect-probe failed: boom/);
   await inspector.handler("", ctx);
 

@@ -16,6 +16,7 @@ export interface WorkflowToolCallArgs {
   readonly args?: unknown;
   readonly background?: boolean;
   readonly resumeFromRunId?: string;
+  readonly validateOnly?: boolean;
 }
 
 export interface WorkflowToolResultView {
@@ -34,7 +35,7 @@ export function workflowToolTitle(args: WorkflowToolCallArgs): { readonly name: 
   return { name: meta?.name ?? "inline", detail: detail || collapseWhitespace(fallback) || undefined };
 }
 
-/** `▸ workflow code-review · HEAD~3 (background)`: the detail is shortened before the tags are. */
+/** `▸ workflow code-review · HEAD~3 (background)`: the detail is shortened before the tags are. A preflight reads `(validate only)`. */
 export function renderWorkflowToolCall(args: WorkflowToolCallArgs, theme: Theme): Component {
   return new LinesComponent((width) => [workflowToolCallLine(args, width, theme)]);
 }
@@ -43,7 +44,10 @@ export function workflowToolCallLine(args: WorkflowToolCallArgs, width: number, 
   const { name, detail } = workflowToolTitle(args);
   const head = `▸ ${theme.fg("toolTitle", theme.bold("workflow"))} ${theme.fg("accent", name)}`;
   const resume = args.resumeFromRunId?.trim();
-  const tags = [args.background ? "background" : undefined, resume ? `resume ${shortRunId(resume)}` : undefined].filter(Boolean);
+  // A preflight ignores every run option, so it is the only tag.
+  const tags = args.validateOnly === true
+    ? ["validate only"]
+    : [args.background ? "background" : undefined, resume ? `resume ${shortRunId(resume)}` : undefined].filter(Boolean);
   const tail = tags.length > 0 ? theme.fg("dim", ` (${tags.join(", ")})`) : "";
   const room = width - visibleWidth(head) - visibleWidth(tail) - 3;
   if (!detail || room < 8) return truncateToWidth(head + tail, width, "…");
