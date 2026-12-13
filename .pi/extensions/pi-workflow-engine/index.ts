@@ -1,6 +1,7 @@
 import { fileURLToPath } from "node:url";
 import { Type } from "typebox";
 import {
+  defineTool,
   getSelectListTheme,
   keyText,
   VERSION,
@@ -717,7 +718,7 @@ function registerWorkflowTool(
   shortcuts: DynamaxShortcuts,
   dynamax: DynamaxHandle,
 ): void {
-  pi.registerTool({
+  const workflow = defineTool({
     name: WORKFLOW_TOOL_NAME,
     label: "Workflow",
     description:
@@ -1047,6 +1048,34 @@ function registerWorkflowTool(
       };
     },
   });
+
+  // Reserve the source before reading history. Parallel calls can otherwise both pass the check before
+  // either writes a successor. Once the tool returns, the run record handles subsequent resumes.
+  const pendingResumes = new Set<string>();
+  pi.registerTool({
+    ...workflow,
+    async execute(...args) {
+      const [, params, , , ctx] = args;
+      if (!isRecord(params) || params.validateOnly || typeof params.resumeFromRunId !== "string") return workflow.execute(...args);
+      const source = params.resumeFromRunId.trim();
+      const key = JSON.stringify([ctx.cwd, source]);
+      if (pendingResumes.has(key)) {
+        // Completed runs can be reused to try several variants of a script.
+        const record = await new ProjectWorkflowRunStore(ctx.cwd).load(source).catch(() => undefined);
+        if (record?.state === "completed") return workflow.execute(...args);
+        return workflowToolError(`A resume of run ${source} is already in progress. Check workflow_runs for its status.`, {
+          error: "run_already_resumed", resumeFromRunId: source,
+        });
+      }
+      pendingResumes.add(key);
+      try {
+        return await workflow.execute(...args);
+      } finally {
+        pendingResumes.delete(key);
+      }
+    },
+  });
+
   // Every workflow result, refusals included, and every workflow_runs result ends with what the user's turn pool
   // has left right now, running runs' spend so far included, so the host sizes its next run from the pool rather
   // than from the run budgets it saw.

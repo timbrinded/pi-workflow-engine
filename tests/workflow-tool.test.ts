@@ -628,7 +628,11 @@ export default async function run() { throw new Error("still broken"); }`;
 
   // A resume that fails as well leaves the run free to resume again.
   assert.equal((await run({ script: broken, resumeFromRunId: failedId })).details.error, "workflow_failed");
-  const resumed = await run({ script: fixed, resumeFromRunId: failedId });
+  const params = { script: fixed, resumeFromRunId: failedId };
+  const attempts = await Promise.all([run(params), run(params)]);
+  assert.equal(attempts.filter(({ details }) => details.error === "run_already_resumed").length, 1);
+  const resumed = attempts.find(({ runId }) => runId !== undefined);
+  assert.ok(resumed);
   assert.deepEqual(resumed.details.result, { summary: "fixed" });
   const resumedId = resumed.runId;
   if (resumedId === undefined) throw new Error("expected the resume's id");
@@ -642,8 +646,10 @@ export default async function run() { throw new Error("still broken"); }`;
     `Cannot resume run ${failedId}: it was already resumed as ${resumedId}, and a second resume would replay its journal again; check ${resumedId} with workflow_runs instead, and resume that run if it needs it.`,
   );
   // A completed run, its resume included, may be resumed again, as iterating on a script does.
-  assert.deepEqual((await run({ script: fixed, resumeFromRunId: resumedId })).details.result, { summary: "fixed" });
-  assert.deepEqual((await run({ script: fixed, resumeFromRunId: resumedId })).details.result, { summary: "fixed" });
+  const variant = { script: fixed, resumeFromRunId: resumedId };
+  for (const result of await Promise.all([run(variant), run(variant)])) {
+    assert.deepEqual(result.details.result, { summary: "fixed" });
+  }
 });
 
 test("a paused, failed or stopped run resumes unless a paused, completed or live run already resumed it", async () => {
