@@ -13,7 +13,12 @@ import {
   type WorkflowRunState,
 } from "./workflow-run-record.ts";
 import { updateWorkflowRunDelivery, type WorkflowRunDelivery } from "./workflow-run-background.ts";
-import { isInlineWorkflowRun } from "./workflow-run-history.ts";
+import {
+  availableWorkflowRunActions,
+  isInlineWorkflowRun,
+  retainsSealedArgs,
+  type WorkflowRunLifecycleAction,
+} from "./workflow-run-history.ts";
 import { verifyWorkflowRunScriptSeal } from "./workflow-run-seal.ts";
 import { WORKFLOW_RESULT_CUSTOM_TYPE, workflowResultMessageDetails } from "./session-workflow-runs.ts";
 import { ProjectWorkflowRunStore, readWorkflowRunScript, type WorkflowRunStore } from "./workflow-run-store.ts";
@@ -45,6 +50,8 @@ export interface BackgroundWorkflowResultDetails {
   readonly resumedFromRunId?: string;
   readonly background: true;
   readonly status: WorkflowRunState;
+  /** The `/workflow:runs` relaunches the run offered when delivered, which the result's footer names. */
+  readonly relaunchActions: readonly WorkflowRunLifecycleAction[];
   /** On a wake group's final delivery: the group and every member run it carries. */
   readonly wakeGroup?: { readonly name: string; readonly runIds: readonly string[] };
 }
@@ -602,6 +609,9 @@ export function backgroundResultDetails(record: WorkflowRunRecord): BackgroundWo
     resumedFromRunId: record.options.resumeFromRunId,
     background: true,
     status: record.state,
+    // Judged from the record alone, as when the run settled: no longer active, and not resumed yet.
+    relaunchActions: availableWorkflowRunActions(record, { activeRunIds: new Set(), resumedAs: new Map() })
+      .filter((action) => action === "resume" || action === "restart"),
   };
 }
 
@@ -697,6 +707,7 @@ export function retainedRunRecoveryLines(record: WorkflowRunRecord): string[] {
       inline: isInlineWorkflowRun(record),
       scriptPersisted: record.scriptFile !== undefined,
       argumentsPresent: record.options.argumentsPresent,
+      argumentsSealed: retainsSealedArgs(record),
       chainedFrom: record.chainedFrom,
     },
     record.health?.counts,
@@ -718,9 +729,10 @@ function quotesOwnScript(record: WorkflowRunRecord): boolean {
  */
 export async function readSealedRunScript(cwd: string, record: WorkflowRunRecord): Promise<string | undefined> {
   const fingerprint = record.workflow.sourceFingerprint;
-  if (!isInlineWorkflowRun(record) || fingerprint === undefined || record.scriptSeal === undefined) return undefined;
+  if (!isInlineWorkflowRun(record) || fingerprint === undefined || record.scriptFile === undefined || record.scriptSeal === undefined) return undefined;
   try {
-    if (!(await verifyWorkflowRunScriptSeal(record.runId, fingerprint, record.scriptSeal))) return undefined;
+    const sealed = { runId: record.runId, sourceFingerprint: fingerprint, argsDigest: record.argsDigest };
+    if (!(await verifyWorkflowRunScriptSeal(sealed, record.scriptSeal))) return undefined;
     const source = await readWorkflowRunScript(cwd, record.runId);
     return inlineScriptFingerprint(source) === fingerprint ? source : undefined;
   } catch {

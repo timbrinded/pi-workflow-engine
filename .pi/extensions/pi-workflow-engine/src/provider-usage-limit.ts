@@ -75,10 +75,11 @@ export function providerUsageLimitFromMessages(
   });
 }
 
+/** `relaunchBlocker`: why `/workflow:runs` could not relaunch the run, which rules out its automatic resume. */
 export function createProviderUsageLimitPauseRecord(
   error: WorkflowProviderUsageLimitError,
   options: ResolvedWorkflowRunOptions,
-  replayableInvocation: boolean,
+  relaunchBlocker: string | undefined,
   now = Date.now(),
 ): ProviderUsageLimitPauseRecord {
   const attempt = options.usageLimitAttempt + 1;
@@ -92,16 +93,17 @@ export function createProviderUsageLimitPauseRecord(
       hintedDelay > 0 ? hintedDelay : WORKFLOW_USAGE_LIMIT_FALLBACK_DELAY_MS,
     ),
   );
-  const autoResume = options.autoResumeOnUsageLimit
-    && attempt < options.usageLimitMaxAttempts
-    && replayableInvocation;
+  const attemptsLeft = attempt < options.usageLimitMaxAttempts;
+  const autoResume = options.autoResumeOnUsageLimit && attemptsLeft && relaunchBlocker === undefined;
+  // An opted-in resume the attempt count still allows was refused only for this reason, which the message names.
+  const refusal = options.autoResumeOnUsageLimit && attemptsLeft ? relaunchBlocker : undefined;
   const nextEligibleAt = now + delayMs;
   // The ISO time rides in the message, so every surface that shows it, a background delivery included, says when.
   const eligible = new Date(nextEligibleAt).toISOString();
   return {
     message: autoResume
       ? `Provider usage limit paused this run; automatic attempt ${attempt + 1}/${options.usageLimitMaxAttempts} is scheduled for ${eligible}.`
-      : `Provider usage limit paused this run at attempt ${attempt}/${options.usageLimitMaxAttempts}; it can resume from ${eligible}.`,
+      : `Provider usage limit paused this run at attempt ${attempt}/${options.usageLimitMaxAttempts}; it can resume from ${eligible}.${refusal === undefined ? "" : ` No automatic resume: ${refusal}.`}`,
     pause: {
       kind: "provider_usage_limit",
       reason: "provider_usage_limit",

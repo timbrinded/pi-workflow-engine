@@ -11,6 +11,7 @@ import {
   formatBackgroundDelivery,
   readSealedRunScript,
   remainingTurnBudget,
+  retainedRunRecoveryLines,
   type BackgroundRunTranscript,
   type DynamaxContinuation,
 } from "../.pi/extensions/pi-workflow-engine/src/background-workflows.ts";
@@ -202,7 +203,7 @@ test("a run started under Dynamax wakes the agent unless the user stopped it or 
     ["silent-completed", false, (running) => transitionWorkflowRun(running, { state: "completed", progress: progress(running.runId), usage, result: { summary: "done" }, at: 3 })],
     ["woken-stopped", true, (running) => transitionWorkflowRun(running, { state: "stopped", progress: progress(running.runId), usage, error: new Error("stopped"), at: 3 })],
     ["woken-paused-resuming", true, (running, options) =>
-      transitionWorkflowRun(running, { state: "paused", progress: progress(running.runId), ...createProviderUsageLimitPauseRecord(limit, options, true), at: 3 })],
+      transitionWorkflowRun(running, { state: "paused", progress: progress(running.runId), ...createProviderUsageLimitPauseRecord(limit, options, undefined), at: 3 })],
   ];
   const deliveries: Array<{ runId: unknown; triggerTurn: boolean | undefined }> = [];
   try {
@@ -300,9 +301,9 @@ test("a woken delivery of a failed inline run carries its whole error and run fi
     assert.match(content, /State: failed\n\nHealth: no agents ran · 1 script error\nTime: \S+ wall\n\nWorkflow failed/);
     assert.doesNotMatch(content, /Recent log/);
     const scriptPath = join(".pi", ".workflow-runs", `${runId}.script.js`);
+    // No agent call completed, so a resume would replay nothing: the call runs the fixed script again.
     assert.ok(
-      content.includes(`Next: fix the script errors in ${scriptPath} (or the sub-workflow script they name), then call workflow { scriptPath: "${scriptPath}", resumeFromRunId: "${runId}" } to resume this run.
-Replay: no agent call completed, so a resume runs every call.`),
+      content.endsWith(`Next: fix the script errors in ${scriptPath} (or the sub-workflow script they name), then call workflow { scriptPath: "${scriptPath}" } to run it again; a resume would replay nothing.`),
       content,
     );
   } finally {
@@ -349,8 +350,7 @@ test("a delivery prefers the run's in-process transcript, and names a resume cal
     // The error escaped the script's own code, so the script needs a fix first.
     assert.ok(
       delivered.endsWith(`
-Next: the script was not persisted, so fix its script errors, then call workflow { script: <the fixed script>, resumeFromRunId: "background-transcript-run", resumeEditedWorkflow: true } to resume this run.
-Replay: no agent call completed, so a resume runs every call.`),
+Next: the script was not persisted, so fix its script errors, then call workflow { script: <the fixed script> } to run it again; a resume would replay nothing.`),
       delivered,
     );
 
@@ -829,7 +829,7 @@ test("a delivery's resume call waits for a usage limit to lift, and an unverifia
     const options = resolveWorkflowRunOptions({ background: backgroundOrigin(ctx, 1) });
     const queued = createWorkflowRunRecord({ runId: "paused-run", workflow: workflow("paused-run", async () => undefined), options, progress: progress("paused-run") });
     const running = transitionWorkflowRun(queued, { state: "running", progress: progress("paused-run"), at: 2 });
-    const pausedRecord = createProviderUsageLimitPauseRecord(limit, options, false, 10_000);
+    const pausedRecord = createProviderUsageLimitPauseRecord(limit, options, "its inline script was not retained", 10_000);
     const paused = transitionWorkflowRun(running, { state: "paused", progress: progress("paused-run"), ...pausedRecord, at: 3 });
     const eligible = new Date(pausedRecord.pause.nextEligibleAt).toISOString();
     assert.ok(
@@ -837,6 +837,27 @@ test("a delivery's resume call waits for a usage limit to lift, and an unverifia
         `Next: after ${eligible}, when the provider usage limit lifts, the script was not persisted, so call workflow { script: <the same script>, resumeFromRunId: "paused-run" } to resume this run`,
       ),
     );
+
+    // A run whose args were sealed beside its record resumes without them; the call reuses them.
+    const sealedArgs = transitionWorkflowRun(
+      transitionWorkflowRun(
+        createWorkflowRunRecord({
+          runId: "args-run",
+          workflow: workflow("args-run", async () => undefined),
+          options,
+          progress: progress("args-run"),
+          argumentsPresent: true,
+          argsDigest: "b".repeat(64),
+          scriptSeal: "a".repeat(64),
+        }),
+        { state: "running", progress: progress("args-run"), at: 2 },
+      ),
+      { state: "failed", progress: progress("args-run"), usage, error: new Error("args run failed"), at: 3 },
+    );
+    assert.deepEqual(retainedRunRecoveryLines(sealedArgs), [
+      'Next: the script was not persisted, so call workflow { script: <the same script>, resumeFromRunId: "args-run" } to resume this run, with resumeEditedWorkflow: true if you edit it.',
+      "Leave out args: the resume reuses the args this run kept.",
+    ]);
 
     const internal: LoadedWorkflow = { ...workflow("internal-run", async () => undefined), source: { kind: "unverifiable", reason: "internal follow-up" } };
     const failed = transitionWorkflowRun(
@@ -847,6 +868,30 @@ test("a delivery's resume call waits for a usage limit to lift, and an unverifia
   } finally {
     await rm(cwd, { recursive: true, force: true });
   }
+});
+
+test("a delivery's details name the /workflow:runs relaunches its run offers, for the result's footer", () => {
+  const options = resolveWorkflowRunOptions({});
+  const usage = { agents: [], totals: emptyWorkflowUsageTotals(), assistantMessages: 0 };
+  const registered: LoadedWorkflow = {
+    ...workflow("registered-run", async () => undefined),
+    source: { kind: "file", path: "/extension/workflows/registered-run.ts", root: "/extension", fingerprint: "registered-source" },
+  };
+  const settled = (mod: LoadedWorkflow, state: "completed" | "failed" | "stopped") => {
+    const running = transitionWorkflowRun(
+      createWorkflowRunRecord({ runId: `${state}-run`, workflow: mod, options, progress: progress(`${state}-run`) }),
+      { state: "running", progress: progress(`${state}-run`), at: 2 },
+    );
+    return state === "completed"
+      ? transitionWorkflowRun(running, { state, progress: progress(`${state}-run`), usage, result: { summary: "done" }, at: 3 })
+      : transitionWorkflowRun(running, { state, progress: progress(`${state}-run`), usage, error: new Error(`${state}`), at: 3 });
+  };
+
+  assert.deepEqual(backgroundResultDetails(settled(registered, "failed")).relaunchActions, ["resume", "restart"]);
+  assert.deepEqual(backgroundResultDetails(settled(registered, "stopped")).relaunchActions, ["resume", "restart"]);
+  assert.deepEqual(backgroundResultDetails(settled(registered, "completed")).relaunchActions, ["restart"]);
+  // An inline script that was not retained cannot be relaunched, so the footer names neither.
+  assert.deepEqual(backgroundResultDetails(settled(workflow("inline-run", async () => undefined), "failed")).relaunchActions, []);
 });
 
 /** Every delivery in order, with whether it starts a turn and the continuation armed just before it. */
@@ -1095,7 +1140,7 @@ test("a wake group waiting on a member's scheduled resume delivers its final mes
       const running = transitionWorkflowRun(queued, { state: "running", progress: progress(runId), at: 2 });
       await store.save(runId === "held-done"
         ? transitionWorkflowRun(running, { state: "completed", progress: progress(runId), usage, result: { summary: "Held done." }, at: 3 })
-        : transitionWorkflowRun(running, { state: "paused", progress: progress(runId), ...createProviderUsageLimitPauseRecord(limit, options, true), at: 3 }));
+        : transitionWorkflowRun(running, { state: "paused", progress: progress(runId), ...createProviderUsageLimitPauseRecord(limit, options, undefined), at: 3 }));
     }
     const log = deliveryLog();
     const coordinator = loggingCoordinator(harness, log);

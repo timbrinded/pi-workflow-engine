@@ -8,6 +8,7 @@ import {
   isWorkflowRunRecord,
   transitionWorkflowRun,
   updateWorkflowRunProgress,
+  WORKFLOW_RUN_ARGS_SUFFIX,
   WORKFLOW_RUN_SCRIPT_SUFFIX,
   workflowRunScriptFile,
   type WorkflowRunRecord,
@@ -73,11 +74,11 @@ export class ProjectWorkflowRunStore implements WorkflowRunStore {
       .filter((entry): entry is { readonly path: string; readonly mtimeMs: number } => entry !== undefined)
       .sort((left, right) => right.mtimeMs - left.mtimeMs)
       .slice(Math.max(0, keep));
-    // A pruned record takes its persisted script with it: scripts are only ever reached through their record.
-    const paths = stale.flatMap((entry) => [
-      entry.path,
-      `${entry.path.slice(0, -WORKFLOW_RUN_RECORD_SUFFIX.length)}${WORKFLOW_RUN_SCRIPT_SUFFIX}`,
-    ]);
+    // A pruned record takes its persisted script and args with it: they are only ever reached through their record.
+    const paths = stale.flatMap((entry) => {
+      const base = entry.path.slice(0, -WORKFLOW_RUN_RECORD_SUFFIX.length);
+      return [entry.path, `${base}${WORKFLOW_RUN_SCRIPT_SUFFIX}`, `${base}${WORKFLOW_RUN_ARGS_SUFFIX}`];
+    });
     await Promise.all(paths.map((path) => rm(path, { force: true }).catch(() => undefined)));
   }
 

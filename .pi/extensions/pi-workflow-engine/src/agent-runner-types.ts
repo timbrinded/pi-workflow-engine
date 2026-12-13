@@ -60,6 +60,8 @@ interface RunContextBase {
   agentRetries: number;
   pauseOnProviderUsageLimit?: boolean;
   resumeEditedWorkflow?: boolean;
+  /** Unverified journal entries may replay only while the workspace still matches this fingerprint. */
+  trustedWorkspaceFingerprint?: string;
   retryScheduler: AgentRetryScheduler;
   modelProfiles: ResolvedWorkflowModelProfiles;
   progress: AgentProgress;

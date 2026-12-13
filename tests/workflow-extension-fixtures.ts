@@ -23,6 +23,7 @@ export interface CapturedTool {
       args?: unknown;
       resumeFromRunId?: string;
       resumeEditedWorkflow?: boolean;
+      resumeTrust?: "unchanged-workspace";
       background?: boolean;
       wakeGroup?: string;
       inputFromRun?: string | readonly string[];

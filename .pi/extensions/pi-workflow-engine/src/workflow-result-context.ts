@@ -39,7 +39,7 @@ export function formatWorkflowResultForContext(envelope: WorkflowResultEnvelope)
 function formatWorkflowDetailLines(envelope: WorkflowResultEnvelope): string[] {
   return [
     ...(envelope.runId
-      ? [formatWorkflowRunLine({ runId: envelope.runId, resumedFromRunId: envelope.resumedFromRunId }), ...formatWorkflowRunFileLines(envelope.runId, envelope.scriptPersisted === true)]
+      ? [formatWorkflowRunLine({ runId: envelope.runId, resumedFromRunId: envelope.resumedFromRunId, argsReusedFromRunId: envelope.argsReusedFromRunId }), ...formatWorkflowRunFileLines(envelope.runId, envelope.scriptPersisted === true)]
       : []),
     ...(envelope.recovery ?? []),
     formatWorkflowUsageLine(envelope.usage, { models: true }),
@@ -54,7 +54,7 @@ export interface WorkflowFailureContext {
   /** `at script line N: <text>`, the script line the failure escaped from; transcript text only. */
   readonly excerpt?: string;
   readonly health?: readonly string[];
-  readonly run?: { readonly runId: string; readonly resumedFromRunId?: string; readonly scriptPersisted: boolean };
+  readonly run?: WorkflowRunLineContext & { readonly scriptPersisted: boolean };
   readonly recovery?: readonly string[];
 }
 
@@ -70,9 +70,20 @@ export function formatWorkflowFailureForContext(failure: WorkflowFailureContext)
   return lines.join("\n");
 }
 
-/** The run id, naming the run a resume continues. */
-export function formatWorkflowRunLine(run: { readonly runId: string; readonly resumedFromRunId?: string }): string {
-  return run.resumedFromRunId ? `Run: ${run.runId} (resumed from ${run.resumedFromRunId})` : `Run: ${run.runId}`;
+export interface WorkflowRunLineContext {
+  readonly runId: string;
+  readonly resumedFromRunId?: string;
+  /** The run whose sealed args a resume that passed none reused. */
+  readonly argsReusedFromRunId?: string;
+}
+
+/** The run id, naming the run a resume continues and whose args it reused. */
+export function formatWorkflowRunLine(run: WorkflowRunLineContext): string {
+  const notes = [
+    ...(run.resumedFromRunId ? [`resumed from ${run.resumedFromRunId}`] : []),
+    ...(run.argsReusedFromRunId ? [`args reused from run ${run.argsReusedFromRunId}`] : []),
+  ];
+  return notes.length === 0 ? `Run: ${run.runId}` : `Run: ${run.runId} (${notes.join("; ")})`;
 }
 
 /**
@@ -91,7 +102,7 @@ export function formatWorkflowRunFileLines(runId: string, scriptPersisted: boole
 
 /** Read after the run files: where to look first, and what the journal does not hold. */
 export const WORKFLOW_DIAGNOSIS_GUIDANCE =
-  "To diagnose, read the Health lines first, then the Record for each agent's status and error code; the Journal only holds replayable results of resume: \"read-only\" and isolated calls.";
+  "To diagnose, read the Health lines first, then the Record for each agent's status and error code; the Journal only holds results a resume can replay.";
 
 /** A verified candidate as lens reviews retain it beside their report, reduced to the fields the host listing reads. */
 const VerifiedCandidateSchema = Type.Object({

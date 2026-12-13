@@ -25,6 +25,8 @@ export interface WorkflowResultView {
   /** Set on background deliveries, together with the run's final `status`. */
   readonly background?: unknown;
   readonly status?: unknown;
+  /** A background delivery's `/workflow:runs` relaunches (`resume`, `restart`); absent on deliveries made before it was kept. */
+  readonly relaunchActions?: unknown;
 }
 
 /** Keys the result footer advertises; a missing key hides its hint. */

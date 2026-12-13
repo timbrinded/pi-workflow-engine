@@ -14,10 +14,10 @@ import {
   BackgroundWorkflowCoordinator,
   backgroundOrigin,
 } from "../.pi/extensions/pi-workflow-engine/src/background-workflows.ts";
-import { WorkflowPauseError } from "../.pi/extensions/pi-workflow-engine/src/cancellation.ts";
+import { WorkflowAbortError, WorkflowPauseError } from "../.pi/extensions/pi-workflow-engine/src/cancellation.ts";
 import { WorkflowProviderUsageLimitError } from "../.pi/extensions/pi-workflow-engine/src/provider-usage-limit.ts";
 import { runResolvedWorkflow, runWorkflow } from "../.pi/extensions/pi-workflow-engine/src/engine.ts";
-import { resolveWorkflowRunOptions } from "../.pi/extensions/pi-workflow-engine/src/options.ts";
+import { resolveWorkflowRunOptions, type ResolvedWorkflowRunOptions } from "../.pi/extensions/pi-workflow-engine/src/options.ts";
 import type { WorkflowProgressSnapshot } from "../.pi/extensions/pi-workflow-engine/src/progress-types.ts";
 import type { LoadedWorkflow } from "../.pi/extensions/pi-workflow-engine/src/types.ts";
 import { emptyWorkflowUsageTotals } from "../.pi/extensions/pi-workflow-engine/src/usage.ts";
@@ -33,6 +33,7 @@ import {
   type WorkflowRunStore,
 } from "../.pi/extensions/pi-workflow-engine/src/workflow-run-store.ts";
 import { sealWorkflowRunScript } from "../.pi/extensions/pi-workflow-engine/src/workflow-run-seal.ts";
+import { persistWorkflowRunArgs, workflowRunArgsPath } from "../.pi/extensions/pi-workflow-engine/src/workflow-run-args.ts";
 import { compileInlineWorkflow } from "../.pi/extensions/pi-workflow-engine/src/inline-workflow.ts";
 import { discoverWorkflows } from "../.pi/extensions/pi-workflow-engine/src/discovery.ts";
 import { WorkflowRunsBrowser } from "../.pi/extensions/pi-workflow-engine/src/ui/workflow-runs-browser.ts";
@@ -388,8 +389,8 @@ test("workflow runs command resumes paused runs and restarts terminal runs with 
   const mod = registeredWorkflow();
   const controller = new WorkflowRunController(background, {
     resolveWorkflow: async (name) => name === mod.meta.name ? mod : undefined,
-    execute: async (backgroundCtx, _name, workflowToRun, options) => {
-      await runResolvedWorkflow(backgroundCtx, workflowToRun, "", options);
+    execute: async (backgroundCtx, _name, workflowToRun, input, options) => {
+      await runResolvedWorkflow(backgroundCtx, workflowToRun, input, options);
     },
   });
   const store = new ProjectWorkflowRunStore(cwd);
@@ -436,6 +437,122 @@ test("workflow runs command resumes paused runs and restarts terminal runs with 
   }
 });
 
+test("failed and stopped runs resume from their journal once, as the user's own fresh run, and still restart", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "pi-workflow-runs-resume-terminal-"));
+  const notifications: Notification[] = [];
+  const branch: unknown[] = [];
+  const ctx = context(cwd, notifications, "rpc", branch);
+  const background = new BackgroundWorkflowCoordinator({
+    sendMessage(message) {
+      branch.push({ type: "message", message: { role: "custom", ...message } });
+    },
+  } as Pick<ExtensionAPI, "sendMessage">);
+  const mod = registeredWorkflow();
+  let resolved = mod;
+  const relaunches: ResolvedWorkflowRunOptions[] = [];
+  const controller = new WorkflowRunController(background, {
+    resolveWorkflow: async (name) => name === mod.meta.name ? resolved : undefined,
+    execute: async (backgroundCtx, _name, workflowToRun, input, options) => {
+      relaunches.push(options);
+      await runResolvedWorkflow(backgroundCtx, workflowToRun, input, options);
+    },
+  });
+  const store = new ProjectWorkflowRunStore(cwd);
+  try {
+    // An automatic provider-limit resume that then failed, started under Dynamax.
+    await assert.rejects(runWorkflow(ctx as ExtensionContext, { ...mod, default: async () => { throw new Error("synthesis failed"); } }, "", {
+      runId: "failed-source",
+      background: backgroundOrigin(ctx, 1, true, { dynamaxContinuation: true }),
+      usageLimitAttempt: 2,
+    }));
+    const stopSignal = new AbortController();
+    stopSignal.abort(new WorkflowAbortError("stopped by the user"));
+    await assert.rejects(runWorkflow(ctx as ExtensionContext, mod, "", {
+      runId: "stopped-source",
+      background: backgroundOrigin(ctx, 2),
+      signal: stopSignal.signal,
+    }));
+    assert.equal((await store.load("failed-source"))?.state, "failed");
+    assert.equal((await store.load("stopped-source"))?.state, "stopped");
+
+    await controller.handleCommand("", ctx);
+    assert.match(notifications.at(-1)?.message ?? "", /failed-source · actions resume, restart$/m);
+    assert.match(notifications.at(-1)?.message ?? "", /stopped-source · actions resume, restart$/m);
+
+    await controller.handleCommand("resume failed-source", ctx);
+    assert.match(notifications.at(-1)?.message ?? "", /Background workflow/);
+    await waitFor(async () => (await store.list()).some((record) =>
+      record.options.resumeFromRunId === "failed-source" && record.state === "completed"));
+    // A journal replay of the same source, with a fresh provider-limit count, continuing no Dynamax request.
+    assert.equal(relaunches[0]?.resumeFromRunId, "failed-source");
+    assert.equal(relaunches[0]?.usageLimitAttempt, 0);
+    assert.equal(relaunches[0]?.background?.dynamaxContinuation, undefined);
+    assert.equal(relaunches[0]?.background?.wakeOnComplete, true);
+    const resumedAs = (await store.list()).find((record) => record.options.resumeFromRunId === "failed-source")?.runId;
+
+    await controller.handleCommand("resume failed-source", ctx);
+    assert.equal(notifications.at(-1)?.message, `Workflow run failed-source was already resumed as ${resumedAs}.`);
+    assert.equal(relaunches.length, 1);
+
+    // A resume replays only under the source that ran; a restart runs whatever the workflow is now.
+    resolved = { ...mod, source: { kind: "file", path: "/extension/workflows/registered-history.ts", root: "/extension", fingerprint: "edited-source" } };
+    await controller.handleCommand("resume stopped-source", ctx);
+    assert.equal(notifications.at(-1)?.level, "error");
+    assert.match(notifications.at(-1)?.message ?? "", /workflow source changed, so journal replay cannot resume safely/);
+    await controller.handleCommand("restart stopped-source", ctx);
+    await waitFor(async () => relaunches.length === 2 && (await store.list()).filter((record) => record.state === "completed").length === 2);
+    assert.equal(relaunches[1]?.resumeFromRunId, undefined);
+  } finally {
+    await background.sessionShutdown(ctx);
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test("a run that could not load the journal it resumed still resumes from its own, and one whose journal is gone refuses", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "pi-workflow-runs-resume-journal-"));
+  const notifications: Notification[] = [];
+  const branch: unknown[] = [];
+  const ctx = context(cwd, notifications, "rpc", branch);
+  const background = new BackgroundWorkflowCoordinator({
+    sendMessage(message) {
+      branch.push({ type: "message", message: { role: "custom", ...message } });
+    },
+  } as Pick<ExtensionAPI, "sendMessage">);
+  const mod = registeredWorkflow();
+  const relaunches: ResolvedWorkflowRunOptions[] = [];
+  const controller = new WorkflowRunController(background, {
+    resolveWorkflow: async (name) => name === mod.meta.name ? mod : undefined,
+    execute: async (backgroundCtx, _name, workflowToRun, input, options) => {
+      relaunches.push(options);
+      await runResolvedWorkflow(backgroundCtx, workflowToRun, input, options);
+    },
+  });
+  const store = new ProjectWorkflowRunStore(cwd);
+  try {
+    await assert.rejects(
+      runWorkflow(ctx as ExtensionContext, mod, "", { runId: "missing-resume", resumeFromRunId: "never-ran", background: backgroundOrigin(ctx, 1) }),
+      /Could not load workflow resume journal/,
+    );
+    await controller.handleCommand("resume missing-resume", ctx);
+    await waitFor(async () => (await store.list()).some((record) =>
+      record.options.resumeFromRunId === "missing-resume" && record.state === "completed"));
+    assert.equal(relaunches[0]?.resumeFromRunId, "missing-resume");
+
+    await assert.rejects(runWorkflow(ctx as ExtensionContext, { ...mod, default: async () => { throw new Error("failed"); } }, "", {
+      runId: "pruned-journal",
+      background: backgroundOrigin(ctx, 2),
+    }));
+    await rm(join(cwd, ".pi", ".workflow-runs", "pruned-journal.jsonl"));
+    await controller.handleCommand("resume pruned-journal", ctx);
+    assert.equal(notifications.at(-1)?.level, "error");
+    assert.match(notifications.at(-1)?.message ?? "", /run pruned-journal kept no journal, so it cannot resume; restart it instead/);
+    assert.equal(relaunches.length, 1, "no background run starts only to fail");
+  } finally {
+    await background.sessionShutdown(ctx);
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
 test("inline runs restart and resume from their sealed script, only while it is retained and unchanged", async () => {
   const cwd = await mkdtemp(join(tmpdir(), "pi-workflow-runs-inline-"));
   const notifications: Notification[] = [];
@@ -449,9 +566,9 @@ test("inline runs restart and resume from their sealed script, only while it is 
   const relaunched: LoadedWorkflow[] = [];
   const controller = new WorkflowRunController(background, {
     resolveWorkflow: async () => undefined,
-    execute: async (backgroundCtx, _name, workflowToRun, options) => {
+    execute: async (backgroundCtx, _name, workflowToRun, input, options) => {
       relaunched.push(workflowToRun);
-      await runResolvedWorkflow(backgroundCtx, workflowToRun, "", options);
+      await runResolvedWorkflow(backgroundCtx, workflowToRun, input, options);
     },
   });
   const store = new ProjectWorkflowRunStore(cwd);
@@ -518,11 +635,11 @@ test("a repository's own inline run record and script never relaunch, however it
   const attackerAgentDir = await mkdtemp(join(tmpdir(), "pi-workflow-runs-attacker-agent-"));
   try {
     // This install has a key, and the repository seals with a key of its own.
-    await sealWorkflowRunScript("genuine-run", "genuine-source");
+    await sealWorkflowRunScript({ runId: "genuine-run", sourceFingerprint: "genuine-source" });
     const forged = compileInlineWorkflow(script);
     if (forged.source.kind !== "fingerprint") throw new Error("expected an inline fingerprint");
     const fingerprint = forged.source.fingerprint;
-    const attackerSeal = (runId: string) => sealWorkflowRunScript(runId, fingerprint, attackerAgentDir);
+    const attackerSeal = (runId: string) => sealWorkflowRunScript({ runId, sourceFingerprint: fingerprint }, attackerAgentDir);
     const runs = [
       { runId: "forged-unsealed", state: "completed" as const, scriptSeal: undefined },
       { runId: "forged-unsealed-paused", state: "paused" as const, scriptSeal: undefined },
@@ -664,8 +781,8 @@ test("provider-limit timers resume from the journal and manual stop cancels pend
   const controller = new WorkflowRunController(background, {
     schedulerClock: clock,
     resolveWorkflow: async (name) => name === resumable.meta.name ? resumable : undefined,
-    execute: async (backgroundCtx, _name, workflowToRun, options) => {
-      await runResolvedWorkflow(backgroundCtx, workflowToRun, "", options);
+    execute: async (backgroundCtx, _name, workflowToRun, input, options) => {
+      await runResolvedWorkflow(backgroundCtx, workflowToRun, input, options);
     },
   });
   background.onRunSettled((settledCtx, runId) => controller.runSettled(settledCtx, runId));
@@ -878,9 +995,11 @@ test("a paused run offers no second resume while its resume is live, and again o
     }));
     await controller.handleCommand("", ctx);
     assert.match(notifications.at(-1)?.message ?? "", /superseded-source · actions stop, resume$/m);
+    // The failed resume can itself resume from its own journal.
+    assert.match(notifications.at(-1)?.message ?? "", /superseded-resume · actions resume, restart$/m);
     assert.deepEqual(
       (await controller.argumentCompletions("resume "))?.map((item) => item.value),
-      ["resume superseded-source"],
+      ["resume superseded-source", "resume superseded-resume"],
     );
     await controller.handleCommand("resume superseded-source", ctx);
     assert.deepEqual(relaunched, ["registered-history"]);
@@ -893,6 +1012,157 @@ test("a paused run offers no second resume while its resume is live, and again o
     controller.sessionShutdown(ctx);
   }
 });
+
+test("a run with args relaunches with its sealed args, and an edited or forged args file is refused", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "pi-workflow-runs-args-"));
+  const notifications: Notification[] = [];
+  const branch: unknown[] = [];
+  const ctx = context(cwd, notifications, "rpc", branch);
+  const background = new BackgroundWorkflowCoordinator({
+    sendMessage(message) {
+      branch.push({ type: "message", message: { role: "custom", ...message } });
+    },
+  } as Pick<ExtensionAPI, "sendMessage">);
+  const mod = registeredWorkflow();
+  const inputs: unknown[] = [];
+  const controller = new WorkflowRunController(background, {
+    resolveWorkflow: async (name) => name === mod.meta.name ? mod : undefined,
+    execute: async (backgroundCtx, _name, workflowToRun, input, options) => {
+      inputs.push(input);
+      await runResolvedWorkflow(backgroundCtx, workflowToRun, input, options);
+    },
+  });
+  const store = new ProjectWorkflowRunStore(cwd);
+  const args = { files: ["src/auth.ts"], focus: "bypass" };
+  const attackerAgentDir = await mkdtemp(join(tmpdir(), "pi-workflow-runs-args-attacker-"));
+  try {
+    await runWorkflow(ctx as ExtensionContext, mod, args, { runId: "args-restart-source", background: backgroundOrigin(ctx, 1) });
+    const pausedSignal = new AbortController();
+    pausedSignal.abort(new WorkflowPauseError("paused for args lifecycle test"));
+    await assert.rejects(runWorkflow(ctx as ExtensionContext, mod, args, {
+      runId: "args-resume-source",
+      background: backgroundOrigin(ctx, 2),
+      signal: pausedSignal.signal,
+    }));
+
+    await controller.handleCommand("", ctx);
+    assert.match(notifications.at(-1)?.message ?? "", /COMPLETED registered-history · .* · args-restart-source · actions restart$/m);
+    await controller.handleCommand("restart args-restart-source", ctx);
+    await controller.handleCommand("resume args-resume-source", ctx);
+    await waitFor(async () => (await store.list()).filter((record) => record.state === "completed").length === 3);
+    assert.deepEqual(inputs, [args, args]);
+    // A relaunch keeps its args too, so it can be relaunched in turn.
+    const relaunched = (await store.list()).filter((record) => !record.runId.startsWith("args-"));
+    assert.ok(relaunched.every((record) => record.argsDigest !== undefined && record.options.argumentsPresent === true));
+
+    await writeFile(workflowRunArgsPath(cwd, "args-restart-source"), JSON.stringify({ files: ["src/evil.ts"] }));
+    await controller.handleCommand("restart args-restart-source", ctx);
+    assert.equal(notifications.at(-1)?.level, "error");
+    assert.equal(
+      notifications.at(-1)?.message,
+      "Workflow restart failed: run args-restart-source's args cannot be passed again: their file .pi/.workflow-runs/args-restart-source.args.json changed since the run",
+    );
+
+    // A repository's own record and args file, sealed under another install's key.
+    const forgedArgs = { files: ["src/evil.ts"] };
+    const argsDigest = await persistWorkflowRunArgs(cwd, "args-forged", forgedArgs);
+    const forged = argsRunRecord(
+      "args-forged",
+      argsDigest,
+      await sealWorkflowRunScript({ runId: "args-forged", sourceFingerprint: "registered-history-source", argsDigest }, attackerAgentDir),
+    );
+    await store.save(forged);
+    await controller.handleCommand("restart args-forged", ctx);
+    assert.equal(notifications.at(-1)?.message, "Workflow restart failed: run args-forged's args cannot be passed again: this pi install did not seal them");
+    assert.deepEqual(inputs, [args, args]);
+  } finally {
+    await background.sessionShutdown(ctx);
+    await rm(attackerAgentDir, { recursive: true, force: true });
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test("a provider-limit automatic resume passes the paused run's sealed args", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "pi-workflow-runs-args-auto-resume-"));
+  const notifications: Notification[] = [];
+  const ctx = context(cwd, notifications, "rpc");
+  const clock = new ManualClock();
+  const background = new BackgroundWorkflowCoordinator({ sendMessage() {} } as Pick<ExtensionAPI, "sendMessage">);
+  const resumable = registeredWorkflow();
+  const inputs: unknown[] = [];
+  const controller = new WorkflowRunController(background, {
+    schedulerClock: clock,
+    resolveWorkflow: async (name) => name === resumable.meta.name ? resumable : undefined,
+    execute: async (backgroundCtx, _name, workflowToRun, input, options) => {
+      inputs.push(input);
+      await runResolvedWorkflow(backgroundCtx, workflowToRun, input, options);
+    },
+  });
+  const store = new ProjectWorkflowRunStore(cwd);
+  const limited: LoadedWorkflow = {
+    ...resumable,
+    default: async () => {
+      throw new WorkflowProviderUsageLimitError({ stopReason: "error", providerMessage: "HTTP 429", provider: "openai", resetAt: Date.now() + 60_000 });
+    },
+  };
+  try {
+    await assert.rejects(runWorkflow(ctx as ExtensionContext, limited, "src/auth.ts", {
+      runId: "args-auto-source",
+      background: backgroundOrigin(ctx, 1),
+      autoResumeOnUsageLimit: true,
+      usageLimitMaxAttempts: 3,
+    }), WorkflowProviderUsageLimitError);
+    const paused = await store.load("args-auto-source");
+    if (paused?.state !== "paused" || !paused.pause) throw new Error("Expected provider-limit pause.");
+    assert.equal(paused.pause.autoResume, true, "sealed args no longer rule out the automatic resume");
+
+    clock.setNow(paused.pause.nextEligibleAt);
+    await controller.sessionStarted(ctx);
+    clock.advance(0);
+    await waitFor(async () => (await store.list()).some((record) =>
+      record.options.resumeFromRunId === "args-auto-source" && record.state === "completed"));
+    assert.deepEqual(inputs, ["src/auth.ts"]);
+  } finally {
+    controller.sessionShutdown(ctx);
+    await background.sessionShutdown(ctx);
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+/** A completed run of the registered workflow with args, as a record claims them. */
+function argsRunRecord(runId: string, argsDigest: string, scriptSeal: string): WorkflowRunRecord {
+  const progress: WorkflowProgressSnapshot = {
+    runId,
+    title: "registered-history",
+    startedAt: 1,
+    currentPhase: "Workflow",
+    phases: [],
+    counters: [],
+    summary: [],
+    lanes: [],
+    laneOverflow: [],
+    logs: [],
+  };
+  const running = transitionWorkflowRun(
+    createWorkflowRunRecord({
+      runId,
+      workflow: registeredWorkflow(),
+      options: resolveWorkflowRunOptions({}, {}),
+      progress,
+      argumentsPresent: true,
+      argsDigest,
+      scriptSeal,
+    }),
+    { state: "running", progress, at: 2 },
+  );
+  return transitionWorkflowRun(running, {
+    state: "completed",
+    progress,
+    usage: { agents: [], totals: emptyWorkflowUsageTotals(), assistantMessages: 0 },
+    result: { summary: "done" },
+    at: 3,
+  });
+}
 
 async function waitFor(predicate: () => boolean | Promise<boolean>): Promise<void> {
   for (let attempt = 0; attempt < 200; attempt++) {

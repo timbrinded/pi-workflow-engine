@@ -29,6 +29,8 @@ export interface WorkflowResultEnvelope {
   readonly perf?: WorkflowPerfDetails;
   readonly runId?: string;
   readonly resumedFromRunId?: string;
+  /** The run whose sealed args this resume reused because its call passed none. */
+  readonly argsReusedFromRunId?: string;
   /** Whether an inline run's script was persisted beside its journal. */
   readonly scriptPersisted?: boolean;
   /** The run's Health block; absent on envelopes persisted before it existed. */
@@ -182,6 +184,7 @@ export function workflowRunReport(input: {
         inline,
         scriptPersisted: run.scriptPath !== undefined,
         argumentsPresent: workflowInputPresent(input.args),
+        argumentsSealed: run.argsSealed === true,
         chainedFrom: run.chainedFrom,
       },
       diagnostics?.counts,

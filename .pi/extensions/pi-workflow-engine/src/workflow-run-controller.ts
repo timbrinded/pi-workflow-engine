@@ -1,3 +1,4 @@
+import { access } from "node:fs/promises";
 import type {
   ExtensionAPI,
   ExtensionCommandContext,
@@ -6,7 +7,7 @@ import type {
 import type { AutocompleteItem } from "@earendil-works/pi-tui";
 import { BackgroundWorkflowCoordinator, remainingTurnBudget, type BackgroundRunTranscript } from "./background-workflows.ts";
 import { backgroundUnavailableResult, startBackgroundWorkflowTool } from "./background-workflow-tool.ts";
-import { validateWorkflowRunId, WORKFLOW_RUNS_DIR } from "./journal.ts";
+import { validateWorkflowRunId, workflowJournalPath, WORKFLOW_RUNS_DIR } from "./journal.ts";
 import { resolveWorkflowRunOptions, type ResolvedWorkflowRunOptions } from "./options.ts";
 import type { LoadedWorkflow } from "./types.ts";
 import {
@@ -27,6 +28,7 @@ import {
   type WorkflowRunLifecycleAction,
 } from "./workflow-run-history.ts";
 import { stopWorkflowRunRecord, workflowRunScriptFile, type WorkflowRunRecord } from "./workflow-run-record.ts";
+import { readSealedWorkflowRunArgs } from "./workflow-run-args.ts";
 import { verifyWorkflowRunScriptSeal } from "./workflow-run-seal.ts";
 import { ProjectWorkflowRunStore, readWorkflowRunScript, type WorkflowRunStore } from "./workflow-run-store.ts";
 import { compileInlineWorkflow, inlineScriptFingerprint } from "./inline-workflow.ts";
@@ -45,10 +47,12 @@ type WorkflowRunCompletionContext = Pick<ExtensionContext, "cwd" | "sessionManag
 interface WorkflowRunControllerDependencies {
   /** The registered workflow a relaunch runs; `ctx` decides which project's saved workflows are visible. */
   readonly resolveWorkflow: (name: string, ctx: ExtensionContext) => Promise<LoadedWorkflow | undefined>;
+  /** `input`: the run's own args from its sealed args file, or "" when it had none. */
   readonly execute: (
     ctx: ExtensionContext,
     name: string,
     workflow: LoadedWorkflow,
+    input: unknown,
     options: ResolvedWorkflowRunOptions,
     remember: (transcript: BackgroundRunTranscript) => void,
   ) => Promise<void>;
@@ -204,7 +208,7 @@ export class WorkflowRunController {
     }
     const { runs } = await this.history(ctx);
     if (!availableWorkflowRunActions(record, runs).includes(action)) {
-      const resumedAs = record.state === "paused" && action === "resume" ? runs.resumedAs.get(runId) : undefined;
+      const resumedAs = action === "resume" ? runs.resumedAs.get(runId) : undefined;
       ctx.ui.notify(
         resumedAs
           ? `Workflow run ${runId} was already resumed as ${resumedAs}.`
@@ -235,7 +239,10 @@ export class WorkflowRunController {
     }
   }
 
-  /** `automatic`: a scheduled provider-limit resume, which continues the original request; else the user's own relaunch. */
+  /**
+   * `automatic`: a scheduled provider-limit resume, which continues the original request; else the user's own relaunch.
+   * A resume, of a paused, failed or stopped run, replays its journal under the same verified source as a new run.
+   */
   private async relaunch(
     ctx: ExtensionContext,
     record: WorkflowRunRecord,
@@ -251,6 +258,13 @@ export class WorkflowRunController {
     ) {
       throw new Error("workflow source changed, so journal replay cannot resume safely");
     }
+    // A pruned journal would fail the resume as it starts, as a new failed run that offers resume again.
+    if (action === "resume" && !await access(workflowJournalPath(ctx.cwd, record.runId)).then(() => true, () => false)) {
+      throw new Error(`run ${record.runId} kept no journal, so it cannot resume; restart it instead`);
+    }
+    const args = await readSealedWorkflowRunArgs(ctx.cwd, record);
+    if (args.kind === "unverified") throw new Error(`run ${record.runId}'s args cannot be passed again: ${args.reason}`);
+    const input = args.kind === "sealed" ? args.input : "";
     const options = resolveWorkflowRunOptions({
       perf: record.options.perf,
       concurrency: record.options.concurrency,
@@ -261,8 +275,9 @@ export class WorkflowRunController {
       autoResumeOnUsageLimit: record.options.autoResumeOnUsageLimit,
       usageLimitMaxAttempts: record.options.usageLimitMaxAttempts,
       usageLimitMaxDelayMs: record.options.usageLimitMaxDelayMs,
-      usageLimitAttempt: action === "resume"
-        ? (record.state === "paused" ? record.pause?.attempt : undefined) ?? record.options.usageLimitAttempt
+      // Only a paused run's resume continues its provider-limit attempts; a failed or stopped run's resume starts afresh.
+      usageLimitAttempt: action === "resume" && record.state === "paused"
+        ? record.pause?.attempt ?? record.options.usageLimitAttempt
         : 0,
       budget: record.options.budget ?? undefined,
       resumeFromRunId: action === "resume" ? record.runId : undefined,
@@ -286,7 +301,7 @@ export class WorkflowRunController {
         turnBudgetRemaining: continues ? remainingTurnBudget([record]) : undefined,
       },
       execute: (backgroundCtx, backgroundOptions, remember) =>
-        this.dependencies.execute(backgroundCtx, workflow.meta.name, workflow, backgroundOptions, remember),
+        this.dependencies.execute(backgroundCtx, workflow.meta.name, workflow, input, backgroundOptions, remember),
     });
     const message = result.content[0].text;
     if (typeof result.details.error === "string") throw new Error(message);
@@ -425,7 +440,7 @@ async function sealedFingerprint(record: WorkflowRunRecord): Promise<string> {
   if (
     fingerprint === undefined
     || record.scriptSeal === undefined
-    || !(await verifyWorkflowRunScriptSeal(record.runId, fingerprint, record.scriptSeal))
+    || !(await verifyWorkflowRunScriptSeal({ runId: record.runId, sourceFingerprint: fingerprint, argsDigest: record.argsDigest }, record.scriptSeal))
   ) {
     throw new Error(unsealedRunMessage(record));
   }

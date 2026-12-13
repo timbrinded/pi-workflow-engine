@@ -116,6 +116,7 @@ export function resolveWorkflowRunOptions(
       0,
     ),
     resumeEditedWorkflow: input.resumeEditedWorkflow === true && hasResumeRunId(input.resumeFromRunId),
+    ...(input.resumeTrust === undefined ? {} : { resumeTrust: hasResumeRunId(input.resumeFromRunId) ? input.resumeTrust : undefined }),
     budget: budget ?? null,
   };
 }
@@ -197,6 +198,7 @@ const WORKFLOW_SWITCH_FLAGS = new Map<string, Partial<WorkflowRunOptions>>([
   ["--inspect", { inspect: true }],
   ["--perf", { perf: true }],
   ["--resume-edited", { resumeEditedWorkflow: true }],
+  ["--resume-trust", { resumeTrust: "unchanged-workspace" }],
   ["--result-viewer", { resultViewer: "open" }],
   ["--review-viewer", { resultViewer: "open" }],
   ["--no-result-viewer", { resultViewer: "skip" }],
@@ -233,6 +235,7 @@ export function parseWorkflowInvocation(input: string): WorkflowInvocation {
     }
   }
   if (options.resumeEditedWorkflow && !options.resumeFromRunId) optionErrors.push("--resume-edited requires --resume <run-id>");
+  if (options.resumeTrust !== undefined && !options.resumeFromRunId) optionErrors.push("--resume-trust requires --resume <run-id>");
   return { name, args: kept.join(" "), options, refreshDiscovery, optionErrors };
 }
 

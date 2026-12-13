@@ -7,7 +7,7 @@ export function workflowArgsText(input: unknown): string {
   return JSON.stringify(input) ?? "";
 }
 
-/** Whether a run had arguments. Run records never keep them, so such a run cannot be relaunched. */
+/** Whether a run had arguments. Run records never keep them: only the run's sealed args file does. */
 export function workflowInputPresent(input: unknown): boolean {
   return input !== undefined && input !== "";
 }

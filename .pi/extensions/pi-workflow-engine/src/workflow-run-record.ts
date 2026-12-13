@@ -19,6 +19,8 @@ import {
   type ScriptErrorSite,
 } from "./run-diagnostics.ts";
 import type { RunHealthDiagnostics } from "./run-health.ts";
+import { isResumeOutcomeKey, RESUME_OUTCOME_KEYS, type ResumeOutcomeKey } from "./resume-accounting.ts";
+import { isResumeTrustOutcome, type ResumeTrustOutcome } from "./resume-trust.ts";
 import type { LoadedWorkflow, WorkflowSourceIdentity } from "./types.ts";
 import { truncateText } from "./text.ts";
 import { emptyWorkflowUsageTotals, isWorkflowUsageSnapshot, type WorkflowUsageSnapshot } from "./usage.ts";
@@ -32,6 +34,7 @@ import { isWorkflowRunScriptSeal } from "./workflow-run-seal.ts";
 
 export const WORKFLOW_RUN_RECORD_VERSION = 1;
 export const WORKFLOW_RUN_SCRIPT_SUFFIX = ".script.js";
+export const WORKFLOW_RUN_ARGS_SUFFIX = ".args.json";
 
 const MAX_RESULT_BYTES = 1 << 20;
 const MAX_RESULT_DEPTH = 64;
@@ -119,6 +122,8 @@ const RUN_DIAGNOSTIC_COUNT_KEYS = [
   "subWorkflowFailures",
   "journaledCalls",
   "unjournaledCalls",
+  "unverifiedCalls",
+  "untrustableCalls",
 ] as const satisfies readonly (keyof RunDiagnosticCounts)[];
 
 /**
@@ -136,6 +141,10 @@ export interface WorkflowRunHealthRecord {
   readonly scriptErrors?: readonly ScriptErrorSite[];
   /** The run's own script line its failure escaped from. */
   readonly failureLine?: number;
+  /** What a run that asked for `resumeTrust` found at its start. */
+  readonly resumeTrust?: ResumeTrustOutcome;
+  /** How a resumed run's agent calls used the journal it resumed, by fixed outcome key, never the reason text. */
+  readonly resume?: Readonly<Partial<Record<ResumeOutcomeKey, number>>>;
 }
 
 interface WorkflowRunRecordBase {
@@ -146,11 +155,16 @@ interface WorkflowRunRecordBase {
   /** An inline run's script, persisted beside the record; prompts in it never enter the record itself. */
   readonly scriptFile?: string;
   /**
-   * This install's HMAC over the run id and source fingerprint, proving the engine recorded the script
-   * rather than a repository shipping it. A run of an inline or saved script relaunches from
-   * `/workflow:runs` only with one.
+   * This install's HMAC over the run id and source fingerprint, and `argsDigest` when present, proving the
+   * engine recorded the script and args rather than a repository shipping them. A run of an inline or saved
+   * script, or one with args, relaunches from `/workflow:runs` only with one.
    */
   readonly scriptSeal?: string;
+  /**
+   * The SHA-256 of the run's args file, `<runId>.args.json` beside the record, which holds the args the record
+   * never does; the seal covers it. Absent when the run had no args or they were not kept.
+   */
+  readonly argsDigest?: string;
   readonly options: PersistedWorkflowRunOptions;
   readonly createdAt: number;
   readonly updatedAt: number;
@@ -161,6 +175,11 @@ interface WorkflowRunRecordBase {
   readonly health?: WorkflowRunHealthRecord;
   /** Runs whose results this run read as `api.fromRuns` (`inputFromRun`), by run id only; absent when none. */
   readonly chainedFrom?: readonly string[];
+  /**
+   * A hash of the Git-visible workspace when the run settled, kept when it journaled unverified calls in a Git
+   * work tree. A resume with `resumeTrust` replays those calls only while the workspace still hashes the same.
+   */
+  readonly workspaceFingerprintAtEnd?: string;
 }
 
 export type WorkflowRunRecord = WorkflowRunRecordBase & (
@@ -174,9 +193,9 @@ export type WorkflowRunRecord = WorkflowRunRecordBase & (
 /** `health` is compacted to its record form: whatever transcript-only detail it carries is dropped. */
 export type WorkflowRunTransition =
   | { readonly state: "running"; readonly progress: WorkflowProgressSnapshot; readonly at?: number }
-  | { readonly state: "paused"; readonly progress: WorkflowProgressSnapshot; readonly message: string; readonly pause?: WorkflowRunPause; readonly health?: RunHealthDiagnostics; readonly at?: number }
-  | { readonly state: "completed"; readonly progress: WorkflowProgressSnapshot; readonly usage: WorkflowUsageSnapshot; readonly result: unknown; readonly health?: RunHealthDiagnostics; readonly at?: number }
-  | { readonly state: "failed" | "stopped"; readonly progress: WorkflowProgressSnapshot; readonly usage: WorkflowUsageSnapshot; readonly error: unknown; readonly health?: RunHealthDiagnostics; readonly at?: number };
+  | { readonly state: "paused"; readonly progress: WorkflowProgressSnapshot; readonly message: string; readonly pause?: WorkflowRunPause; readonly health?: RunHealthDiagnostics; readonly workspaceFingerprintAtEnd?: string; readonly at?: number }
+  | { readonly state: "completed"; readonly progress: WorkflowProgressSnapshot; readonly usage: WorkflowUsageSnapshot; readonly result: unknown; readonly health?: RunHealthDiagnostics; readonly workspaceFingerprintAtEnd?: string; readonly at?: number }
+  | { readonly state: "failed" | "stopped"; readonly progress: WorkflowProgressSnapshot; readonly usage: WorkflowUsageSnapshot; readonly error: unknown; readonly health?: RunHealthDiagnostics; readonly workspaceFingerprintAtEnd?: string; readonly at?: number };
 
 export function createWorkflowRunRecord(input: {
   readonly runId: string;
@@ -188,6 +207,8 @@ export function createWorkflowRunRecord(input: {
   readonly scriptPersisted?: boolean;
   /** The run's script seal; see {@link WorkflowRunRecordBase.scriptSeal}. */
   readonly scriptSeal?: string;
+  /** See {@link WorkflowRunRecordBase.argsDigest}. */
+  readonly argsDigest?: string;
   /** See {@link WorkflowRunRecordBase.chainedFrom}. */
   readonly chainedFrom?: readonly string[];
 }): WorkflowRunRecord {
@@ -201,6 +222,7 @@ export function createWorkflowRunRecord(input: {
     journalFile: `${runId}.jsonl`,
     scriptFile: input.scriptPersisted ? workflowRunScriptFile(runId) : undefined,
     scriptSeal: input.scriptSeal,
+    ...(input.argsDigest === undefined ? {} : { argsDigest: input.argsDigest }),
     options: persistedWorkflowRunOptions(input.options, input.argumentsPresent ?? false),
     createdAt: input.progress.startedAt,
     updatedAt: input.progress.startedAt,
@@ -215,6 +237,11 @@ export function createWorkflowRunRecord(input: {
 /** The persisted script's file name in the runs directory. */
 export function workflowRunScriptFile(runId: string): string {
   return `${runId}${WORKFLOW_RUN_SCRIPT_SUFFIX}`;
+}
+
+/** The persisted args' file name in the runs directory. */
+export function workflowRunArgsFile(runId: string): string {
+  return `${runId}${WORKFLOW_RUN_ARGS_SUFFIX}`;
 }
 
 export function updateWorkflowRunProgress(
@@ -246,6 +273,7 @@ export function transitionWorkflowRun(record: WorkflowRunRecord, transition: Wor
     journalFile: record.journalFile,
     scriptFile: record.scriptFile,
     scriptSeal: record.scriptSeal,
+    argsDigest: record.argsDigest,
     options: record.options,
     createdAt: record.createdAt,
     updatedAt: at,
@@ -254,6 +282,9 @@ export function transitionWorkflowRun(record: WorkflowRunRecord, transition: Wor
     background: record.background,
     health: "health" in transition && transition.health !== undefined ? compactRunHealth(transition.health) : record.health,
     chainedFrom: record.chainedFrom,
+    workspaceFingerprintAtEnd: "workspaceFingerprintAtEnd" in transition && transition.workspaceFingerprintAtEnd !== undefined
+      ? transition.workspaceFingerprintAtEnd
+      : record.workspaceFingerprintAtEnd,
   };
 
   switch (transition.state) {
@@ -435,6 +466,11 @@ function compactRunHealth(health: RunHealthDiagnostics): WorkflowRunHealthRecord
     const count = health.authoring?.[kind];
     if (isFiniteNumber(count) && count > 0) authoring[kind] = count;
   }
+  const resume: Partial<Record<ResumeOutcomeKey, number>> = {};
+  for (const key of RESUME_OUTCOME_KEYS) {
+    const count = health.resume?.[key];
+    if (isFiniteNumber(count) && count > 0) resume[key] = count;
+  }
   const { timing } = health;
   const scriptErrors = (health.scriptErrors ?? []).slice(0, MAX_PERSISTED_SCRIPT_ERRORS).map(compactScriptErrorSite);
   return {
@@ -443,6 +479,8 @@ function compactRunHealth(health: RunHealthDiagnostics): WorkflowRunHealthRecord
     ...(Object.keys(authoring).length > 0 ? { authoring } : {}),
     ...(scriptErrors.length > 0 ? { scriptErrors } : {}),
     ...(isFiniteNumber(health.failureLine) ? { failureLine: health.failureLine } : {}),
+    ...(isResumeTrustOutcome(health.resumeTrust) ? { resumeTrust: health.resumeTrust } : {}),
+    ...(Object.keys(resume).length > 0 ? { resume } : {}),
     timing: timing === undefined ? undefined : {
       wallMs: timing.wallMs,
       agentMs: timing.agentMs,
@@ -610,8 +648,12 @@ export function isWorkflowRunRecord(value: unknown): value is WorkflowRunRecord 
   if (!isPersistedWorkflowIdentity(value.workflow) || !isPersistedWorkflowRunOptions(value.options)) return false;
   if (value.journalFile !== `${value.runId}.jsonl`) return false;
   if (value.scriptFile !== undefined && value.scriptFile !== workflowRunScriptFile(value.runId)) return false;
-  // A seal covers an inline run's persisted script or a saved script, which resolves again by name.
-  if (value.scriptSeal !== undefined && (!isWorkflowRunScriptSeal(value.scriptSeal) || (value.scriptFile === undefined && value.workflow.sourceKind !== "file"))) return false;
+  // A seal covers an inline run's persisted script, a saved script, which resolves again by name, or kept args.
+  if (
+    value.scriptSeal !== undefined
+    && (!isWorkflowRunScriptSeal(value.scriptSeal) || (value.scriptFile === undefined && value.workflow.sourceKind !== "file" && value.argsDigest === undefined))
+  ) return false;
+  if (value.argsDigest !== undefined && (!isSha256Hex(value.argsDigest) || value.options.argumentsPresent !== true)) return false;
   if (!isFiniteNumber(value.createdAt) || !isFiniteNumber(value.updatedAt)) return false;
   if (value.startedAt !== undefined && !isFiniteNumber(value.startedAt)) return false;
   if (value.endedAt !== undefined && !isFiniteNumber(value.endedAt)) return false;
@@ -623,6 +665,7 @@ export function isWorkflowRunRecord(value: unknown): value is WorkflowRunRecord 
   if (value.background !== undefined && !isPersistedWorkflowBackground(value.background)) return false;
   if (value.health !== undefined && !isWorkflowRunHealthRecord(value.health)) return false;
   if (value.chainedFrom !== undefined && !(Array.isArray(value.chainedFrom) && value.chainedFrom.every(isValidRunId))) return false;
+  if (value.workspaceFingerprintAtEnd !== undefined && !isSha256Hex(value.workspaceFingerprintAtEnd)) return false;
   switch (value.state) {
     case "queued":
       return value.endedAt === undefined && value.result === undefined && value.message === undefined && value.pause === undefined;
@@ -722,7 +765,14 @@ function isWorkflowRunHealthRecord(value: unknown): value is WorkflowRunHealthRe
   if (value.authoring !== undefined && !isNumberRecord(value.authoring)) return false;
   if (value.scriptErrors !== undefined && !(Array.isArray(value.scriptErrors) && value.scriptErrors.every(isScriptErrorSite))) return false;
   if (value.failureLine !== undefined && !isFiniteNumber(value.failureLine)) return false;
+  if (value.resumeTrust !== undefined && !isResumeTrustOutcome(value.resumeTrust)) return false;
+  if (value.resume !== undefined && !isNumberRecord(value.resume)) return false;
   return value.timing === undefined || isRunTimingSnapshot(value.timing);
+}
+
+/** A SHA-256 hex digest, the form an end-of-run workspace fingerprint and an args digest take. */
+function isSha256Hex(value: unknown): value is string {
+  return typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
 }
 
 function isScriptErrorSite(value: unknown): value is ScriptErrorSite {
@@ -734,8 +784,9 @@ function isScriptErrorSite(value: unknown): value is ScriptErrorSite {
 
 /**
  * Drop what a later version may add to a record's open vocabularies, so its record still loads here: a row
- * error code this version does not know (the row reads as failed, cause unknown) and a script error site it
- * cannot read. Mutates a value freshly parsed from a record file, before it is validated.
+ * error code this version does not know (the row reads as failed, cause unknown), a script error site it
+ * cannot read, a resume trust outcome it does not know, and a resume outcome key outside its vocabulary.
+ * Mutates a value freshly parsed from a record file, before it is validated.
  */
 export function dropUnknownRunRecordVocabulary(value: unknown): void {
   if (!isRecord(value)) return;
@@ -749,6 +800,14 @@ export function dropUnknownRunRecordVocabulary(value: unknown): void {
   }
   if (isRecord(value.health) && Array.isArray(value.health.scriptErrors)) {
     value.health.scriptErrors = value.health.scriptErrors.filter(isScriptErrorSite);
+  }
+  if (isRecord(value.health) && value.health.resumeTrust !== undefined && !isResumeTrustOutcome(value.health.resumeTrust)) {
+    delete value.health.resumeTrust;
+  }
+  if (isRecord(value.health) && isRecord(value.health.resume)) {
+    for (const key of Object.keys(value.health.resume)) {
+      if (!isResumeOutcomeKey(key)) delete value.health.resume[key];
+    }
   }
 }
 

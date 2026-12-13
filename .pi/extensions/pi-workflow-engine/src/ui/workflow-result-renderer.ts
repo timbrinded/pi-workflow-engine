@@ -273,9 +273,15 @@ function renderInterruptedRun(frame: ResultFrame, status: InterruptedState): str
     const rows = runDetailRows(frame);
     if (rows.length > 0) lines.push("", ...rows);
   }
-  const footer = footerLine(frame, [["/workflow:runs", status === "failed" ? "resume or restart" : "resume"]], {
+  const footer = footerLine(frame, [["/workflow:runs", relaunchHint(view.relaunchActions)]], {
     more: Boolean(view.runId) || (summary !== undefined && clips(summary, innerWidth(frame), COLLAPSED_GENERIC_LINES)),
   });
   if (footer) lines.push(footer);
   return lines;
+}
+
+/** `resume or restart`: the relaunches the run offered when delivered; `run history` when it offered none or did not say. */
+function relaunchHint(actions: unknown): string {
+  const offered = Array.isArray(actions) ? actions.filter((action) => action === "resume" || action === "restart") : [];
+  return offered.length > 0 ? offered.join(" or ") : "run history";
 }

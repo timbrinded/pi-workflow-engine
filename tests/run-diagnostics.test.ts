@@ -91,6 +91,8 @@ test("engine-reported failures are null slots but not script errors; a thrown pr
     subWorkflowFailures: 0,
     journaledCalls: 0,
     unjournaledCalls: 0,
+    unverifiedCalls: 0,
+    untrustableCalls: 0,
   });
 });
 
@@ -425,4 +427,36 @@ test("a child's own fan-out script errors log under the child's namespace", asyn
   assert.ok(progress.snapshot().logs.includes("child: parallel slot 0 threw TypeError: inner"));
   assert.equal(rc.diagnostics.snapshot().counts.scriptErrors, 1);
   assert.equal(rc.diagnostics.snapshot().counts.subWorkflowFailures, 0);
+});
+
+test("a resumed run counts each call's journal outcome under a fixed key, keeping reason text as a transcript example", () => {
+  const diagnostics = new RunDiagnostics({ semaphore: new Semaphore(1), resuming: true });
+  diagnostics.recordResumeOutcome("find:1", { kind: "replayed" });
+  diagnostics.recordResumeOutcome("find:2", { kind: "replayed" });
+  diagnostics.recordResumeOutcome("verify:1", { kind: "invalidated", reason: "repository replay does not support tracked symbolic links: secrets/key.pem" });
+  diagnostics.recordResumeOutcome("verify:2", { kind: "invalidated", reason: "repository replay does not support tracked submodules: vendor/lib" });
+  diagnostics.recordResumeOutcome("judge", { kind: "invalidated", reason: "multiple cached entries match this agent call" });
+
+  const snapshot = diagnostics.snapshot();
+  assert.deepEqual(snapshot.resume, { replayed: 2, ambiguous: 1, "invalidated:unsupported-repository": 2 });
+  // The first call of each key keeps its full reason for the transcript.
+  assert.deepEqual(snapshot.resumeExamples, {
+    ambiguous: "judge: multiple cached entries match this agent call",
+    "invalidated:unsupported-repository": "verify:1: repository replay does not support tracked symbolic links: secrets/key.pem",
+  });
+
+  // A run that resumes nothing accounts nothing.
+  const fresh = diagnosticsFor();
+  fresh.recordResumeOutcome("find:1", { kind: "live-no-entry" });
+  assert.equal(fresh.snapshot().resume, undefined);
+});
+
+test("calls with no resume policy keep up to five distinct label patterns for the transcript", () => {
+  const diagnostics = diagnosticsFor();
+  assert.equal(diagnostics.snapshot().unpolicied, undefined);
+  for (const label of ["find:1", "find:2", "verify:1", "a", "b", "c"]) diagnostics.recordUnpoliciedCall(label);
+  assert.deepEqual(diagnostics.snapshot().unpolicied, { calls: 6, labels: ["find:#", "verify:#", "a", "b", "c"], more: false });
+  diagnostics.recordUnpoliciedCall("c");
+  diagnostics.recordUnpoliciedCall("d");
+  assert.deepEqual(diagnostics.snapshot().unpolicied, { calls: 8, labels: ["find:#", "verify:#", "a", "b", "c"], more: true });
 });
