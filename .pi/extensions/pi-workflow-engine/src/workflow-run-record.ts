@@ -1,7 +1,7 @@
 import { validateWorkflowRunId } from "./journal.ts";
 import { AUTHORING_WARNING_KINDS, type AuthoringWarningKind } from "./authoring-warnings.ts";
 import { isSharedBudgetPoolId } from "./budget.ts";
-import { isAgentErrorCode } from "./error-codes.ts";
+import { isAgentErrorCode, isWorkflowErrorCode } from "./error-codes.ts";
 import { isFiniteNumber, isRecord } from "./guards.ts";
 import {
   type ResolvedWorkflowRunOptions,
@@ -585,6 +585,7 @@ function captureStoredValue(
   state: CaptureState,
   depth: number,
   arrayItem: boolean,
+  errorDetails = false,
 ): WorkflowRunStoredValue | undefined {
   state.nodes += 1;
   if (state.nodes > MAX_RESULT_NODES) throw new WorkflowRunValueError(`result exceeded ${MAX_RESULT_NODES} values`);
@@ -643,11 +644,14 @@ function captureStoredValue(
       const descriptor = descriptors[key]!;
       if (!descriptor.enumerable) continue;
       countResultBytes(state, key);
-      if (isSensitivePersistenceKey(key) || !("value" in descriptor)) {
+      // Settled fan-outs can return an engine error verbatim. Its assistant text is transcript-only.
+      const diagnosticText = errorDetails && (key === "excerpt" || key === "partialText");
+      if (diagnosticText || isSensitivePersistenceKey(key) || !("value" in descriptor)) {
         output[key] = REDACTED;
         continue;
       }
-      const captured = captureStoredValue(descriptor.value, state, depth + 1, false);
+      const details = key === "details" && isWorkflowErrorCode(descriptors.code?.value);
+      const captured = captureStoredValue(descriptor.value, state, depth + 1, false, details);
       if (captured !== undefined) output[key] = captured;
     }
     return output;

@@ -102,6 +102,23 @@ function fakeContext(cwd: string, signal?: AbortSignal): ExtensionContext {
   } as unknown as ExtensionContext;
 }
 
+test("stored settled errors omit assistant text while keeping ordinary result fields and patch paths", () => {
+  const schema = { code: "WORKFLOW_STRUCTURED_OUTPUT_NONCOMPLIANCE", details: { excerpt: "failed answer", repairAttempts: 2 } };
+  const skipped = { code: "WORKFLOW_AGENT_SKIPPED", details: { partialText: "interrupted", patchPath: "changes.patch" } };
+  const article = { details: { excerpt: "public summary" } };
+  const result = captureWorkflowRunResult([{ error: schema }, { error: skipped }, article]);
+  assert.deepEqual(result, {
+    kind: "value",
+    value: [
+      { error: { code: schema.code, details: { excerpt: "[redacted]", repairAttempts: 2 } } },
+      { error: { code: skipped.code, details: { partialText: "[redacted]", patchPath: "changes.patch" } } },
+      article,
+    ],
+  });
+  assert.equal(schema.details.excerpt, "failed answer");
+  assert.equal(skipped.details.partialText, "interrupted");
+});
+
 test("workflow run records enforce queued running paused and terminal transitions", () => {
   const queued = queuedRecord("lifecycle");
   const running = transitionWorkflowRun(queued, { state: "running", progress: progress("lifecycle"), at: 2 });
