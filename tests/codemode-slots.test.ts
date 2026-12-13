@@ -22,10 +22,10 @@ import { Semaphore } from "../.pi/extensions/pi-workflow-engine/src/concurrency.
 type Handler = (event: Record<string, unknown>, ctx: ExtensionContext) => unknown;
 
 /** One subagent session's view of the queue: its handlers, driven with pi-shaped events. */
-function session(slots: Semaphore, signal?: AbortSignal) {
+function session(slots: Semaphore, signal?: AbortSignal, onWait?: (waiting: boolean) => void) {
   const handlers = new Map<string, Handler>();
   const pi = { on: (event: string, handler: Handler) => handlers.set(event, handler) } as unknown as ExtensionAPI;
-  void createCodemodeSlotExtension("codemode", slots)(pi);
+  void createCodemodeSlotExtension("codemode", slots, onWait)(pi);
   const ctx = { signal } as ExtensionContext;
   const emit = (event: string, payload: Record<string, unknown>) => handlers.get(event)?.({ type: event, ...payload }, ctx);
   return {
@@ -60,6 +60,28 @@ test("a third codemode call across sessions waits for a running script instead o
   a.end("a1");
   await third;
   assert.equal(started(), true);
+});
+
+test("a call that queues for a slot reports its wait, and one that finds a slot free reports none", async () => {
+  const slots = new Semaphore(1);
+  const waits: boolean[] = [];
+  const holder = session(slots, undefined, (waiting) => waits.push(waiting));
+  await holder.call("free");
+  assert.equal(waits.length, 0, "a free slot is taken without waiting");
+
+  const queued = session(slots, undefined, (waiting) => waits.push(waiting)).call("queued");
+  await tick();
+  assert.deepEqual(waits, [true]);
+  holder.end("free");
+  await queued;
+  assert.deepEqual(waits, [true, false]);
+
+  const controller = new AbortController();
+  const aborted = session(slots, controller.signal, (waiting) => waits.push(waiting)).call("aborted");
+  await tick();
+  controller.abort(new Error("agent aborted"));
+  await assert.rejects(aborted, /agent aborted/);
+  assert.deepEqual(waits, [true, false, true, false], "an abandoned wait ends too");
 });
 
 test("nested calls and other tools pass through without a slot", async () => {

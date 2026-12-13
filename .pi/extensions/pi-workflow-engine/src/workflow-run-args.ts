@@ -4,7 +4,7 @@ import { dirname, join } from "node:path";
 import { ensureWorkflowRunsDir, validateWorkflowRunId, WORKFLOW_RUNS_DIR } from "./journal.ts";
 import { unknownErrorMessage } from "./unknown-error.ts";
 import { workflowRunArgsFile, type WorkflowRunRecord } from "./workflow-run-record.ts";
-import { verifyWorkflowRunScriptSeal } from "./workflow-run-seal.ts";
+import { verifyWorkflowRunScriptSeal, workflowRunSealInput } from "./workflow-run-seal.ts";
 import { ProjectWorkflowRunStore, type WorkflowRunStore } from "./workflow-run-store.ts";
 
 /** The args a relaunch or resume of a run passes again: none, the run's own, or why they cannot be trusted. */
@@ -45,7 +45,7 @@ export async function readSealedWorkflowRunArgs(cwd: string, record: WorkflowRun
     return { kind: "unverified", reason: argumentsPresent === undefined ? "its record does not say whether it had any" : "the run did not keep them" };
   }
   try {
-    if (!(await verifyWorkflowRunScriptSeal({ runId, sourceFingerprint, argsDigest: digest }, scriptSeal))) {
+    if (!(await verifyWorkflowRunScriptSeal(workflowRunSealInput(record, sourceFingerprint), scriptSeal))) {
       return { kind: "unverified", reason: "this pi install did not seal them" };
     }
   } catch (error) {

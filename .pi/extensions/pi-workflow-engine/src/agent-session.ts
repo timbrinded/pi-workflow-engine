@@ -8,6 +8,7 @@ import {
   type CreateAgentSessionOptions,
   type CreateAgentSessionServicesOptions,
   type ModelRegistry,
+  type SettingsManager,
   type Skill,
   type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
@@ -24,7 +25,20 @@ import {
   MAX_SCHEMA_REPAIR_ATTEMPTS,
   WorkflowStructuredOutputError,
 } from "./structured-output.ts";
-import { providerErrorFromMessages } from "./agent-retry.ts";
+import { providerErrorFromMessages, retryClockNow } from "./agent-retry.ts";
+import { throttleProvider } from "./provider-cooldown.ts";
+import {
+  classifyProviderLimit,
+  lastAssistantError,
+  providerLimitFromMessages,
+  WorkflowProviderUsageLimitError,
+  WorkflowUsageLimitReachedError,
+  type ProviderUsageLimitDetails,
+  type UsageLimitBreaker,
+} from "./provider-usage-limit.ts";
+import { AgentOutputLimit, wrapUpMessage, type AgentTurnVerdict } from "./agent-output-limit.ts";
+import { agentMaxOutputTokens, AgentTurnWatch, type AgentLifecycle, type AgentLifecycleWrapUpReason } from "./agent-lifecycle.ts";
+import { lastAssistantTextExcerpt, salvageStructuredAnswer } from "./agent-salvage.ts";
 import { synchronizeWorkflowModelRuntime } from "./agent-session-providers.ts";
 import { hostToolProxy, isMcpToolName, WorkflowHostToolUnavailableError, type HostToolBridge } from "./host-tools.ts";
 import { matchesAgentToolHint, WorkflowToolHintUnavailableError } from "./tool-capabilities.ts";
@@ -49,8 +63,14 @@ const STRUCTURED_RETURN_VALUE_FRAMING =
 const SCHEMA_REPROMPT =
   `You ended your turn without calling the ${FINAL_TOOL} tool, so no result was recorded. ` +
   `Call ${FINAL_TOOL} now with your final answer as its arguments. Do not reply with plain text.`;
+const EMPTY_REPROMPT = "Your final message was empty, so no result was recorded. Reply now with the output your task asks for.";
 const DEFAULT_SEARCH_BASE_TOOLS = ["read", "bash", "grep", "find", "ls"];
 const RETRY_REASON_CHARS = 160;
+/**
+ * pi's in-session turn retries for a subagent when the user's settings allow fewer: pi's default 3 (2s, 4s, 8s)
+ * lasts ~14s, too short for a rate limit, and an unattended fan-out has no one to press retry. Six reach ~2 minutes.
+ */
+export const SUBAGENT_TURN_RETRIES = 6;
 const RETRY_DISABLED_WARNING =
   "pi auto-retry is disabled (retry.enabled: false in pi settings), so subagents will not retry failed provider turns. " +
   "pi-workflow-engine 0.12.0 and 0.13.0 wrote that setting into ~/.pi/agent/settings.json; remove it unless you disabled retry on purpose.";
@@ -81,8 +101,10 @@ export async function openAgentSession(input: {
   readonly cwd: string;
   readonly model: Model<Api> | undefined;
   readonly label: string;
+  /** The agent's progress row, which says when its codemode calls wait for a slot. */
+  readonly rowId?: number;
 }): Promise<AgentSessionHandle> {
-  const { rc, prompt, opts, cwd, model, label } = input;
+  const { rc, prompt, opts, cwd, model, label, rowId } = input;
   let captured = false;
   let structuredResult: unknown;
   const customTools: ToolDefinition[] = opts.schema
@@ -109,7 +131,7 @@ export async function openAgentSession(input: {
     throwIfAborted(rc.signal);
     const resources = await rc.perf.time(
       "agent.session_resources_ms",
-      () => prepareAgentSessionResources({ rc, prompt, opts, cwd, model, customTools, label }),
+      () => prepareAgentSessionResources({ rc, prompt, opts, cwd, model, customTools, label, rowId }),
     );
     const toolSelection = buildToolSelection(opts, resources.selectedSkills.length > 0);
     session = (
@@ -150,18 +172,99 @@ export async function promptAgentSession(input: {
   readonly label: string;
   readonly rowId: number;
   readonly phase: string;
+  /** The agent's soft deadline and turn limit; unset, only its output is watched. */
+  readonly lifecycle?: AgentLifecycle;
 }): Promise<unknown> {
-  const { rc, handle, prompt, opts, label, rowId, phase } = input;
+  const { rc, handle, prompt, opts, label, rowId, phase, lifecycle } = input;
   const { session } = handle;
   throwIfAborted(rc.signal);
   // pi drops a retried turn's failed message from session.messages; keep it so usage covers every attempt.
   const retriedFailures: AssistantMessage[] = [];
   let lastFailure: AssistantMessage | undefined;
+  // Each message counts toward the budget as it ends; the session's usage record below replaces these counts.
+  const live = rc.usage.openAgent();
+  const outputLimit = new AgentOutputLimit(rc.budget, {
+    reserve: opts.reserve === true,
+    maxOutputTokens: agentMaxOutputTokens(opts.maxOutputTokens),
+    output: () => live.output(),
+  });
+  // The tools a schema agent had before it was narrowed to final_answer, restored before replay validation.
+  let narrowedFrom: readonly string[] | undefined;
+  const narrowToFinalAnswer = () => {
+    narrowedFrom ??= session.getActiveToolNames();
+    session.setActiveToolsByName([FINAL_TOOL]);
+  };
+  let overrun: Error | undefined;
+  // The usage window a turn hit, when the run acts on one: pi would retry a turn whose limit resets hours away.
+  let usageWindow: ProviderUsageLimitDetails | undefined;
+  const actOnTurn = (verdict: AgentTurnVerdict) => {
+    if (verdict.kind === "wrap-up") {
+      rc.progress.log(`${label}: asked to wrap up (${verdict.reason})`);
+      rc.diagnostics.warn("output_wrap_up");
+      // Narrowing takes effect at the next turn, after this turn's tool calls ran with the full set.
+      if (opts.schema) narrowToFinalAnswer();
+      // Sent as an extension's input, so this extension's own input hook ignores it in the subagent session. A
+      // request pi did not queue never reaches the model, so the agent's next tool turn stops it instead.
+      void session.steer(wrapUpMessage(verdict.reason, opts.schema !== undefined), undefined, { source: "extension" }).then(
+        (disposition) => {
+          if (disposition !== "queued") outputLimit.messageDelivered();
+        },
+        () => outputLimit.messageDelivered(),
+      );
+    } else if (verdict.kind === "stop" && overrun === undefined) {
+      overrun = verdict.error;
+      rc.progress.log(`${label}: kept calling tools after it was asked to wrap up; stopping it`);
+      void session.abort().catch(() => undefined);
+    }
+  };
+  // The agent's time and turns ask it to wrap up once, and never stop it: its time limit does.
+  const turns = new AgentTurnWatch(lifecycle?.maxTurns, FINAL_TOOL);
+  let lifecycleAsked = false;
+  const askToWrapUp = (reason: AgentLifecycleWrapUpReason) => {
+    if (lifecycleAsked || overrun !== undefined) return;
+    lifecycleAsked = true;
+    rc.progress.log(`${label}: asked to wrap up (${reason})`);
+    rc.diagnostics.warn("agent_wrap_up");
+    if (opts.schema) narrowToFinalAnswer();
+    void session.steer(wrapUpMessage(reason, opts.schema !== undefined), undefined, { source: "extension" }).catch(() => undefined);
+  };
+  // pi reads a steer when a turn's tool calls have run, and again only once the next turn is prepared; one that
+  // misses both reaches the agent after its next turn, and when that turn was its answer, pi runs one more to read
+  // it. So the soft deadline is put to the agent only while it runs a turn's tool calls, which end before pi reads:
+  // at once, or after its next turn that calls tools.
+  let actingOnTools = false;
+  let deadlinePassed = false;
+  const onSoftDeadline = () => {
+    if (actingOnTools) askToWrapUp("soft deadline");
+    else deadlinePassed = true;
+  };
+  if (lifecycle?.softDeadline.aborted) deadlinePassed = true;
+  else lifecycle?.softDeadline.addEventListener("abort", onSoftDeadline, { once: true });
   const unsubscribe = session.subscribe((event) => {
-    if (event.type === "tool_execution_start" && event.toolName !== FINAL_TOOL) {
+    // Any event is a sign of life; the row shows it at the next redraw, without an update per event.
+    rc.progress.agentActivity(rowId);
+    if (event.type === "turn_end") {
+      // pi awaits this event's listeners before it reads steering for the next turn.
+      actingOnTools = false;
+    } else if (event.type === "tool_execution_start" && event.toolName !== FINAL_TOOL) {
       rc.progress.agentTool(rowId, event.toolName);
-    } else if (event.type === "message_end" && event.message.role === "assistant" && event.message.stopReason === "error") {
-      lastFailure = event.message;
+    } else if (event.type === "message_end") {
+      live.record(event.message);
+      if (event.message.role === "user") outputLimit.messageDelivered();
+      else if (event.message.role === "assistant" && event.message.stopReason === "error") {
+        lastFailure = event.message;
+        const window = noteProviderLimit(rc, event.message);
+        if (window !== undefined && usageWindow === undefined) {
+          usageWindow = window;
+          // Stop the session's own retries: pi also drops a retried turn from its messages, so it is kept here.
+          void session.abort().catch(() => undefined);
+        }
+      } else if (event.message.role === "assistant" && callsToolsBesidesFinalAnswer(event.message)) {
+        actingOnTools = true;
+        actOnTurn(outputLimit.afterToolTurn());
+        const reason = turns.afterToolTurn(event.message) ?? (deadlinePassed ? "soft deadline" : undefined);
+        if (reason !== undefined) askToWrapUp(reason);
+      }
     } else if (event.type === "auto_retry_start") {
       if (lastFailure) retriedFailures.push(lastFailure);
       lastFailure = undefined;
@@ -175,49 +278,86 @@ export async function promptAgentSession(input: {
   });
   const unlinkPromptAbort = linkSessionAbort(rc.signal, session);
   const promptSession = async (text: string) => {
-    await rc.perf.time("agent.prompt_ms", () => raceWithAbort(() => session.prompt(text), rc.signal));
-    const failure = providerErrorFromMessages(session.messages, {
-      pauseOnUsageLimit: rc.pauseOnProviderUsageLimit,
+    // An agent stopped for overrunning its output reports that, however its aborted prompt ended.
+    await rc.perf.time("agent.prompt_ms", () => raceWithAbort(() => session.prompt(text), rc.signal)).catch((error: unknown) => {
+      throw overrun ?? usageWindowError(rc, usageWindow) ?? error;
     });
+    if (overrun) throw overrun;
+    // One classification for both modes, unless a turn's end already noted the window.
+    const limit = usageWindow !== undefined || rc.usageLimit === undefined
+      ? undefined
+      : providerLimitFromMessages(session.messages, retryClockNow(rc.retryScheduler));
+    const window = usageWindowError(rc, usageWindow ?? (limit?.kind === "usage-window" ? limit.details : undefined));
+    if (window) throw window;
+    const failure = providerErrorFromMessages(session.messages);
     if (failure) throw failure;
+  };
+
+  // A re-prompt is a model turn no output limit judges, so none is sent once the budget or the agent's cap is spent.
+  const mayPromptAgain = (why: string): boolean => {
+    const spent = outputLimit.spentReason();
+    if (spent === undefined) return true;
+    rc.progress.log(`${label}: ${why}; not re-prompting (${spent})`);
+    return false;
   };
 
   try {
     await promptSession(
       opts.schema ? `${prompt}\n\nWhen finished, return your result by calling the ${FINAL_TOOL} tool.` : prompt,
     );
-    if (opts.schema && !handle.hasStructuredResult()) {
-      const activeTools = session.getActiveToolNames();
-      for (let attempt = 0; !handle.hasStructuredResult() && attempt < MAX_SCHEMA_REPAIR_ATTEMPTS; attempt++) {
-        throwIfAborted(rc.signal);
-        session.setActiveToolsByName([FINAL_TOOL]);
-        rc.progress.log(`${label}: no final answer; re-prompting (${attempt + 1}/${MAX_SCHEMA_REPAIR_ATTEMPTS})`);
-        rc.perf.counter("agent.structured_reprompt");
-        rc.diagnostics.warn("schema_reprompt");
-        await promptSession(SCHEMA_REPROMPT);
-      }
-      // Narrowing also rebuilds pi's system prompt; restore both so replay validation sees the captured identity.
-      session.setActiveToolsByName(activeTools);
+    let repairs = 0;
+    while (opts.schema && !handle.hasStructuredResult() && repairs < MAX_SCHEMA_REPAIR_ATTEMPTS) {
+      throwIfAborted(rc.signal);
+      if (!mayPromptAgain("no final answer")) break;
+      repairs++;
+      narrowToFinalAnswer();
+      rc.progress.log(`${label}: no final answer; re-prompting (${repairs}/${MAX_SCHEMA_REPAIR_ATTEMPTS})`);
+      rc.perf.counter("agent.structured_reprompt");
+      rc.diagnostics.warn("schema_reprompt");
+      await promptSession(SCHEMA_REPROMPT);
     }
+    // An empty final message is asked for once more in the same session, which keeps what the agent found.
+    if (!opts.schema && !session.getLastAssistantText()) {
+      throwIfAborted(rc.signal);
+      if (mayPromptAgain("empty final message")) {
+        rc.progress.log(`${label}: empty final message; re-prompting`);
+        rc.perf.counter("agent.empty_reprompt");
+        await promptSession(EMPTY_REPROMPT);
+      }
+    }
+    // Narrowing also rebuilds pi's system prompt; restore both so replay validation sees the captured identity.
+    if (narrowedFrom !== undefined) session.setActiveToolsByName([...narrowedFrom]);
 
     throwIfAborted(rc.signal);
     return rc.perf.timeSync(
       "agent.extract_result_ms",
       () => {
         if (!opts.schema) {
-          return session.getLastAssistantText() ?? "";
+          const text = session.getLastAssistantText() ?? "";
+          if (text === "") {
+            rc.progress.log(`${label}: returned an empty result`);
+            rc.diagnostics.warn("empty_result");
+          }
+          return text;
         }
-        if (!handle.hasStructuredResult()) {
-          rc.progress.log(`${label}: no structured answer returned`);
-          rc.perf.counter("agent.structured_missing");
-          rc.diagnostics.warn("schema_exhausted");
-          throw new WorkflowStructuredOutputError(label, MAX_SCHEMA_REPAIR_ATTEMPTS);
+        if (handle.hasStructuredResult()) return handle.structuredResult();
+        // An answer the agent wrote as text instead counts if it passes the schema, as a final_answer call would.
+        const salvaged = salvageStructuredAnswer(session.messages, opts.schema);
+        if (salvaged.found) {
+          rc.progress.log(`${label}: no final_answer call; used the schema-valid answer in its text`);
+          rc.perf.counter("agent.structured_salvaged");
+          rc.diagnostics.warn("structured_salvaged");
+          return salvaged.value;
         }
-        return handle.structuredResult();
+        rc.progress.log(`${label}: no structured answer returned`);
+        rc.perf.counter("agent.structured_missing");
+        rc.diagnostics.warn("schema_exhausted");
+        throw new WorkflowStructuredOutputError(label, repairs, lastAssistantTextExcerpt(session.messages));
       },
     );
   } finally {
     // Detach first: recording publishes usage to the UI and must not be able to skip listener cleanup.
+    lifecycle?.softDeadline.removeEventListener("abort", onSoftDeadline);
     unlinkPromptAbort();
     unsubscribe();
     rc.usage.recordAgentSession({
@@ -226,10 +366,60 @@ export async function promptAgentSession(input: {
       messages: [...retriedFailures, ...session.messages],
       // Options arrive with the phase profile applied, so neither field means nothing routed the agent.
       hostFallback: opts.model === undefined && opts.profile === undefined,
+      live,
     });
   }
 }
 
+
+/**
+ * A turn failed on a provider limit, which pi may still retry: a throttle cools the provider down for new agents,
+ * and in a synchronous run a usage window stops the run admitting any, from the first turn that meets it. Returns
+ * the usage window when the run acts on one, by pausing or by no longer admitting agents.
+ */
+function noteProviderLimit(rc: RunContext, message: AssistantMessage): ProviderUsageLimitDetails | undefined {
+  const failure = lastAssistantError([message]);
+  if (failure === undefined) return undefined;
+  const limit = classifyProviderLimit(failure, retryClockNow(rc.retryScheduler));
+  if (limit?.kind === "throttle") throttleProvider(rc, limit);
+  if (limit?.kind !== "usage-window") return undefined;
+  if (rc.usageLimit?.kind === "breaker") usageLimitReached(rc, rc.usageLimit.breaker, limit.details);
+  return rc.usageLimit === undefined ? undefined : limit.details;
+}
+
+/** The error an agent that hit a usage window throws: a refusal-class error in a synchronous run, a pause in a background one. */
+function usageWindowError(rc: RunContext, window: ProviderUsageLimitDetails | undefined): Error | undefined {
+  if (window === undefined || rc.usageLimit === undefined) return undefined;
+  return rc.usageLimit.kind === "breaker"
+    ? usageLimitReached(rc, rc.usageLimit.breaker, window)
+    : new WorkflowProviderUsageLimitError(window);
+}
+
+/** Stop the synchronous run admitting agents, once, and return the recoverable error the agent that hit it throws. */
+function usageLimitReached(
+  rc: RunContext,
+  breaker: UsageLimitBreaker,
+  details: ProviderUsageLimitDetails,
+): WorkflowUsageLimitReachedError {
+  if (breaker.trip(details)) rc.diagnostics.recordUsageLimit(details, rc.progress);
+  return new WorkflowUsageLimitReachedError(breaker.reached() ?? details, false);
+}
+
+/**
+ * Raise pi's in-session turn retries to {@link SUBAGENT_TURN_RETRIES} for one subagent. The override lives only in
+ * the subagent's own settings manager, a fresh one per session that `applyOverrides` never writes to disk (unlike
+ * `setRetryEnabled`, which saves the user's global settings). Retry the user turned off stays off.
+ */
+export function raiseSubagentTurnRetries(settings: Pick<SettingsManager, "getRetrySettings" | "applyOverrides">): void {
+  const retry = settings.getRetrySettings();
+  if (!retry.enabled || retry.maxRetries <= 0 || retry.maxRetries >= SUBAGENT_TURN_RETRIES) return;
+  settings.applyOverrides({ retry: { maxRetries: SUBAGENT_TURN_RETRIES } });
+}
+
+/** The agent will act on this turn's tool calls: it called a tool other than the terminating final_answer. */
+function callsToolsBesidesFinalAnswer(message: AssistantMessage): boolean {
+  return message.content.some((part) => part.type === "toolCall" && part.name !== FINAL_TOOL);
+}
 
 interface AgentSessionResources {
   readonly selectedSkills: readonly Skill[];
@@ -244,8 +434,9 @@ async function prepareAgentSessionResources(input: {
   readonly model: Model<Api> | undefined;
   readonly customTools: ToolDefinition[];
   readonly label: string;
+  readonly rowId: number | undefined;
 }): Promise<AgentSessionResources> {
-  const { rc, prompt, opts, cwd, model, customTools, label } = input;
+  const { rc, prompt, opts, cwd, model, customTools, label, rowId } = input;
   const commonSessionOptions = (sessionOptions: ToolSessionOptions) => ({
     model,
     thinkingLevel: opts.thinkingLevel,
@@ -278,7 +469,9 @@ async function prepareAgentSessionResources(input: {
     cwd,
     resourceLoaderOptions: {
       ...preparedSkills.resourceLoaderOptions,
-      ...(codemode ? codemodeExtensions() : {}),
+      ...(codemode
+        ? codemodeExtensions(rowId === undefined ? undefined : (waiting) => rc.progress.agentWaiting(rowId, waiting ? "codemode slot" : undefined))
+        : {}),
       // An override, not `appendSystemPrompt`: passing that replaces pi's discovery of the user's APPEND_SYSTEM.md.
       appendSystemPromptOverride: (base) => [...base, opts.schema ? STRUCTURED_RETURN_VALUE_FRAMING : RETURN_VALUE_FRAMING],
     },
@@ -298,6 +491,7 @@ async function prepareAgentSessionResources(input: {
     rc.progress.log(RETRY_DISABLED_WARNING);
     rc.diagnostics.warn("auto_retry_disabled");
   }
+  raiseSubagentTurnRetries(services.settingsManager);
   const selectedSkills = preparedSkills.resolve(services.resourceLoader);
   return {
     selectedSkills,
@@ -319,11 +513,11 @@ async function prepareAgentSessionResources(input: {
  * Its calls queue for the process-wide codemode slots instead of failing at pi's worker limit, so the
  * session runs its tool calls one at a time.
  */
-function codemodeExtensions(): Pick<SessionResourceLoaderOptions, "extensionFactories"> {
+function codemodeExtensions(onWait: ((waiting: boolean) => void) | undefined): Pick<SessionResourceLoaderOptions, "extensionFactories"> {
   return {
     extensionFactories: [
       { name: CODEMODE_TOOL, factory: createCodemodeExtension({ mode: "on" }), replaceable: true },
-      { name: "workflow-codemode-slots", factory: createCodemodeSlotExtension(CODEMODE_TOOL), hidden: true },
+      { name: "workflow-codemode-slots", factory: createCodemodeSlotExtension(CODEMODE_TOOL, undefined, onWait), hidden: true },
     ],
   };
 }

@@ -45,7 +45,12 @@ export function isGitObjectId(value: string): boolean {
   return /^[0-9a-f]{40,64}$/i.test(value);
 }
 
-/** Resolve `git rev-parse --show-toplevel` output to a root that contains `cwd`. */
+/**
+ * Resolve `git rev-parse --show-toplevel` output to a root that contains `cwd`.
+ *
+ * Git prints the root with symlinks resolved, so `cwd` must be a physical path (`realpath`): a cwd
+ * reached through a symlink, such as macOS `/var` for `/private/var`, never sits inside it.
+ */
 export function parseGitTopLevel(output: string, cwd: string): string | undefined {
   const withoutLf = output.endsWith("\n") ? output.slice(0, -1) : output;
   const value = withoutLf.endsWith("\r") ? withoutLf.slice(0, -1) : withoutLf;

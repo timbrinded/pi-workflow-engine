@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "bun:test";
-import { mkdtemp, readFile, writeFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, realpath, writeFile, rm } from "node:fs/promises";
 import { watch } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -211,8 +211,10 @@ for (const status of ["verified", "rejected", "blocked"] as const) {
 
 async function removeLockedWorktrees(cwd: string): Promise<void> {
   const list = execFileSync("git", ["worktree", "list", "--porcelain"], { cwd, encoding: "utf8" });
+  // Git lists worktrees by their real path, which differs from a symlinked tmpdir such as macOS /var.
+  const mainWorktree = await realpath(cwd);
   for (const line of list.split("\n")) {
-    if (!line.startsWith("worktree ") || line.slice(9) === cwd) continue;
+    if (!line.startsWith("worktree ") || line.slice(9) === mainWorktree) continue;
     const path = line.slice(9);
     execFileSync("git", ["worktree", "unlock", path], { cwd });
     execFileSync("git", ["worktree", "remove", "--force", path], { cwd });

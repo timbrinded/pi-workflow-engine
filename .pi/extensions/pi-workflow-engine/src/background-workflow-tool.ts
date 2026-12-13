@@ -8,6 +8,7 @@ import {
 } from "./background-workflows.ts";
 import { createWorkflowRunId, WORKFLOW_RUNS_DIR } from "./journal.ts";
 import type { ResolvedWorkflowRunOptions } from "./options.ts";
+import { BACKGROUND_START_FAILED_ERROR } from "./session-workflow-runs.ts";
 import { unknownErrorMessage } from "./unknown-error.ts";
 import { workflowRunScriptFile } from "./workflow-run-record.ts";
 
@@ -21,10 +22,11 @@ export interface BackgroundWorkflowToolStartInput {
   readonly coordinator: BackgroundWorkflowCoordinator;
   readonly ctx: ExtensionContext;
   readonly name: string;
+  /** Its `turnPool`, when set, is the Dynamax turn pool the run draws on live and its waking delivery continues on. */
   readonly options: ResolvedWorkflowRunOptions;
   /** Deliver the completion with a new agent turn instead of silently. */
   readonly wakeOnComplete?: boolean;
-  /** The wake group, and the Dynamax request and turn pool remainder the run's wake continues. */
+  /** The wake group, and whether the run's wake continues the Dynamax request it started under. */
   readonly delivery?: BackgroundDeliveryOrigin;
   /** When the request the run serves was made; an automatic resume keeps its original run's. Defaults to now. */
   readonly requestedAt?: number;
@@ -67,6 +69,9 @@ export async function startBackgroundWorkflowTool(
       ctx: input.ctx,
       runId,
       name: input.name,
+      // The engine counts the run's spend against the pool live and settles it as the run ends, before the
+      // coordinator delivers it; the coordinator keeps the pool for the turn the delivery wakes.
+      turnPool: input.options.turnPool,
       run: async (signal, onStarted) => {
         await input.execute(
           { ...input.ctx, signal },
@@ -87,7 +92,7 @@ export async function startBackgroundWorkflowTool(
     const message = unknownErrorMessage(error);
     return {
       content: [{ type: "text", text: `Background workflow did not start: ${message}` }],
-      details: { error: "background_start_failed", message, runId },
+      details: { error: BACKGROUND_START_FAILED_ERROR, message, runId },
       isError: true,
     };
   }

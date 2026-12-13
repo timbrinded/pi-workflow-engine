@@ -100,10 +100,10 @@ test("a degraded run names every non-zero outcome, its failures, warnings and re
     "- verify:db [Verify] WORKFLOW_AGENT_TIMEOUT: agent timed out after 600s",
     "- verify:api [Verify] WORKFLOW_STRUCTURED_OUTPUT_NONCOMPLIANCE: no final_answer",
     "- synth [Synthesize] error",
-    "- parallel slot 2 threw TypeError: x is undefined",
+    "- parallel slot index 2 threw TypeError: x is undefined",
     "  at script line 12: return x.y;",
-    "- pipeline items 0, 1, 4 (+2 more) stage 1 threw plain failure at script line 30",
-    "- child: parallel slot 0 threw TypeError: inner",
+    "- pipeline item indexes 0, 1, 4 (+2 more) stage 1 threw plain failure at script line 30",
+    "- child: parallel slot index 0 threw TypeError: inner",
     "  at child script line 5: return t.nope;",
     "Warnings: schema_reprompt ×2, journal_write_failed ×1",
     "Recent log (last 8):",
@@ -130,8 +130,8 @@ test("the record audience keeps counts, codes and script error sites, never mess
   assert.deepEqual(lines, [
     "Health: 0/1 agents ok · 1 failed (WORKFLOW_AGENT_TIMEOUT ×1) · 2 script errors",
     "- verify:db [Verify] WORKFLOW_AGENT_TIMEOUT",
-    "- parallel slot 0 threw a script error at script line 3",
-    "- child: pipeline item 1 stage 2 threw a script error at child script line 7",
+    "- parallel slot index 0 threw a script error at script line 3",
+    "- child: pipeline item index 1 stage 2 threw a script error at child script line 7",
   ]);
   assert.doesNotMatch(lines.join("\n"), /SECRET/);
 
@@ -141,9 +141,9 @@ test("the record audience keeps counts, codes and script error sites, never mess
     quote: (location, script = "script") => `at ${script} line ${location.line}: const sealed = true;`,
   });
   assert.deepEqual(quoted.slice(2), [
-    "- parallel slot 0 threw a script error",
+    "- parallel slot index 0 threw a script error",
     "  at script line 3: const sealed = true;",
-    "- child: pipeline item 1 stage 2 threw a script error at child script line 7",
+    "- child: pipeline item index 1 stage 2 threw a script error at child script line 7",
   ]);
 });
 
@@ -169,19 +169,51 @@ test("failure lines stop at five, and a failed run shows its log even with every
   assert.equal(lines.filter((line) => line.startsWith("- find:")).length, 5);
   assert.equal(lines.at(-1), "- … 2 more failed (the Record lists each agent with its error code)");
 
-  const clean = snapshot({ Find: [row("a")] }, ["run id: x"]);
+  // The result's Run line already names the run, so its log line is left out.
+  const clean = snapshot({ Find: [row("a")] }, ["run id: x", "checked 4 files"]);
   assert.deepEqual(formatRunHealth(clean, undefined, { audience: "transcript", runFailed: true }), [
     "Health: 1/1 agents ok",
     "Recent log (last 1):",
-    "  run id: x",
+    "  checked 4 files",
   ]);
 });
 
+test("a recent log leaves out the lines the result already shows, and keeps the script's own and unlisted failures", () => {
+  const failures = Array.from({ length: 6 }, (_, index) => row(`find:${index}`, { status: "failed", errorCode: "WORKFLOW_PROVIDER_ERROR", error: `503 #${index}` }));
+  const failed = snapshot({ Find: failures }, [
+    "run id: r1 (resuming from r0)",
+    "authoring warning default_tools (find:#): pass tools",
+    ...failures.map((failure, index) => `${failure.label} failed: 503 #${index}`),
+    "pipeline item index 2 stage 2 threw TypeError: found.issues is undefined at script line 8",
+    "child: parallel slot index 0 threw TypeError: inner",
+    "checked 4 files",
+  ]);
+  const diagnostics: RunHealthDiagnostics = {
+    counts: { scriptErrors: 2, nullSlots: 2 },
+    warnings: {},
+    authoring: { default_tools: 1 },
+    scriptErrors: [
+      { kind: "pipeline", indexes: [2], count: 1, stage: 2, name: "TypeError", message: "found.issues is undefined", line: 8 },
+      { kind: "parallel", indexes: [0], count: 1, workflow: "child", name: "TypeError", message: "inner" },
+    ],
+  };
+  const lines = formatRunHealth(failed, diagnostics, { audience: "transcript" });
+
+  assert.deepEqual(lines.slice(lines.indexOf("Recent log (last 2):")), [
+    "Recent log (last 2):",
+    // The sixth failure is folded into "… 1 more failed", so its log line is the only place its message shows.
+    "  find:5 failed: 503 #5",
+    "  checked 4 files",
+  ]);
+
+  // Without an authoring warning in the block, a log line that only looks like one stays.
+  const noAuthoring = formatRunHealth(failed, { ...diagnostics, authoring: {} }, { audience: "transcript" });
+  assert.ok(noAuthoring.includes("  authoring warning default_tools (find:#): pass tools"), noAuthoring.join("\n"));
+});
+
 test("a live run's Health block reads queued and running agents as in progress and leaves the log to its digest", () => {
-  const live = snapshot(
-    { Find: [row("a"), row("b", { status: "running" }), row("c", { status: "queued" }), row("d", { status: "failed", errorCode: "WORKFLOW_PROVIDER_ERROR", error: "503" })] },
-    ["run id: live"],
-  );
+  const rows = [row("a"), row("b", { status: "running" }), row("c", { status: "queued" }), row("d", { status: "failed", errorCode: "WORKFLOW_PROVIDER_ERROR", error: "503" })];
+  const live = snapshot({ Find: rows }, ["run id: live", "d failed: 503", "retrying the batch"]);
   assert.deepEqual(formatRunHealth(live, undefined, { audience: "transcript", live: true }), [
     "Health: 1/4 agents ok · 1 failed (WORKFLOW_PROVIDER_ERROR ×1) · 2 in progress",
     "- d [Find] WORKFLOW_PROVIDER_ERROR: 503",
@@ -191,7 +223,10 @@ test("a live run's Health block reads queued and running agents as in progress a
   assert.deepEqual(formatRunHealth(live, undefined, { audience: "transcript" }).slice(0, 1), [
     "Health: 1/4 agents ok · 1 failed (WORKFLOW_PROVIDER_ERROR ×1) · 2 unfinished",
   ]);
-  assert.match(formatRunHealth(live, undefined, { audience: "transcript" }).join("\n"), /Recent log \(last 1\):\n {2}run id: live/);
+  // Its log leaves out the run id and the failure the block lists.
+  const settledText = formatRunHealth(live, undefined, { audience: "transcript" }).join("\n");
+  assert.match(settledText, /Recent log \(last 1\):\n {2}retrying the batch$/);
+  assert.doesNotMatch(settledText, /run id:|d failed:/);
 });
 
 test("refused rows count apart from failures, and limit refusals are named", () => {
@@ -407,7 +442,7 @@ test("the recovery hint follows the cause: a script fix, a larger budget or agen
   ]);
 
   assert.deepEqual(formatRecoveryHint({ ...inline, scriptPersisted: false }, { scriptErrors: 1 }), [
-    'Next: the script was not persisted, so fix its script errors, then call workflow { script: <the fixed script>, resumeFromRunId: "run-4", resumeEditedWorkflow: true } to resume this run.',
+    'Next: the script was not persisted, so fix its script errors, then call workflow { script: <the fixed script>, resumeFromRunId: "run-4" } to resume this run; without resumeEditedWorkflow: true an edited script\'s calls all run live, so add it only if the user accepts reusing unchanged calls after the edit.',
   ]);
 
   assert.deepEqual(formatRecoveryHint({ ...inline, inline: false }, { refusedBudget: 3, refusedLimit: 1 }), [
@@ -419,4 +454,109 @@ test("the recovery hint follows the cause: a script fix, a larger budget or agen
   assert.deepEqual(formatRecoveryHint({ ...inline, inline: false }, {}, { nextEligibleAt: Date.UTC(2026, 11, 10, 17, 1, 8) }), [
     'Next: after 2026-12-10T17:01:08.000Z, when the provider usage limit lifts, call workflow { name: "probe", resumeFromRunId: "run-4" } to resume this run.',
   ]);
+});
+
+test("a sub-workflow allotment's refusals and agents the budget stopped are named apart, and their recovery says what to change", () => {
+  const run = snapshot({
+    Find: [
+      row("a"),
+      row("b", { status: "failed", errorCode: "WORKFLOW_AGENT_LIMIT_EXCEEDED" }),
+      row("c", { status: "failed", errorCode: "WORKFLOW_BUDGET_EXCEEDED" }),
+    ],
+  });
+  // Two run-budget refusals came before their calls were queued, so they have no row.
+  const diagnostics: RunHealthDiagnostics = {
+    counts: { refusedBudget: 2, refusedLimit: 0, refusedUsageLimit: 0, refusedAllotment: 1, stoppedAtBudget: 1 },
+    warnings: {},
+  };
+  assert.deepEqual(formatRunHealth(run, diagnostics, { audience: "record" }), [
+    "Health: 1/3 agents ok · 1 stopped at budget · 3 refused (2 budget, 1 allotment)",
+  ]);
+  assert.equal(isRunHealthDegraded(snapshot({ Find: [row("a")] }), { counts: { refusedAllotment: 1 }, warnings: {} }), true);
+
+  const inline = { runId: "run-6", name: "probe", inline: true, scriptPersisted: true, argumentsPresent: false };
+  assert.deepEqual(formatRecoveryHint(inline, { refusedAllotment: 1, stoppedAtBudget: 1 }), [
+    "Before resuming: sub-workflow allotments refused 1 call; raise the budget or maxAgents the script passes to api.workflow(ref, args, { budget, maxAgents }), since the run's own budget and maxAgents did not refuse them.",
+    "Before resuming: the output budget stopped 1 running agent, and a resume spends it again on every call that does not replay; ask the user to raise it (a larger +N token in their message).",
+    'Next: make the edits above in .pi/.workflow-runs/run-6.script.js, then call workflow { scriptPath: ".pi/.workflow-runs/run-6.script.js", resumeFromRunId: "run-6" } to resume this run.',
+  ]);
+});
+
+test("calls a script left running are a script bug, so the recovery asks for the missing awaits before it reruns", () => {
+  const inline = { runId: "run-7", name: "probe", inline: true, scriptPersisted: false, argumentsPresent: false };
+  assert.deepEqual(formatRecoveryHint(inline, {}, undefined, { orphaned_call: 3 }), [
+    "Before resuming: 3 agent calls were still running when the script returned, so they stopped without a result; await every call in the script (api.parallel or api.pipeline, not forEach(async ...)).",
+    'Next: the script was not persisted, so make the edits above, then call workflow { script: <the edited script>, resumeFromRunId: "run-7" } to resume this run; without resumeEditedWorkflow: true an edited script\'s calls all run live, so add it only if the user accepts reusing unchanged calls after the edit.',
+  ]);
+  assert.deepEqual(formatRecoveryHint({ ...inline, scriptPersisted: true }, { scriptErrors: 1 }, undefined, { orphaned_call: 1 }), [
+    "Before resuming: 1 agent call was still running when the script returned, so it stopped without a result; await every call in the script (api.parallel or api.pipeline, not forEach(async ...)).",
+    'Next: fix the script errors in .pi/.workflow-runs/run-7.script.js (or the sub-workflow script they name) and make the edits above, then call workflow { scriptPath: ".pi/.workflow-runs/run-7.script.js", resumeFromRunId: "run-7" } to resume this run.',
+  ]);
+});
+
+test("a run whose script reserved part of its budget says how much, in the transcript and the record", () => {
+  const clean = snapshot({ Find: [row("a")] });
+  const reserved: RunHealthDiagnostics = { counts: {}, warnings: {}, budget: { total: 100_000, reserved: 20_000 } };
+
+  for (const audience of ["transcript", "record"] as const) {
+    assert.deepEqual(formatRunHealth(clean, reserved, { audience }), [
+      "Health: 1/1 agents ok",
+      "Budget: 20k of 100k output tokens reserved for reserve: true agents",
+    ]);
+  }
+  assert.equal(isRunHealthDegraded(clean, reserved), false, "a reservation is not a problem");
+});
+
+test("a usage window that stopped a synchronous run names its provider and reset, and its stopped calls count as refused", () => {
+  const stopped = snapshot({
+    Find: [
+      row("a"),
+      row("b", { status: "failed", errorCode: "WORKFLOW_PROVIDER_USAGE_LIMIT" }),
+      row("c", { status: "failed", errorCode: "WORKFLOW_PROVIDER_USAGE_LIMIT" }),
+    ],
+  });
+  const resetAt = Date.UTC(2026, 11, 10, 15);
+  // One more refused call never got a row.
+  const diagnostics: RunHealthDiagnostics = { counts: { refusedUsageLimit: 3 }, warnings: {}, usageLimit: { provider: "anthropic", resetAt } };
+
+  assert.deepEqual(formatRunHealth(stopped, diagnostics, { audience: "record" }), [
+    "Health: 1/3 agents ok · 3 refused (usage limit)",
+    "Provider usage limit: anthropic reached a usage window, so the run started no new agents after it (resets 2026-12-10T15:00:00.000Z)",
+  ]);
+  assert.equal(isRunHealthDegraded(stopped, diagnostics), true);
+  assert.deepEqual(
+    formatRunHealth(stopped, { counts: { refusedUsageLimit: 2, refusedBudget: 1 }, warnings: {}, usageLimit: {} }, { audience: "record" }),
+    [
+      "Health: 1/3 agents ok · 3 refused (1 budget, 2 usage limit)",
+      "Provider usage limit: a provider reached a usage window, so the run started no new agents after it (reset time unknown)",
+    ],
+  );
+
+  // The resume call waits for the reset; with no reset known, the hint says to wait for it.
+  const named = { runId: "run-5", name: "probe", inline: false, scriptPersisted: false, argumentsPresent: false };
+  assert.deepEqual(formatRecoveryHint(named, { refusedUsageLimit: 3 }, { nextEligibleAt: resetAt }), [
+    'Next: after 2026-12-10T15:00:00.000Z, when the provider usage limit lifts, call workflow { name: "probe", resumeFromRunId: "run-5" } to resume this run.',
+  ]);
+  assert.deepEqual(formatRecoveryHint(named, { refusedUsageLimit: 3 }), [
+    "Before resuming: a provider usage limit stopped 3 calls and its reset time is unknown; wait until it lifts.",
+    'Next: call workflow { name: "probe", resumeFromRunId: "run-5" } to resume this run.',
+  ]);
+});
+
+test("provider cooldowns the run met are one line, and are not by themselves a problem", () => {
+  const clean = snapshot({ Find: [row("a"), row("b")] });
+  const cooled: RunHealthDiagnostics = {
+    counts: {},
+    warnings: {},
+    providerCooldowns: [
+      { provider: "anthropic", throttles: 2, waitMs: 45_000 },
+      { provider: "openai", throttles: 0, waitMs: 12_000 },
+    ],
+  };
+
+  assert.deepEqual(formatRunHealth(clean, cooled, { audience: "record" }), [
+    "Health: 2/2 agents ok",
+    "Provider cooldown: anthropic throttled 2×, new agents waited 45s; openai new agents waited 12s",
+  ]);
+  assert.equal(isRunHealthDegraded(clean, cooled), false);
 });

@@ -1,7 +1,8 @@
 import { SessionManager, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { WorkflowAbortError, WorkflowPauseError } from "./cancellation.ts";
+import { createSharedBudgetPool } from "./budget.ts";
+import { formatTurnBudgetLine, type DynamaxTurnBudget } from "./dynamax.ts";
 import { isRecord } from "./guards.ts";
-import { inlineScriptFingerprint } from "./inline-workflow.ts";
 import type { ScriptLineQuoter } from "./run-diagnostics.ts";
 import { formatRecoveryHint, formatRunHealth, isRunHealthDegraded, quoteLine } from "./run-health.ts";
 import { formatScriptLineExcerpt } from "./script-error-location.ts";
@@ -13,15 +14,21 @@ import {
   type WorkflowRunState,
 } from "./workflow-run-record.ts";
 import { updateWorkflowRunDelivery, type WorkflowRunDelivery } from "./workflow-run-background.ts";
+import { readSealedWorkflowRunArgs, type KeptWorkflowRunArgs } from "./workflow-run-args.ts";
 import {
   availableWorkflowRunActions,
   isInlineWorkflowRun,
   retainsSealedArgs,
+  supersedingRuns,
   type WorkflowRunLifecycleAction,
 } from "./workflow-run-history.ts";
-import { verifyWorkflowRunScriptSeal } from "./workflow-run-seal.ts";
 import { WORKFLOW_RESULT_CUSTOM_TYPE, workflowResultMessageDetails } from "./session-workflow-runs.ts";
-import { ProjectWorkflowRunStore, readWorkflowRunScript, type WorkflowRunStore } from "./workflow-run-store.ts";
+import {
+  ProjectWorkflowRunStore,
+  readSealedWorkflowRunScript,
+  type SealedWorkflowRunScript,
+  type WorkflowRunStore,
+} from "./workflow-run-store.ts";
 import { truncateText } from "./text.ts";
 import { formatWorkflowUsageLine } from "./usage.ts";
 import { workflowResultSummary } from "./workflow-execution.ts";
@@ -36,6 +43,8 @@ export interface BackgroundWorkflowStartInput {
   readonly runId: string;
   readonly name: string;
   readonly run: (signal: AbortSignal, onStarted: () => void) => Promise<void>;
+  /** The Dynamax turn pool the run draws on; its waking delivery continues on this pool. */
+  readonly turnPool?: DynamaxTurnBudget;
 }
 
 export interface BackgroundWorkflowResultDetails {
@@ -56,10 +65,13 @@ export interface BackgroundWorkflowResultDetails {
   readonly wakeGroup?: { readonly name: string; readonly runIds: readonly string[] };
 }
 
-/** The Dynamax request a waking delivery continues, with what is left of its turn's output-token pool. */
+/** The Dynamax request a waking delivery continues, with its turn's output-token pool. */
 export interface DynamaxContinuation {
-  /** Absent when the request's turn set no pool. */
-  readonly budgetRemaining?: number;
+  /**
+   * The request's pool, which the woken turn draws on: the live one while this process holds it, else one rebuilt
+   * from its runs' records. Absent when the request's turn set no pool.
+   */
+  readonly pool?: DynamaxTurnBudget;
   /** When the request was made: the newest continuing run's `origin.requestedAt`. */
   readonly requestedAt: number;
 }
@@ -104,6 +116,12 @@ type DynamaxContinuationListener = (ctx: ExtensionContext, continuation: Dynamax
 /** Owns background runs for one extension instance and routes their durable completion delivery. */
 export class BackgroundWorkflowCoordinator {
   private readonly active = new Map<string, ActiveBackgroundRun>();
+  /**
+   * Turn pools by id, with the session they belong to, until it shuts down: the live pool a run this process
+   * started drew on, or one rebuilt from its runs' records, so every later run and woken turn of that request
+   * draws on one account.
+   */
+  private readonly turnPools = new Map<string, { readonly sessionId: string; readonly pool: DynamaxTurnBudget }>();
   private settledListener: BackgroundWorkflowSettledListener | undefined;
   private continuationListener: DynamaxContinuationListener | undefined;
   private readonly pendingDelivery = new Map<string, Set<string>>();
@@ -175,6 +193,7 @@ export class BackgroundWorkflowCoordinator {
       settled: settledPromise,
       isSettled: () => settled,
     });
+    if (input.turnPool) this.turnPools.set(input.turnPool.id, { sessionId, pool: input.turnPool });
 
     await started.promise;
     const record = await this.storeForCwd(input.ctx.cwd).load(input.runId);
@@ -185,6 +204,11 @@ export class BackgroundWorkflowCoordinator {
 
     accepted = true;
     scheduleDelivery();
+  }
+
+  /** Whether the background run executes in this process, from its start, before its record exists, until it settles. */
+  isActive(runId: string): boolean {
+    return this.active.has(runId);
   }
 
   activeRunIds(ctx: Pick<ExtensionContext, "sessionManager">): ReadonlySet<string> {
@@ -199,6 +223,25 @@ export class BackgroundWorkflowCoordinator {
   /** Keep a settled run's transcript text until its delivery is sent. */
   rememberTranscript(runId: string, transcript: BackgroundRunTranscript): void {
     this.transcripts.set(runId, transcript);
+  }
+
+  /**
+   * The turn pool a run drew on, so a resume or woken turn continuing its request draws on the same account: the
+   * live pool while this session holds it, else one rebuilt once from the project's records and kept for the
+   * session (see {@link restoreTurnPool}). Undefined when the run drew on none.
+   */
+  async turnPoolFor(ctx: ExtensionContext, record: WorkflowRunRecord): Promise<DynamaxTurnBudget | undefined> {
+    const ref = record.turnPool;
+    if (ref === undefined) return undefined;
+    const sessionId = ctx.sessionManager.getSessionId();
+    const held = this.turnPools.get(ref.id);
+    if (held?.sessionId === sessionId) return held.pool;
+    const pool = restoreTurnPool(ref, await this.storeForCwd(ctx.cwd).list());
+    // Another lookup may have rebuilt it meanwhile; the first one kept wins, so all of them share one account.
+    const kept = this.turnPools.get(ref.id);
+    if (kept?.sessionId === sessionId) return kept.pool;
+    this.turnPools.set(ref.id, { sessionId, pool });
+    return pool;
   }
 
   onRunSettled(listener: BackgroundWorkflowSettledListener): void {
@@ -325,6 +368,7 @@ export class BackgroundWorkflowCoordinator {
     this.heldTranscripts.delete(sessionId);
     this.carriedRuns.delete(sessionId);
     this.observedRuns.delete(sessionId);
+    for (const [poolId, held] of this.turnPools) if (held.sessionId === sessionId) this.turnPools.delete(poolId);
     const runs = [...this.active.entries()].filter(([, run]) => run.sessionId === sessionId);
     for (const [, run] of runs) {
       run.controller.abort(new WorkflowPauseError());
@@ -412,22 +456,44 @@ export class BackgroundWorkflowCoordinator {
     const delivered = sessionHasBackgroundDelivery(ctx, runId);
     const group = record.background.origin.wakeGroup;
     if (group !== undefined) await this.sendGroupMember(ctx, store, record, group, delivered);
-    else if (!delivered) await this.sendRun(ctx, record);
+    else if (!delivered) await this.sendRun(ctx, store, record);
     await markDelivery(store, runId, { state: "delivered", deliveredAt: Date.now() });
     releaseTranscript();
     return true;
   }
 
-  private async sendRun(ctx: ExtensionContext, record: WorkflowRunRecord): Promise<void> {
+  private async sendRun(ctx: ExtensionContext, store: WorkflowRunStore, record: WorkflowRunRecord): Promise<void> {
     const observed = this.observed(ctx, record.runId);
-    const wake = wakesAgent(record) && !observed;
+    // A run already resumed wakes no one: its resume returned to the host, or delivers on its own.
+    const resumedAs = supersedingRuns(await store.list()).get(record.runId);
+    const wake = wakesAgent(record) && !observed && resumedAs === undefined;
     const content = await this.deliveryText(ctx, record, {
-      // The host already read an observed run's result, so its delivery keeps the summary.
-      ...(observed ? { woken: false } : {}),
+      // The host already read an observed run's outcome, and a resumed run's lives on in its resume, so either
+      // delivery keeps the summary.
+      ...(observed || resumedAs !== undefined ? { woken: false } : {}),
+      ...(resumedAs === undefined ? {} : { resumedAs }),
       stillRunning: wake ? this.stillRunningLines(ctx, new Set([record.runId])) : [],
     });
-    this.send(ctx, content, backgroundResultDetails(record), wake, wake ? dynamaxContinuation([record]) : undefined);
+    this.send(ctx, content, backgroundResultDetails(record, resumedAs), wake, wake ? await this.continuation(ctx, [record]) : undefined);
     this.observedRuns.get(ctx.sessionManager.getSessionId())?.delete(record.runId);
+  }
+
+  /**
+   * The Dynamax request these runs' waking delivery continues, made at the newest continuing run's request time,
+   * on the newest continuing run's turn pool; undefined when none started under Dynamax.
+   */
+  private async continuation(ctx: ExtensionContext, records: readonly WorkflowRunRecord[]): Promise<DynamaxContinuation | undefined> {
+    const continuing = records.flatMap((record) =>
+      record.background?.origin.dynamaxContinuation === true ? [{ record, origin: record.background.origin }] : []
+    );
+    if (continuing.length === 0) return undefined;
+    const requestedAt = Math.max(...continuing.map(({ origin }) => origin.requestedAt));
+    const pooled = continuing
+      .map(({ record }) => record)
+      .filter((record) => record.turnPool !== undefined)
+      .sort((left, right) => right.createdAt - left.createdAt)[0];
+    const pool = pooled === undefined ? undefined : await this.turnPoolFor(ctx, pooled);
+    return pool === undefined ? { requestedAt } : { pool, requestedAt };
   }
 
   private observed(ctx: ExtensionContext, runId: string): boolean {
@@ -464,29 +530,36 @@ export class BackgroundWorkflowCoordinator {
     const others = members.filter((member) => member !== record && this.awaitsMember(member, records)).length;
     // This member paused with an automatic resume still to start, whose run settles in its place.
     const resuming = this.awaitsMember(record, records);
+    const resumedAs = supersedingRuns(records);
     if (others > 0 || resuming) {
       if (delivered) return;
-      const content = await this.deliveryText(ctx, record, { woken: false, note: wakeGroupWaitingNote(group, others, resuming) });
+      // Only a headline: the group's final delivery carries this member's full result and next steps.
+      const note = wakeGroupWaitingNote(group, record.runId, others, resuming);
+      const content = await this.deliveryText(ctx, record, { woken: false, compact: true, note });
       const held = this.heldTranscripts.get(sessionId) ?? new Set<string>();
       held.add(record.runId);
       this.heldTranscripts.set(sessionId, held);
-      this.send(ctx, content, backgroundResultDetails(record), false, undefined);
+      this.send(ctx, content, backgroundResultDetails(record, resumedAs.get(record.runId)), false, undefined);
       return;
     }
 
     const ordered = [...members].sort((left, right) => left.createdAt - right.createdAt);
     const runIds = ordered.map((member) => member.runId);
-    // Members whose results the host already read wake no one; any other member that wakes still does.
-    const wake = ordered.some((member) => wakesAgent(member) && !this.observed(ctx, member.runId));
+    // Members whose outcomes the host already read, or that it already resumed, wake no one; any other member
+    // that wakes still does.
+    const wake = ordered.some((member) => wakesAgent(member) && !this.observed(ctx, member.runId) && !resumedAs.has(member.runId));
     const parts: string[] = [];
-    for (const member of ordered) parts.push(await this.deliveryText(ctx, member, { woken: true }));
+    for (const member of ordered) {
+      const memberResumedAs = resumedAs.get(member.runId);
+      parts.push(await this.deliveryText(ctx, member, { woken: true, ...(memberResumedAs === undefined ? {} : { resumedAs: memberResumedAs }) }));
+    }
     const stillRunning = wake ? this.stillRunningLines(ctx, new Set(runIds)) : [];
     this.send(
       ctx,
       formatWakeGroupDelivery(group, parts, stillRunning),
-      { ...backgroundResultDetails(record), wakeGroup: { name: group, runIds } },
+      { ...backgroundResultDetails(record, resumedAs.get(record.runId)), wakeGroup: { name: group, runIds } },
       wake,
-      wake ? dynamaxContinuation(ordered) : undefined,
+      wake ? await this.continuation(ctx, ordered) : undefined,
     );
     const sessionCarried = this.carriedRuns.get(sessionId) ?? new Set<string>();
     const held = this.heldTranscripts.get(sessionId);
@@ -525,8 +598,14 @@ export class BackgroundWorkflowCoordinator {
   private async deliveryText(ctx: ExtensionContext, record: WorkflowRunRecord, format: BackgroundDeliveryFormat): Promise<string> {
     const transcript = this.transcripts.get(record.runId);
     // After a restart only the record remains, and it keeps script error lines, never their text.
-    const script = transcript === undefined && quotesOwnScript(record) ? await this.readRunScript(ctx.cwd, record) : undefined;
-    return formatBackgroundDelivery(record, backgroundResultDetails(record), transcript, script, format);
+    const script = transcript === undefined ? await readQuotableRunScript(ctx.cwd, record, this.readRunScript) : undefined;
+    // The resume call leaves out args only when they verify, as the workflow tool verifies them.
+    const recovers = format.resumedAs === undefined && format.compact !== true && offersRetainedRunRecovery(record);
+    const keptArgs = recovers ? await readSealedWorkflowRunArgs(ctx.cwd, record) : undefined;
+    return formatBackgroundDelivery(record, backgroundResultDetails(record, format.resumedAs), transcript, script, {
+      ...format,
+      ...(keptArgs === undefined ? {} : { keptArgs }),
+    });
   }
 
   private send(
@@ -538,9 +617,12 @@ export class BackgroundWorkflowCoordinator {
   ): void {
     // Before the message: the turn it starts must already see the request it continues. A session that is not
     // idle steers the message into the turn already running instead, which starts no turn to continue it.
-    if (continuation !== undefined && ctx.isIdle()) this.continuationListener?.(ctx, continuation);
+    const armed = continuation !== undefined && ctx.isIdle();
+    if (armed) this.continuationListener?.(ctx, continuation);
+    // The woken turn continues on the request's pool, so its delivery names what is left, as a tool result does.
+    const text = armed && continuation.pool !== undefined ? `${content}\n${formatTurnBudgetLine(continuation.pool)}` : content;
     this.pi.sendMessage(
-      { customType: WORKFLOW_RESULT_CUSTOM_TYPE, content, display: true, details },
+      { customType: WORKFLOW_RESULT_CUSTOM_TYPE, content: text, display: true, details },
       // Delivery waits for an idle session, and pi steers a message sent while a run starts into that run.
       { triggerTurn: wake },
     );
@@ -548,7 +630,7 @@ export class BackgroundWorkflowCoordinator {
 }
 
 /** How a background run delivers beyond waking: its wake group and the Dynamax request it continues. */
-export type BackgroundDeliveryOrigin = Pick<WorkflowBackgroundOrigin, "wakeGroup" | "dynamaxContinuation" | "turnBudgetRemaining">;
+export type BackgroundDeliveryOrigin = Pick<WorkflowBackgroundOrigin, "wakeGroup" | "dynamaxContinuation">;
 
 export function backgroundOrigin(
   ctx: Pick<ExtensionContext, "sessionManager">,
@@ -561,41 +643,49 @@ export function backgroundOrigin(
     ...(wakeOnComplete ? { ...origin, wakeOnComplete } : origin),
     ...(delivery.wakeGroup === undefined ? {} : { wakeGroup: delivery.wakeGroup }),
     ...(delivery.dynamaxContinuation ? { dynamaxContinuation: true } : {}),
-    ...(delivery.turnBudgetRemaining === undefined ? {} : { turnBudgetRemaining: delivery.turnBudgetRemaining }),
   };
 }
 
 /**
- * What the Dynamax turn pool these runs started from has left once their own output is counted, since a
- * background run's spend is never drawn from the pool; undefined when that turn set none. A resumed run's
- * remainder already counts the run it resumed, so only the newest run of a resume chain counts.
+ * What a turn pool's runs spent, by their records: the sum of every run that drew on it, each counted by its own
+ * output. Runs of one pool may have run at the same time, so no run's view of the pool says what the others
+ * spent; each record's own spend does, whatever overlapped. A resume is a run of its own, whose replayed calls
+ * spent nothing.
  */
-export function remainingTurnBudget(records: readonly WorkflowRunRecord[]): number | undefined {
-  const newest = records.filter((record) => !records.some((other) => other.options.resumeFromRunId === record.runId));
-  const pools = newest.flatMap((record) => record.background?.origin.turnBudgetRemaining ?? []);
-  if (pools.length === 0) return undefined;
-  const spent = newest.reduce((total, record) => total + ((record.usage ?? record.progress.usage)?.totals.output ?? 0), 0);
-  return Math.max(0, Math.min(...pools) - spent);
+export function turnPoolSpent(poolId: string, records: readonly WorkflowRunRecord[]): number {
+  let spent = 0;
+  for (const record of records) {
+    if (record.turnPool?.id !== poolId) continue;
+    spent += Math.max(record.usage?.totals.output ?? 0, record.progress.usage?.totals.output ?? 0);
+  }
+  return spent;
 }
 
-/** The Dynamax request a waking delivery of these runs continues; undefined when none started under Dynamax. */
-function dynamaxContinuation(records: readonly WorkflowRunRecord[]): DynamaxContinuation | undefined {
-  const continuing = records.flatMap((record) => record.background?.origin.dynamaxContinuation === true ? [record.background.origin] : []);
-  if (continuing.length === 0) return undefined;
-  const requestedAt = Math.max(...continuing.map((origin) => origin.requestedAt));
-  const budgetRemaining = remainingTurnBudget(records);
-  return budgetRemaining === undefined ? { requestedAt } : { budgetRemaining, requestedAt };
+/**
+ * The turn pool `ref` names, rebuilt from the project's records for a process that no longer holds it: the same
+ * id and total, having spent what its runs' records say ({@link turnPoolSpent}). Runs that draw on it keep the
+ * id, so a later rebuild counts them too.
+ */
+export function restoreTurnPool(ref: NonNullable<WorkflowRunRecord["turnPool"]>, records: readonly WorkflowRunRecord[]): DynamaxTurnBudget {
+  return createSharedBudgetPool(ref.total, { id: ref.id, spent: turnPoolSpent(ref.id, records) });
 }
 
-/** A wake group member's note while the group waits: how many other members, and its own scheduled resume. */
-function wakeGroupWaitingNote(group: string, others: number, resuming: boolean): string {
+/**
+ * A wake group member's note while the group waits: how many other members, its own scheduled resume, and where
+ * its full result and next steps are.
+ */
+function wakeGroupWaitingNote(group: string, runId: string, others: number, resuming: boolean): string {
   const waiting = resuming
     ? `this run's scheduled resume${others > 0 ? ` and ${others} more ${others === 1 ? "run" : "runs"}` : ""}`
     : `${others} ${others === 1 ? "run" : "runs"}`;
-  return `Wake group ${group}: ${waiting} still to settle; the last to settle delivers every member's result together.`;
+  return [
+    `Wake group ${group}: ${waiting} still to settle; the last to settle delivers every member's result together,`,
+    `with this run's full Health block and next steps (workflow_runs status ${runId} shows them now).`,
+  ].join(" ");
 }
 
-export function backgroundResultDetails(record: WorkflowRunRecord): BackgroundWorkflowResultDetails {
+/** `resumedAs` names the run that already resumed this one, which then offers no second resume. */
+export function backgroundResultDetails(record: WorkflowRunRecord, resumedAs?: string): BackgroundWorkflowResultDetails {
   if (!isDeliverableState(record.state)) throw new Error(`Workflow run ${record.runId} has not finished or paused.`);
   const summary = retainedRunSummary(record);
   return {
@@ -609,8 +699,11 @@ export function backgroundResultDetails(record: WorkflowRunRecord): BackgroundWo
     resumedFromRunId: record.options.resumeFromRunId,
     background: true,
     status: record.state,
-    // Judged from the record alone, as when the run settled: no longer active, and not resumed yet.
-    relaunchActions: availableWorkflowRunActions(record, { activeRunIds: new Set(), resumedAs: new Map() })
+    // Judged as when the run settled: no longer active, and resumed only if `resumedAs` says so.
+    relaunchActions: availableWorkflowRunActions(record, {
+      activeRunIds: new Set(),
+      resumedAs: new Map(resumedAs === undefined ? [] : [[record.runId, resumedAs]]),
+    })
       .filter((action) => action === "resume" || action === "restart"),
   };
 }
@@ -632,12 +725,21 @@ export interface BackgroundDeliveryFormat {
   readonly note?: string;
   /** `Still running in this session:` lines that close the delivery. */
   readonly stillRunning?: readonly string[];
+  /** The run that already resumed this one (see {@link supersedingRuns}), named in place of a resume call. */
+  readonly resumedAs?: string;
+  /** The run's args as {@link readSealedWorkflowRunArgs} read them; without them the resume call asks for them again. */
+  readonly keptArgs?: KeptWorkflowRunArgs;
+  /**
+   * Only the run's headline: its state, Health line, summary, note and record, for a wake group member whose
+   * group's final delivery carries the rest, so the host does not read the same block twice.
+   */
+  readonly compact?: boolean;
 }
 
 /**
  * The host model only sees this text, never `details`. A woken agent acts on it at once, so it gets the
  * result as the synchronous tool path renders it; a silent delivery keeps the summary. Both open with the
- * run's Health block and name the run's files so a later turn can read the retained result.
+ * run's Health block and name the run's files; a later turn reads the retained result with `workflow_runs status`.
  */
 export function formatBackgroundDelivery(
   record: WorkflowRunRecord,
@@ -650,22 +752,30 @@ export function formatBackgroundDelivery(
   const stillRunning = format.stillRunning ?? [];
   const usage = woken && record.state === "completed" ? formatWorkflowUsageLine(record.usage, { models: true }) : undefined;
   // After a restart, the record's script error lines are quoted from the run's sealed script.
-  const quote: ScriptLineQuoter | undefined = script === undefined
-    ? undefined
-    : (location, name) => formatScriptLineExcerpt(script, location, name);
+  const excerpts = recordScriptExcerpts(record, script);
   // In process, the run's own Health block; after a restart, what its record kept.
-  const health = transcript?.health ?? formatRunHealth(record.progress, record.health, { audience: "record", quote });
-  const failureLine = record.health?.failureLine;
-  const excerpt = record.state !== "failed"
-    ? undefined
-    : transcript?.excerpt ?? (quote === undefined || failureLine === undefined ? undefined : quoteLine(quote, failureLine));
-  return [
+  const health = transcript?.health ?? formatRunHealth(record.progress, record.health, { audience: "record", quote: excerpts.quote });
+  const excerpt = record.state === "failed" ? transcript?.excerpt ?? excerpts.failure : undefined;
+  const heading = [
     `## Background workflow: ${details.name}`,
     "",
     // A resume, including an automatic one, has a new run id; name the run the agent started.
     details.resumedFromRunId ? `Run ID: ${details.runId} (resumed from ${details.resumedFromRunId})` : `Run ID: ${details.runId}`,
     `State: ${details.status}`,
     "",
+  ];
+  if (format.compact === true) {
+    return [
+      ...heading,
+      ...health.slice(0, 1),
+      details.summary,
+      ...(format.note === undefined ? [] : [format.note]),
+      "",
+      ...backgroundRunFileLines(record).slice(0, 1),
+    ].join("\n");
+  }
+  return [
+    ...heading,
     ...health,
     "",
     woken ? wokenDeliveryBody(record, details.summary) : details.summary,
@@ -673,7 +783,7 @@ export function formatBackgroundDelivery(
     ...(format.note === undefined ? [] : [format.note]),
     "",
     ...backgroundRunFileLines(record),
-    ...retainedRunRecoveryLines(record),
+    ...(format.resumedAs === undefined ? retainedRunRecoveryLines(record, format.keptArgs) : [`Resumed as: ${format.resumedAs}; check that run instead.`]),
     ...(usage === undefined ? [] : [usage]),
     ...(stillRunning.length === 0 ? [] : ["", ...stillRunning]),
   ].join("\n");
@@ -691,15 +801,27 @@ export function formatWakeGroupDelivery(group: string, members: readonly string[
 }
 
 /**
- * The exact call that resumes a run that failed, paused or lost coverage, from its record. A run the user
- * stopped gets none, nor one still in flight or whose automatic resume is already scheduled.
+ * Whether a retained run gets a recovery call: one that failed, paused or lost coverage. A run the user stopped
+ * gets none, nor one still in flight or whose automatic resume is already scheduled.
  */
-export function retainedRunRecoveryLines(record: WorkflowRunRecord): string[] {
-  if (record.state === "stopped" || record.state === "queued" || record.state === "running") return [];
-  if (record.state === "paused" && record.pause?.autoResume === true) return [];
-  if (record.state === "completed" && !isRunHealthDegraded(record.progress, record.health)) return [];
+export function offersRetainedRunRecovery(record: WorkflowRunRecord): boolean {
+  if (record.state === "stopped" || record.state === "queued" || record.state === "running") return false;
+  if (record.state === "paused" && record.pause?.autoResume === true) return false;
+  if (record.state === "completed" && !isRunHealthDegraded(record.progress, record.health)) return false;
   // A workflow whose source is unverifiable replays nothing, and an internal one no name resolves to.
-  if (record.workflow.sourceKind === "unverifiable") return [];
+  return record.workflow.sourceKind !== "unverifiable";
+}
+
+/** Args a recovery call has not verified: it never promises their reuse. */
+const UNVERIFIED_ARGS: KeptWorkflowRunArgs = { kind: "unverified", reason: "they were not verified" };
+
+/**
+ * The exact call that resumes a run {@link offersRetainedRunRecovery} offers one for, from its record. It leaves
+ * out args only when `keptArgs`, the run's args as {@link readSealedWorkflowRunArgs} read them, verified: the
+ * record's own claim to have sealed them may be a repository's.
+ */
+export function retainedRunRecoveryLines(record: WorkflowRunRecord, keptArgs: KeptWorkflowRunArgs = UNVERIFIED_ARGS): string[] {
+  if (!offersRetainedRunRecovery(record)) return [];
   return formatRecoveryHint(
     {
       runId: record.runId,
@@ -707,12 +829,24 @@ export function retainedRunRecoveryLines(record: WorkflowRunRecord): string[] {
       inline: isInlineWorkflowRun(record),
       scriptPersisted: record.scriptFile !== undefined,
       argumentsPresent: record.options.argumentsPresent,
-      argumentsSealed: retainsSealedArgs(record),
+      argumentsSealed: keptArgs.kind === "sealed",
+      ...(keptArgs.kind === "unverified" && retainsSealedArgs(record) ? { argumentsUnverified: keptArgs.reason } : {}),
       chainedFrom: record.chainedFrom,
     },
     record.health?.counts,
-    record.state === "paused" ? record.pause : undefined,
+    recoveryPause(record),
+    record.health?.warnings,
   );
+}
+
+/**
+ * When the call can be made: a paused run's next eligible time, or the reset of the usage window that stopped a
+ * synchronous run, as its own result said.
+ */
+function recoveryPause(record: WorkflowRunRecord): { readonly nextEligibleAt: number } | undefined {
+  if (record.state === "paused") return record.pause;
+  const resetAt = record.health?.usageLimit?.resetAt;
+  return resetAt === undefined ? undefined : { nextEligibleAt: resetAt };
 }
 
 /** Whether a record names a line of the run's own script that a delivery could quote. */
@@ -728,16 +862,68 @@ function quotesOwnScript(record: WorkflowRunRecord): boolean {
  * and an edited script's lines no longer match the record's, so neither is quoted. Undefined otherwise.
  */
 export async function readSealedRunScript(cwd: string, record: WorkflowRunRecord): Promise<string | undefined> {
-  const fingerprint = record.workflow.sourceFingerprint;
-  if (!isInlineWorkflowRun(record) || fingerprint === undefined || record.scriptFile === undefined || record.scriptSeal === undefined) return undefined;
+  if (!persistsInlineScript(record)) return undefined;
+  const read = await readSealedScriptOrUnsealed(cwd, record);
+  return read.kind === "sealed" ? read.source : undefined;
+}
+
+/**
+ * How this pi install stands to the persisted script an inline run's recovery call would run: `sealed` when it
+ * sealed the run and the file still matches, `edited` when it sealed the run and the file changed since (as
+ * fixing a script error does), `foreign` when no seal of this install covers the run, so the record and script
+ * may have come with the repository. Undefined for a run that persisted no inline script.
+ */
+export async function runScriptProvenance(cwd: string, record: WorkflowRunRecord): Promise<RunScriptProvenance | undefined> {
+  if (!persistsInlineScript(record)) return undefined;
+  const { kind } = await readSealedScriptOrUnsealed(cwd, record);
+  return kind === "unsealed" ? "foreign" : kind === "sealed" ? "sealed" : "edited";
+}
+
+export type RunScriptProvenance = "sealed" | "edited" | "foreign";
+
+function persistsInlineScript(record: WorkflowRunRecord): boolean {
+  return isInlineWorkflowRun(record) && record.scriptFile !== undefined;
+}
+
+/** {@link readSealedWorkflowRunScript}, reading a seal that cannot be checked, such as under a malformed key, as none. */
+async function readSealedScriptOrUnsealed(cwd: string, record: WorkflowRunRecord): Promise<SealedWorkflowRunScript> {
   try {
-    const sealed = { runId: record.runId, sourceFingerprint: fingerprint, argsDigest: record.argsDigest };
-    if (!(await verifyWorkflowRunScriptSeal(sealed, record.scriptSeal))) return undefined;
-    const source = await readWorkflowRunScript(cwd, record.runId);
-    return inlineScriptFingerprint(source) === fingerprint ? source : undefined;
+    return await readSealedWorkflowRunScript(cwd, record);
   } catch {
-    return undefined;
+    return { kind: "unsealed" };
   }
+}
+
+/** What a record's script line numbers quote: the run's own script lines, and a failed run's fatal line. */
+export interface RecordScriptExcerpts {
+  readonly quote?: ScriptLineQuoter;
+  /** A failed run's `at script line N: <text>`, or `at script line N` when its script cannot be quoted. */
+  readonly failure?: string;
+}
+
+/**
+ * Quotes for a record's script line numbers from `script`, the run's sealed script (see {@link
+ * readQuotableRunScript}); without it, a failed run's fatal line still reads `at script line N`.
+ */
+export function recordScriptExcerpts(record: WorkflowRunRecord, script: string | undefined): RecordScriptExcerpts {
+  const quote: ScriptLineQuoter | undefined = script === undefined
+    ? undefined
+    : (location, name) => formatScriptLineExcerpt(script, location, name);
+  const line = record.state === "failed" ? record.health?.failureLine : undefined;
+  const failure = line === undefined ? undefined : (quote === undefined ? undefined : quoteLine(quote, line)) ?? `at script line ${line}`;
+  return { ...(quote === undefined ? {} : { quote }), ...(failure === undefined ? {} : { failure }) };
+}
+
+/**
+ * The run's sealed script, read only when its record names a line of the run's own script to quote; the record
+ * keeps those line numbers, never their text.
+ */
+export async function readQuotableRunScript(
+  cwd: string,
+  record: WorkflowRunRecord,
+  read: (cwd: string, record: WorkflowRunRecord) => Promise<string | undefined> = readSealedRunScript,
+): Promise<string | undefined> {
+  return quotesOwnScript(record) ? await read(cwd, record) : undefined;
 }
 
 function wokenDeliveryBody(record: WorkflowRunRecord, summary: string): string {

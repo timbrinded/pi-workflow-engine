@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { existsSync } from "node:fs";
-import { cp, mkdir, mkdtemp, rm } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
 import { join, resolve, sep } from "node:path";
 import { isGitObjectId, parseGitTopLevel, runGit, type GitCommandOptions } from "./git.ts";
 import { GIT_DIFF_MACHINE_FORMAT } from "./review-diff-target.ts";
@@ -445,19 +445,21 @@ async function createUnbornRepoSnapshot(options: {
   readonly timeoutMs: number;
 }): Promise<void> {
   const { timeoutMs } = options;
+  // Git reports its root with symlinks resolved, so probe from the physical cwd and compare physical paths.
+  const repoCwd = await realpath(options.repoCwd);
   const rootProbe = await runGitCommand({
-    cwd: options.repoCwd,
+    cwd: repoCwd,
     args: ["rev-parse", "--show-toplevel"],
     signal: options.signal,
     timeoutMs,
   });
   if (!rootProbe.ok) throw new Error(rootProbe.error);
-  const sourceRoot = parseGitTopLevel(rootProbe.stdout, options.repoCwd);
+  const sourceRoot = parseGitTopLevel(rootProbe.stdout, repoCwd);
   if (!sourceRoot) throw new Error("unborn repository root probe returned an invalid path");
 
-  const targetRoot = resolve(options.path);
   await rm(options.path, { recursive: true, force: true });
   await mkdir(options.path, { recursive: true });
+  const targetRoot = await realpath(options.path);
   await cp(sourceRoot, options.path, {
     recursive: true,
     force: true,

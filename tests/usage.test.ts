@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "bun:test";
 import {
+  createChildUsageSink,
   createWorkflowUsageRecorder,
   emptyWorkflowUsageTotals,
   formatWorkflowUsageLine,
@@ -75,6 +76,70 @@ test("WorkflowUsageRecorder sums usage and cost across assistant messages", () =
   });
   assert.deepEqual(snapshot.totals, snapshot.agents[0]?.usage);
   assert.deepEqual(snapshot.totals.cost, { input: 0.11, output: 0.22, cacheRead: 0.033, cacheWrite: 0.044, total: 0.407 });
+});
+
+test("a running agent's ended messages count live, and its session record replaces them rather than adding to them", () => {
+  const recorder = createWorkflowUsageRecorder();
+  const first = assistantUsage({ output: 200 });
+  const second = assistantUsage({ output: 30 });
+  const toolResult = { role: "toolResult", content: [], usage: { input: 4, output: 7, cacheRead: 0, cacheWrite: 0, totalTokens: 11, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } };
+  recorder.recordAgentSession({ label: "settled", messages: [assistantUsage({ output: 1000 })] });
+
+  const live = recorder.openAgent();
+  const other = recorder.openAgent();
+  live.record(first);
+  live.record({ role: "user", content: "wrap up" });
+  live.record(toolResult);
+  other.record(second);
+  assert.equal(live.output(), 207);
+  // The budget sees what running agents already spent; the recorded snapshot still holds settled sessions only.
+  assert.equal(recorder.liveOutput(), 1237);
+  assert.equal(recorder.snapshot().totals.output, 1000);
+
+  recorder.recordAgentSession({ label: "live", messages: [first, toolResult], live });
+  assert.equal(recorder.liveOutput(), 1237, "the record replaces the live entry, so nothing counts twice");
+  assert.equal(recorder.snapshot().totals.output, 1207);
+  // An attempt whose messages carried no usage still closes its live entry, and keeps what that entry counted.
+  recorder.recordAgentSession({ label: "other", messages: [], live: other });
+  assert.equal(recorder.liveOutput(), 1237);
+});
+
+test("a session record whose messages pi compacted keeps the output its live entry counted, so spend never drops", () => {
+  const recorder = createWorkflowUsageRecorder();
+  const child = createChildUsageSink(recorder);
+  const live = child.openAgent();
+  // Three ended turns counted live; compaction left only the last of them in `session.messages`.
+  live.record(assistantUsage({ output: 300 }));
+  live.record(assistantUsage({ output: 300 }));
+  const last = assistantUsage({ output: 50 });
+  live.record(last);
+  assert.equal(child.liveOutput(), 650);
+
+  child.recordAgentSession({ label: "compacted", messages: [last], live });
+
+  assert.equal(child.liveOutput(), 650);
+  assert.equal(recorder.liveOutput(), 650);
+  const usage = recorder.snapshot().agents[0]?.usage;
+  assert.equal(usage?.output, 650);
+  assert.equal(usage?.totalTokens, 60 + 600, "the compacted turns' output adds to the total too");
+});
+
+test("a sub-workflow's usage view records into the run's and counts only its own agents' output", () => {
+  const recorder = createWorkflowUsageRecorder();
+  const child = createChildUsageSink(recorder);
+  const sibling = recorder.openAgent();
+  sibling.record(assistantUsage({ output: 500 }));
+
+  const live = child.openAgent();
+  live.record(assistantUsage({ output: 40 }));
+  assert.equal(child.liveOutput(), 40);
+  assert.equal(recorder.liveOutput(), 540);
+
+  child.recordAgentSession({ label: "child", messages: [assistantUsage({ output: 40 }), assistantUsage({ output: 2 })], live });
+  child.recordAgentSession({ label: "classify", messages: [assistantUsage({ output: 8 })] });
+  assert.equal(child.liveOutput(), 50, "the record replaces the child's live entry, so nothing counts twice");
+  assert.equal(recorder.liveOutput(), 550);
+  assert.deepEqual(child.snapshot().agents.map((agent) => agent.label), ["child", "classify"]);
 });
 
 test("WorkflowUsageRecorder ignores non-assistant and malformed messages", () => {

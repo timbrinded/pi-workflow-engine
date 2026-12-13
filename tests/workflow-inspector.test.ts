@@ -375,3 +375,28 @@ test("the agent cursor stays visible while moving through a list taller than the
   inspector.handleInput("g");
   assert.match(text(80), /› ✓ lens-1 /);
 });
+
+test("an idle running agent reads as idle with the skip key; one waiting for a codemode slot says that instead", () => {
+  const live = liveReview();
+  const now = Date.now();
+  const verify = (extra: Partial<AgentRowSnapshot>): WorkflowProgressSnapshot => ({
+    ...live,
+    phases: [
+      ...live.phases.slice(0, 3),
+      { title: "Verify", agents: [{ id: 4, label: "verify:cache.ts", status: "running", startedAt: now - 600_000, toolUses: 1, lastTool: "grep", idleAfterMs: 120_000, ...extra }] },
+    ],
+  });
+  let snapshot = verify({ lastActivityAt: now - 372_000 });
+  const { inspector, text } = createInspector(() => snapshot, { controls: { skipAgent: () => true } });
+  inspector.handleInput("2");
+  inspector.handleInput("G");
+  assert.match(text(120), /› ● cache\.ts .*idle 6m · s skips/);
+  inspector.handleInput(KEY.enter);
+  assert.match(text(120), /status +idle 6m: its session has done nothing since; press s twice to skip it/);
+
+  snapshot = verify({ lastActivityAt: now - 372_000, waitingFor: "codemode slot" });
+  inspector.handleInput(KEY.enter);
+  const waiting = text(120);
+  assert.match(waiting, /› ● cache\.ts .*waiting for codemode slot/);
+  assert.doesNotMatch(waiting, /idle/);
+});

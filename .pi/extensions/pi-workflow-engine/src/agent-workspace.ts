@@ -1,6 +1,6 @@
 import type { AgentExecutionOptions, AgentProgress } from "./agent-runner-types.ts";
 import type { RunDiagnostics } from "./run-diagnostics.ts";
-import type { WorktreeRegistry } from "./worktree.ts";
+import type { WorktreePatch, WorktreeRegistry } from "./worktree.ts";
 
 interface AgentWorkspaceBase {
   readonly cwd: string;
@@ -15,6 +15,8 @@ export interface SharedAgentWorkspace extends AgentWorkspaceBase {
 export interface IsolatedAgentWorkspace extends AgentWorkspaceBase {
   readonly kind: "isolated";
   readonly baselineOid: string;
+  /** The worktree's changes so far, under a signal of the caller's: a failed agent's are salvaged after its own aborted. */
+  capturePatch(signal: AbortSignal): Promise<WorktreePatch | { readonly error: string }>;
 }
 
 export type AgentWorkspace = SharedAgentWorkspace | IsolatedAgentWorkspace;
@@ -77,6 +79,9 @@ export async function createAgentWorkspace(
     kind: "isolated",
     cwd: worktreePath,
     baselineOid: added.baselineOid,
+    async capturePatch(signal) {
+      return await rc.worktrees.capturePatch(worktreePath, added.baselineOid, signal);
+    },
     async wrapResult(result) {
       const patch = await rc.worktrees.capturePatch(worktreePath, added.baselineOid, rc.signal);
       if ("error" in patch) throw new Error(`Failed to capture isolated worktree patch: ${patch.error}`);

@@ -22,7 +22,10 @@ import {
   type ArmedReplayPlan,
   type UnverifiedReplayContract,
 } from "./agent-replay.ts";
+import type { AgentLifecycle } from "./agent-lifecycle.ts";
+import { captureFailedAgentPatch } from "./agent-salvage.ts";
 import { openAgentSession, promptAgentSession, type AgentSessionHandle } from "./agent-session.ts";
+import { abortReason } from "./cancellation.ts";
 import { createAgentWorkspace, type AgentWorkspace } from "./agent-workspace.ts";
 import type { ResumeCallOutcome } from "./resume-accounting.ts";
 import type { AgentResumeBaseContext, RepositoryResumeContext } from "./resume-context.ts";
@@ -42,8 +45,12 @@ export async function executeAgentAttempt(input: {
   readonly admitLiveAgent: () => void;
   /** Accounts why the call runs live, once it is admitted; see {@link AccountResume}. */
   readonly accountResume: AccountResume;
+  readonly lifecycle?: AgentLifecycle;
+  /** The run's signal, beside the agent's own in `rc`: once it aborts, a failed agent's work is not salvaged. */
+  readonly runSignal?: AbortSignal;
+  readonly onFailedPatch: (patch: string) => void;
 }): Promise<AgentAttemptResult> {
-  const { rc, prompt, opts, resumeBaseContext, model, replay, label, rowId, phase, admitLiveAgent, accountResume } = input;
+  const { rc, prompt, opts, resumeBaseContext, model, replay, label, rowId, phase, admitLiveAgent, accountResume, lifecycle } = input;
   // Why the call runs live if it does: each replay check below that fails says so.
   let resume: ResumeCallOutcome = planResumeOutcome(replay, opts);
   let armed: ArmedReplayPlan | undefined;
@@ -69,7 +76,7 @@ export async function executeAgentAttempt(input: {
       if (workspace.kind !== "isolated") throw new Error("Isolated replay created a shared workspace.");
       repositoryBefore = await captureIsolatedRepositoryAfterSetup(rc, prompt, opts, workspace);
     }
-    handle = await openAgentSession({ rc, prompt, opts, cwd: workspace.cwd, model, label });
+    handle = await openAgentSession({ rc, prompt, opts, cwd: workspace.cwd, model, label, rowId });
 
     let contract: AgentReplayContract | undefined;
     if (armed && repositoryBefore) {
@@ -138,19 +145,35 @@ export async function executeAgentAttempt(input: {
       }
     }
 
-    assertWorkflowBudgetAvailable(rc.budget);
+    assertWorkflowBudgetAvailable(rc.budget, opts.reserve === true);
     admitLiveAgent();
     accountResume(resume);
-    const rawResult = await promptAgentSession({
-      rc,
-      handle,
-      prompt,
-      opts,
-      label,
-      rowId,
-      phase,
-    });
-    const result = await workspace.wrapResult(rawResult);
+    let result: unknown;
+    try {
+      const rawResult = await promptAgentSession({
+        rc,
+        handle,
+        prompt,
+        opts,
+        label,
+        rowId,
+        phase,
+        lifecycle,
+      });
+      result = await workspace.wrapResult(rawResult);
+    } catch (error) {
+      // A timeout or skip surfaces as the agent signal's reason, whatever the aborted prompt rejected with.
+      const patch = await captureFailedAgentPatch({
+        rc,
+        runSignal: input.runSignal,
+        error: rc.signal?.aborted ? abortReason(rc.signal) : error,
+        messages: handle.session.messages,
+        workspace,
+        label,
+      });
+      if (patch !== undefined) input.onFailedPatch(patch);
+      throw error;
+    }
     if (!contract) return unverified ? { kind: "live-unverified", result, contract: unverified } : { kind: "live-unrecordable", result };
 
     const validation = await validateReplayContract(rc, contract, handle, workspace);

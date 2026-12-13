@@ -24,10 +24,6 @@ export function isWakeGroup(value: unknown): value is string {
   return typeof value === "string" && WAKE_GROUP_PATTERN.test(value);
 }
 
-function isTurnBudgetRemaining(value: unknown): value is number {
-  return isFiniteNumber(value) && value >= 0;
-}
-
 export function createPersistedWorkflowBackground(
   origin: WorkflowBackgroundOrigin | undefined,
 ): PersistedWorkflowBackground | undefined {
@@ -39,7 +35,6 @@ export function createPersistedWorkflowBackground(
       ...(origin.wakeOnComplete ? { wakeOnComplete: true } : {}),
       ...(isWakeGroup(origin.wakeGroup) ? { wakeGroup: origin.wakeGroup } : {}),
       ...(origin.dynamaxContinuation ? { dynamaxContinuation: true } : {}),
-      ...(isTurnBudgetRemaining(origin.turnBudgetRemaining) ? { turnBudgetRemaining: Math.floor(origin.turnBudgetRemaining) } : {}),
     },
     delivery: { state: "pending" },
   };
@@ -70,7 +65,6 @@ export function isPersistedWorkflowBackground(value: unknown): value is Persiste
   if (origin.wakeOnComplete !== undefined && typeof origin.wakeOnComplete !== "boolean") return false;
   if (origin.wakeGroup !== undefined && !isWakeGroup(origin.wakeGroup)) return false;
   if (origin.dynamaxContinuation !== undefined && typeof origin.dynamaxContinuation !== "boolean") return false;
-  if (origin.turnBudgetRemaining !== undefined && !isTurnBudgetRemaining(origin.turnBudgetRemaining)) return false;
   switch (value.delivery.state) {
     case "pending":
       return true;

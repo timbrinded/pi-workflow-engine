@@ -3,7 +3,16 @@ import { truncateToWidth, visibleWidth, type Component } from "@earendil-works/p
 import type { AgentRowSnapshot, PhaseSnapshot, WorkflowProgressSnapshot } from "../progress-types.ts";
 import { formatCount } from "../text.ts";
 import { compactUsage, dot, fit, GLYPH, joinParts, keyHints, progressBar, spread, type ThemeColor } from "./kit.ts";
-import { countAgents, finishedAgents, formatDuration, formatElapsed, type WorkflowStatusCounts } from "./workflow-format.ts";
+import {
+  agentIdleMs,
+  countAgents,
+  finishedAgents,
+  formatDuration,
+  formatElapsed,
+  formatIdle,
+  formatWaiting,
+  type WorkflowStatusCounts,
+} from "./workflow-format.ts";
 
 /** pi caps string widgets at this many rows; the component keeps to the same budget. */
 const MAX_WIDGET_LINES = 10;
@@ -39,7 +48,7 @@ export function renderWorkflowWidget(snapshot: WorkflowProgressSnapshot, width: 
   const counts = countAgents(snapshot.phases);
   const phases = classifyPhases(snapshot);
   const failureLog = failureLogLine(snapshot, theme);
-  const footer = footerLine(snapshot, workflowInspectorHint(), inner, theme);
+  const footer = footerLine(snapshot, workflowInspectorHint(), hasIdleAgent(snapshot, now), inner, theme);
   const upcoming = upcomingLine(snapshot, theme);
 
   const bodyBudget = MAX_WIDGET_LINES - 2 - (failureLog ? 1 : 0);
@@ -257,12 +266,20 @@ function agentGlyph(agent: AgentRowSnapshot, theme: Theme): string {
   }
 }
 
-/** Running: what it is doing now; done: how much it did; failed: why. */
+/** Running: what it is doing now, or that it waits or idles; done: how much it did; failed: why. */
 function agentDetail(agent: AgentRowSnapshot, now: number, theme: Theme): string {
   const elapsed = agent.startedAt === undefined ? undefined : (agent.doneAt ?? now) - agent.startedAt;
   switch (agent.status) {
-    case "running":
-      return joinParts([agent.lastTool && theme.fg("muted", agent.lastTool), elapsed !== undefined && theme.fg("dim", formatElapsed(elapsed))], theme);
+    case "running": {
+      const waiting = formatWaiting(agent);
+      const idle = agentIdleMs(agent, now);
+      return joinParts([
+        waiting !== undefined && theme.fg("muted", waiting),
+        idle !== undefined && theme.fg("warning", formatIdle(idle)),
+        agent.lastTool && theme.fg("muted", agent.lastTool),
+        elapsed !== undefined && theme.fg("dim", formatElapsed(elapsed)),
+      ], theme);
+    }
     case "done":
       return joinParts([
         agent.toolUses > 0 && theme.fg("dim", plural(agent.toolUses, "tool")),
@@ -308,10 +325,15 @@ function failureLogLine(snapshot: WorkflowProgressSnapshot, theme: Theme): strin
   return `  ${theme.fg("warning", `${GLYPH.warning} ${oneLine(latest)}`)}`;
 }
 
-function footerLine(snapshot: WorkflowProgressSnapshot, inspectorHint: string, width: number, theme: Theme): string {
-  const hint = keyHints([[inspectorHint, "inspect"]], theme);
+/** An idle agent can be skipped from the inspector, so the footer says so while one is. */
+function footerLine(snapshot: WorkflowProgressSnapshot, inspectorHint: string, idle: boolean, width: number, theme: Theme): string {
+  const hint = keyHints([[inspectorHint, idle ? "inspect, s skips an idle agent" : "inspect"]], theme);
   const counters = counterText(snapshot, theme);
   return counters ? spread(`  ${counters}`, hint, width) : spread("", hint, width);
+}
+
+function hasIdleAgent(snapshot: WorkflowProgressSnapshot, now: number): boolean {
+  return snapshot.phases.some((phase) => phase.agents.some((agent) => agentIdleMs(agent, now) !== undefined));
 }
 
 /** `3 files · 3 candidates · 2 confirmed`: zeros hidden, verdict labels lower-cased, duplicates dropped. */

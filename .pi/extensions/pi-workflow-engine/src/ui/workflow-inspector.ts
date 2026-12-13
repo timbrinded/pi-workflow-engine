@@ -25,7 +25,7 @@ import {
   truncatePath,
   type ThemeColor,
 } from "./kit.ts";
-import { countAgents, finishedAgents, formatDuration } from "./workflow-format.ts";
+import { agentIdleMs, countAgents, finishedAgents, formatDuration, formatIdle, formatWaiting } from "./workflow-format.ts";
 import { WORKFLOW_VIEWER_OVERLAY_OPTIONS } from "./workflow-viewer-layout.ts";
 
 /** What the inspector knows about a run beyond its progress snapshot. */
@@ -509,21 +509,27 @@ export class WorkflowInspector {
         const expanded = this.expanded.has(key);
         // Expanded rows carry the full error and tool below, so the inline note would repeat them.
         const skipping = agent.status === "running" && this.skipRequested.has(agent.id);
-        const note = skipping ? th.fg("warning", "skipping…") : expanded ? "" : agentNote(agent, th);
+        const note = skipping ? th.fg("warning", "skipping…") : expanded ? "" : agentNote(agent, now, th);
         const line = `${cursor} ${agentGlyph(agent, th)} ${label}  ${padStartVisible(th.fg("muted", duration), 6)}  ${fit(th.fg("dim", tools), 8)}  ${note}`;
         rows.push({ text: line.trimEnd(), key });
-        if (expanded) rows.push(...this.agentDetails(agent, phase, snapshot, width));
+        if (expanded) rows.push(...this.agentDetails(agent, phase, snapshot, width, now));
       }
     }
     return rows;
   }
 
-  private agentDetails(agent: AgentRowSnapshot, phase: PhaseSnapshot, snapshot: WorkflowProgressSnapshot, width: number): Row[] {
+  private agentDetails(agent: AgentRowSnapshot, phase: PhaseSnapshot, snapshot: WorkflowProgressSnapshot, width: number, now: number): Row[] {
     const th = this.theme;
     const fields: [string, string][] = [];
     if (agent.errorCode) fields.push(["code", th.fg("error", agent.errorCode)]);
     if (agent.error) fields.push(["error", th.fg("error", agent.error)]);
     if (agent.status === "queued") fields.push(["status", th.fg("muted", "queued, waiting for a free agent slot")]);
+    const waiting = formatWaiting(agent);
+    if (waiting !== undefined) fields.push(["status", th.fg("muted", `${waiting}, which another agent's script holds`)]);
+    const idle = agentIdleMs(agent, now);
+    if (idle !== undefined) {
+      fields.push(["status", th.fg("warning", `${formatIdle(idle)}: its session has done nothing since; press s twice to skip it`)]);
+    }
     if (agent.status === "skipped") fields.push(["status", th.fg("warning", "skipped by the user; its result was dropped")]);
     if (agent.lastTool) {
       const calls = agent.toolUses > 1 ? th.fg("dim", ` · last of ${agent.toolUses} tool calls`) : "";
@@ -716,10 +722,14 @@ function agentGlyph(agent: AgentRowSnapshot, theme: Theme): string {
   }
 }
 
-function agentNote(agent: AgentRowSnapshot, theme: Theme): string {
+function agentNote(agent: AgentRowSnapshot, now: number, theme: Theme): string {
   if (agent.status === "failed") return theme.fg("error", failureNote(agent, "failed"));
   if (agent.status === "skipped") return theme.fg("warning", "skipped");
   if (agent.status === "queued") return theme.fg("dim", "queued");
+  const waiting = formatWaiting(agent);
+  if (waiting !== undefined) return theme.fg("muted", waiting);
+  const idle = agentIdleMs(agent, now);
+  if (idle !== undefined) return joinParts([theme.fg("warning", formatIdle(idle)), theme.fg("dim", "s skips")], theme);
   if (agent.status === "running" && agent.lastTool) return theme.fg("dim", agent.lastTool);
   return "";
 }

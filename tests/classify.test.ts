@@ -10,6 +10,7 @@ import {
 } from "../.pi/extensions/pi-workflow-engine/src/classify.ts";
 import { createWorkflowUsageRecorder } from "../.pi/extensions/pi-workflow-engine/src/usage.ts";
 import type { CreateAgentSession, RunContext } from "../.pi/extensions/pi-workflow-engine/src/agent-runner.ts";
+import type { AgentRetryScheduler } from "../.pi/extensions/pi-workflow-engine/src/agent-retry.ts";
 import { parallel, type FanOutReporterFactory } from "../.pi/extensions/pi-workflow-engine/src/concurrency.ts";
 import { createProgress, createRunContext, createTextSession } from "./agent-runner-fixtures.ts";
 
@@ -44,6 +45,7 @@ function classifierRun(input: {
   readonly agentTimeoutMs?: number;
   readonly classify?: ClassifierRegistry["classify"];
   readonly progress?: ReturnType<typeof createProgress>;
+  readonly retryScheduler?: AgentRetryScheduler;
 } = {}): { rc: RunContext; usage: ReturnType<typeof createWorkflowUsageRecorder>; classified: ClassifierModelRef[]; lookups: () => number } {
   const classified: ClassifierModelRef[] = [];
   let lookups = 0;
@@ -69,6 +71,8 @@ function classifierRun(input: {
       budget: createBudget(input.budget ?? null, usage),
       agentTimeoutMs: input.agentTimeoutMs,
       progress: input.progress,
+      // A retry backs off at once, by half its ceiling.
+      retryScheduler: input.retryScheduler ?? { async sleep() {}, random: () => 0.5 },
     }),
     createSession,
     modelRegistry: registry,
@@ -109,7 +113,9 @@ test("a failed classifier call still counts its usage, and a spent budget stops 
   const failed = classifierRun({ result: classifierResult({ stopReason: "error", errorMessage: "rate limited", answers: {} }) });
   await assert.rejects(() => runClassifier(failed.rc, CONTEXT), (error: unknown) =>
     error instanceof WorkflowClassifierError && /classifier error: rate limited/.test(error.message));
-  assert.equal(failed.usage.snapshot().totals.output, 4);
+  // The transient failure was asked again once, and both responses count.
+  assert.equal(failed.classified.length, 2);
+  assert.equal(failed.usage.snapshot().totals.output, 8);
 
   const spent = classifierRun({ budget: 4 });
   await runClassifier(spent.rc, CONTEXT);
@@ -149,19 +155,54 @@ test("a run resolves each classifier route once, however many calls use it", asy
 
 test("classifier failures are attributed, counted, and logged once per code, so a fallback is not a script error", async () => {
   const progress = createProgress();
-  const { rc } = classifierRun({ result: classifierResult({ stopReason: "error", errorMessage: "upstream 500" }), progress });
+  const { rc } = classifierRun({ result: classifierResult({ stopReason: "error", errorMessage: "400 invalid question schema" }), progress });
   const reportFanOut: FanOutReporterFactory = (call) => rc.diagnostics.openFanOut(call, progress);
 
   const results = await parallel([() => runClassifier(rc, CONTEXT), () => runClassifier(rc, CONTEXT)], { reportFanOut });
 
   assert.deepEqual(results, [null, null]);
+  // A failure pi-ai would not retry is not asked again.
   assert.deepEqual(progress.events.filter((event) => event.startsWith("log:")), [
-    "log:classify failed: classify:typesafe/jev-latest: classifier error: upstream 500",
+    "log:classify failed: classify:typesafe/jev-latest: classifier error: 400 invalid question schema",
   ]);
   const { counts } = rc.diagnostics.snapshot();
   assert.equal(counts.classifierFailures, 2);
   assert.equal(counts.nullSlots, 2);
   assert.equal(counts.scriptErrors, 0);
+});
+
+test("a transient classifier failure is asked again once, after a jittered backoff slept outside the slot", async () => {
+  const progress = createProgress();
+  const delays: number[] = [];
+  const slotFreeDuringBackoff: boolean[] = [];
+  let calls = 0;
+  const run: ReturnType<typeof classifierRun> = classifierRun({
+    progress,
+    classify: async () => {
+      calls++;
+      return calls === 1 ? classifierResult({ stopReason: "error", errorMessage: "503 service unavailable", answers: {} }) : classifierResult();
+    },
+    retryScheduler: {
+      async sleep(delayMs) {
+        delays.push(delayMs);
+        // The run's only slot is free while the classifier backs off, so another call can take it.
+        let ran = false;
+        await Promise.race([run.rc.semaphore.run(async () => { ran = true; }), new Promise((resolve) => setTimeout(resolve, 50))]);
+        slotFreeDuringBackoff.push(ran);
+      },
+      random: () => 0.25,
+    },
+  });
+
+  const answers = await runClassifier(run.rc, CONTEXT);
+
+  assert.deepEqual(answers, { duplicate: { type: "bool", probability: 0.9 } });
+  assert.equal(calls, 2);
+  assert.deepEqual(delays, [250]);
+  assert.deepEqual(slotFreeDuringBackoff, [true]);
+  assert.ok(progress.events.includes("log:classify:typesafe/jev-latest: transient classifier failure; retry 1/1 in 250ms"));
+  assert.deepEqual(run.rc.diagnostics.snapshot().warnings, { classify_retry: 1 });
+  assert.equal(run.rc.diagnostics.snapshot().counts.classifierFailures, 0);
 });
 
 test("a host with no classifier configured is a warning, not lost work, so probing for one never degrades a run", async () => {

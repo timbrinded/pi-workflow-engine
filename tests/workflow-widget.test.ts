@@ -210,3 +210,34 @@ test("a background run renders as one fitted line with its short run id and phas
   assert.match(line, /◆ background · code-review 3cfb22c2 · Find 3\/4 · 1 failed · 12s\s+\/workflow:inspector inspect$/);
   assert.doesNotMatch(line, /5434-4359/);
 });
+
+test("a running agent idle past its threshold shows idle time in the warning colour and the footer offers the skip", () => {
+  const idle = agent(1, "find:auth", "running", { startedAt: NOW - 600_000, lastActivityAt: NOW - 372_000, idleAfterMs: 120_000, lastTool: "bash" });
+  const busy = agent(2, "find:db", "running", { startedAt: NOW - 600_000, lastActivityAt: NOW - 5_000, idleAfterMs: 120_000, lastTool: "read" });
+  const lines = renderWorkflowWidget(snapshot([{ title: "Find", agents: [idle, busy] }]), 120, theme);
+
+  const idleLine = lines[lineIndex(lines, /auth/)] ?? "";
+  assert.match(plain(idleLine), /auth\s+idle 6m · bash · 10m/);
+  assert.ok(idleLine.includes(theme.fg("warning", "idle 6m")), "idle time renders in the warning colour");
+  assert.doesNotMatch(plain(lines[lineIndex(lines, /db/)] ?? ""), /idle/);
+  assert.match(plain(lines.at(-1) ?? ""), /inspect, s skips an idle agent\s*$/);
+});
+
+test("a codemode agent waiting for a slot says so instead of reading as idle", () => {
+  const waiting = agent(1, "find:auth", "running", {
+    startedAt: NOW - 600_000,
+    lastActivityAt: NOW - 400_000,
+    idleAfterMs: 120_000,
+    waitingFor: "codemode slot",
+  });
+  const lines = renderWorkflowWidget(snapshot([{ title: "Find", agents: [waiting] }]), 120, theme);
+
+  assert.match(plain(lines[lineIndex(lines, /auth/)] ?? ""), /auth\s+waiting for codemode slot · 10m/);
+  assert.doesNotMatch(plain(lines.join("\n")), /idle/);
+  assert.match(plain(lines.at(-1) ?? ""), /\/workflow:inspector inspect\s*$/);
+});
+
+test("a row without a live idle threshold, as a run record keeps it, never reads as idle", () => {
+  const recorded = agent(1, "find:auth", "running", { startedAt: NOW - 3_600_000 });
+  assert.doesNotMatch(plain(renderWorkflowWidget(snapshot([{ title: "Find", agents: [recorded] }]), 120, theme).join("\n")), /idle/);
+});

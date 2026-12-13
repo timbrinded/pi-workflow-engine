@@ -54,7 +54,7 @@ test("a fan-out logs each distinct script error once with the slots that threw i
   );
 
   assert.deepEqual(results, [null, null, null]);
-  assert.deepEqual(out.logs, ["pipeline items 0, 1, 2 stage 2 threw TypeError: found.items is undefined"]);
+  assert.deepEqual(out.logs, ["pipeline item indexes 0, 1, 2 stage 2 threw TypeError: found.items is undefined"]);
   const snapshot = diagnostics.snapshot();
   assert.equal(snapshot.counts.scriptErrors, 3);
   assert.equal(snapshot.counts.nullSlots, 3);
@@ -79,7 +79,7 @@ test("engine-reported failures are null slots but not script errors; a thrown pr
   ]);
 
   assert.deepEqual(results, [null, null]);
-  assert.deepEqual(out.logs, ["parallel slot 1 threw plain failure"]);
+  assert.deepEqual(out.logs, ["parallel slot index 1 threw plain failure"]);
   assert.equal(diagnostics.isReported("plain failure"), false);
   assert.deepEqual(diagnostics.snapshot().counts, {
     scriptErrors: 1,
@@ -87,6 +87,9 @@ test("engine-reported failures are null slots but not script errors; a thrown pr
     undefinedSlots: 0,
     refusedBudget: 0,
     refusedLimit: 0,
+    refusedUsageLimit: 0,
+    refusedAllotment: 0,
+    stoppedAtBudget: 0,
     classifierFailures: 0,
     subWorkflowFailures: 0,
     journaledCalls: 0,
@@ -105,7 +108,7 @@ test("settled mode still reports script errors but leaves no null slots", async 
     { settled: true },
   );
 
-  assert.deepEqual(out.logs, ["parallel slot 0 threw RangeError: bad index"]);
+  assert.deepEqual(out.logs, ["parallel slot index 0 threw RangeError: bad index"]);
   assert.equal(diagnostics.snapshot().counts.scriptErrors, 1);
   assert.equal(diagnostics.snapshot().counts.nullSlots, 0);
 });
@@ -136,8 +139,8 @@ test("a script-error locator places fan-out errors on a script line; a failing l
     async () => { throw new TypeError("second"); },
   ]);
 
-  assert.deepEqual(located.logs, ["parallel slot 0 threw TypeError: first at script line 41"]);
-  assert.deepEqual(broken.logs, ["parallel slot 0 threw TypeError: second"]);
+  assert.deepEqual(located.logs, ["parallel slot index 0 threw TypeError: first at script line 41"]);
+  assert.deepEqual(broken.logs, ["parallel slot index 0 threw TypeError: second"]);
   assert.deepEqual(diagnostics.snapshot().scriptErrors, [
     { kind: "parallel", indexes: [0], count: 1, line: 41, name: "TypeError", message: "first" },
     { kind: "parallel", indexes: [0], count: 1, name: "TypeError", message: "second" },
@@ -195,6 +198,25 @@ test("refusals are counted every time but logged once per run", () => {
   ]);
   assert.equal(diagnostics.snapshot().counts.refusedBudget, 2);
   assert.equal(diagnostics.snapshot().counts.refusedLimit, 2);
+});
+
+test("a sub-workflow allotment's refusals and agents the budget stopped count apart from the run's refusals", () => {
+  const diagnostics = diagnosticsFor();
+  const out = capture();
+
+  assert.equal(diagnostics.recordRefusal(new WorkflowBudgetExceededError(1_000, 700, { reserved: 300, stopped: true }), out), true);
+  assert.equal(diagnostics.recordRefusal(new WorkflowBudgetExceededError(1_000, 720, { reserved: 300 }), out), true);
+  assert.equal(diagnostics.recordRefusal(new WorkflowBudgetExceededError(50, 60, { scope: "sub-workflow" }), out), true);
+  assert.equal(diagnostics.recordRefusal(new WorkflowAgentLimitError(2, true), out), true);
+  assert.equal(diagnostics.recordRefusal(new WorkflowBudgetExceededError(100, 120, { scope: "agent" }), out), false);
+
+  // The run's budget line says what reserve: true agents still hold, so "spent 700 of 1000" does not read as room.
+  assert.equal(out.logs[0], "budget exhausted (spent 700 of 1000, 300 reserved for reserve: true agents); refusing further agents");
+  const counts = diagnostics.snapshot().counts;
+  assert.deepEqual(
+    [counts.stoppedAtBudget, counts.refusedBudget, counts.refusedAllotment, counts.refusedLimit],
+    [1, 1, 2, 0],
+  );
 });
 
 test("only warning kinds that occurred appear in the snapshot", () => {
@@ -278,7 +300,7 @@ test("an agent cut off by its run stopping gets the stopped code; a provider usa
 
 test("budget refusals before queueing get no rows, are counted, and log once per run", async () => {
   const progress = tracker();
-  const exhausted: WorkflowBudget = { total: 100, spent: () => 250, remaining: () => 0 };
+  const exhausted: WorkflowBudget = { total: 100, spent: () => 250, remaining: () => 0, reserve: () => 0, reserved: () => 0 };
   const rc = createRunContext({ createSession: TEXT_SESSION, progress, budget: exhausted });
   const mod = workflowModule("refused", async (api) =>
     await api.parallel([1, 2, 3].map((index) => () => api.agent("work", { label: `work:${index}` }))),
@@ -301,7 +323,13 @@ test("a budget refusal after queueing fails its row with the budget code and log
   const progress = tracker();
   let checks = 0;
   // Passes the pre-queue check, then refuses inside the concurrency slot.
-  const budget: WorkflowBudget = { total: 10, spent: () => 10, remaining: () => (checks++ === 0 ? 1 : 0) };
+  const budget: WorkflowBudget = {
+    total: 10,
+    spent: () => 10,
+    remaining: () => (checks++ === 0 ? 1 : 0),
+    reserve: () => 0,
+    reserved: () => 0,
+  };
   const rc = createRunContext({ createSession: TEXT_SESSION, progress, budget });
 
   await assert.rejects(runAgent(rc, "work", { label: "late" }), WorkflowBudgetExceededError);
@@ -373,7 +401,7 @@ test("a script error inside api.parallel is logged with its slot and counted", a
 
   assert.deepEqual(await runWorkflowWithContext(rc, progress, mod, "", contextOpts()), ["ok", null]);
 
-  assert.ok(progress.snapshot().logs.includes("parallel slot 1 threw TypeError: found.items is undefined"));
+  assert.ok(progress.snapshot().logs.includes("parallel slot index 1 threw TypeError: found.items is undefined"));
   assert.equal(rc.diagnostics.snapshot().counts.scriptErrors, 1);
 });
 
@@ -390,7 +418,7 @@ test("a workflow's script-error locator maps its fan-out errors to a script line
 
   await runWorkflowWithContext(rc, progress, mod, "", contextOpts());
 
-  assert.ok(progress.snapshot().logs.includes("pipeline item 0 stage 1 threw TypeError: bad stage at script line 12"));
+  assert.ok(progress.snapshot().logs.includes("pipeline item index 0 stage 1 threw TypeError: bad stage at script line 12"));
 });
 
 test("a failed sub-workflow inside a fan-out is attributed to the child, not counted as a script error", async () => {
@@ -424,7 +452,7 @@ test("a child's own fan-out script errors log under the child's namespace", asyn
 
   assert.deepEqual(await runWorkflowWithContext(rc, progress, parent, "", contextOpts(async () => child)), [null]);
 
-  assert.ok(progress.snapshot().logs.includes("child: parallel slot 0 threw TypeError: inner"));
+  assert.ok(progress.snapshot().logs.includes("child: parallel slot index 0 threw TypeError: inner"));
   assert.equal(rc.diagnostics.snapshot().counts.scriptErrors, 1);
   assert.equal(rc.diagnostics.snapshot().counts.subWorkflowFailures, 0);
 });

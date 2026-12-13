@@ -16,7 +16,7 @@ const candidate: AdvisoryCandidate = { summary: "Wrong condition", category: "bu
 function apiFor(handler: (prompt: string, options: AgentOptions) => unknown): WorkflowApi {
   return { agent: (async (prompt: string, options: AgentOptions = {}) => handler(prompt, options)) as WorkflowApi["agent"],
     parallel: bindParallel({}), pipeline, phase() {}, log() {}, progress() {}, args: "", input: "", fromRuns: {}, cwd: process.cwd(), signal: undefined,
-    budget: { total: null, spent: () => 0, remaining: () => Infinity }, agents: { max: 64, remaining: () => 64 }, workflow: async () => undefined,
+    budget: { total: null, spent: () => 0, remaining: () => Infinity, reserve: () => 0, reserved: () => 0 }, agents: { max: 64, remaining: () => 64 }, workflow: async () => undefined,
     classify: async () => {
       throw new Error("no classifier is configured in this test");
     } };

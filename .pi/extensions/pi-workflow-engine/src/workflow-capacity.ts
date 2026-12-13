@@ -5,6 +5,7 @@ import {
   type ResolvedWorkflowModelProfile,
   type ResolvedWorkflowModelProfiles,
 } from "./model-profiles.ts";
+import { globalConcurrencyCap } from "./global-concurrency.ts";
 import { resolveWorkflowRunOptions } from "./options.ts";
 import { formatDuration } from "./ui/workflow-format.ts";
 import { unknownErrorMessage } from "./unknown-error.ts";
@@ -20,6 +21,8 @@ export interface WorkflowCapacity {
   readonly concurrency: number;
   readonly maxAgents: number;
   readonly agentTimeoutMs: number;
+  /** How many agents may run at once across every workflow run in this pi process, as one such run sees it. */
+  readonly globalConcurrency: number;
   /** Each profile's route, or why the profile config does not load. */
   readonly profiles: ResolvedWorkflowModelProfiles | { readonly error: string };
   /** The classifier `api.classify()` picks by default as `provider/id`; null when none has credentials, undefined when unchecked. */
@@ -42,6 +45,8 @@ export async function resolveWorkflowCapacity(ctx: WorkflowCapacityContext, prob
     concurrency: options.concurrency,
     maxAgents: options.maxAgents,
     agentTimeoutMs: options.agentTimeoutMs,
+    // Reads only the environment, so the cached line holds for the whole session.
+    globalConcurrency: globalConcurrencyCap(options.concurrency),
     profiles: resolveProfiles(ctx),
     classifier,
     gitWorkTree,
@@ -54,8 +59,12 @@ export async function resolveWorkflowCapacity(ctx: WorkflowCapacityContext, prob
  */
 export function formatWorkflowCapacityLine(capacity: WorkflowCapacity): string {
   const { profiles } = capacity;
+  // The process-wide cap defaults to at least the run's concurrency, so it binds one run only when the user set it lower.
+  const atOnce = capacity.globalConcurrency < capacity.concurrency
+    ? `${capacity.concurrency} at once (concurrency), but at most ${capacity.globalConcurrency} at once across every workflow run in this pi process (PI_WORKFLOW_GLOBAL_CONCURRENCY)`
+    : `${capacity.concurrency} at once (concurrency)`;
   const parts = [
-    `per run, at most ${capacity.maxAgents} agents in all (maxAgents) and ${capacity.concurrency} at once (concurrency), each stopped after ${formatDuration(capacity.agentTimeoutMs)}`,
+    `per run, at most ${capacity.maxAgents} agents in all (maxAgents) and ${atOnce}, each stopped after ${formatDuration(capacity.agentTimeoutMs)}`,
     "error" in profiles
       ? `model profiles do not load, so every run fails until /workflow:models fixes them: ${profiles.error}`
       : `profiles ${WORKFLOW_MODEL_PROFILE_NAMES.map((name) => `${name} = ${formatProfileRoute(profiles[name])}`).join(", ")}`,

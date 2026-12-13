@@ -72,7 +72,13 @@ export class WorkflowInspections implements LiveWorkflowRuns {
 
   activeRuns(ctx: SessionContext): readonly ActiveWorkflowInspection[] {
     const active = this.sessions.get(sessionKey(ctx))?.active.values() ?? [];
-    return [...active].sort((left, right) => right.startedAt - left.startedAt);
+    // Stable sort keeps registration order for starts in the same millisecond. Reverse those ties too.
+    return [...active].sort((left, right) => left.startedAt - right.startedAt).reverse();
+  }
+
+  /** Whether the run executes in this process, in any session: its record alone cannot say, once its process ended. */
+  isActive(runId: string): boolean {
+    return [...this.sessions.values()].some((session) => session.active.has(runId));
   }
 
   /** The newest active run, else the last one to finish. */

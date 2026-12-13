@@ -121,9 +121,9 @@ test("runAgent resolves replay identity before returning a cached result without
       return { ok: true };
     },
   };
-  const exhausted: WorkflowBudget = { total: 100, spent: () => 250, remaining: () => 0 };
+  const exhausted: WorkflowBudget = { total: 100, spent: () => 250, remaining: () => 0, reserve: () => 0, reserved: () => 0 };
 
-  const result = await runAgent(createRunContext({ createSession, progress, usage, journal, budget: exhausted }), "hello", {
+  const result = await runAgent(createRunContext({ createSession, progress, usage, journal, budget: exhausted, resuming: true }), "hello", {
     label: "cached",
     resume: "read-only",
     resumeInputs: [],
@@ -411,12 +411,12 @@ test("a trusted run replays an unverified entry without prompting or spending bu
     },
   };
   const progress = createProgress();
-  const exhausted: WorkflowBudget = { total: 100, spent: () => 250, remaining: () => 0 };
+  const exhausted: WorkflowBudget = { total: 100, spent: () => 250, remaining: () => 0, reserve: () => 0, reserved: () => 0 };
   const cwd = process.cwd();
   const workspace = await captureRepositoryMutationGuard(cwd);
   assert.equal(workspace.kind, "verified");
   const rc = createRunContext({
-    cwd, createSession: async () => createTextSession(), journal, progress, budget: exhausted,
+    cwd, createSession: async () => createTextSession(), journal, progress, budget: exhausted, resuming: true,
     trustedWorkspaceFingerprint: workspace.fingerprint,
   });
 

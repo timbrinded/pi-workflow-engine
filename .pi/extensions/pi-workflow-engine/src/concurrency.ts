@@ -21,10 +21,11 @@ export class Semaphore {
     if (!Number.isInteger(max) || max < 1) throw new RangeError("Semaphore capacity must be a positive integer");
   }
 
-  async run<T>(fn: () => Promise<T>, options: { onQueueWaitMs?: (durationMs: number) => void; signal?: AbortSignal } = {}): Promise<T> {
+  async run<T>(fn: () => Promise<T>, options: { onWait?: () => void; onQueueWaitMs?: (durationMs: number) => void; signal?: AbortSignal } = {}): Promise<T> {
     throwIfAborted(options.signal);
     const queuedAt = performance.now();
     if (this.active >= this.max) {
+      options.onWait?.();
       await this.waitForSlot(options.signal);
     } else {
       this.active++;
@@ -150,6 +151,8 @@ export interface WorkflowParallel {
 export interface PipelineOptions {
   readonly signal?: AbortSignal;
   readonly abortController?: AbortController;
+  /** Maximum item chains in flight at once; an item starts its first stage only when an earlier chain finishes. */
+  readonly limit?: number;
   /** Maximum time to drain already-started item chains after a fatal failure. */
   readonly drainTimeoutMs?: number;
   /** Reports each call's failed and `undefined` slots; the engine binds one that surfaces script errors. */
@@ -393,8 +396,10 @@ function normalizeDrainTimeout(timeoutMs: number | undefined): number {
 /**
  * Run each item through all stages independently. There is NO barrier between
  * stages: item A can be in stage 3 while item B is still in stage 1. Actual agent
- * concurrency is bounded by the run's Semaphore (inside each `agent()`), not here —
- * so launching every item at once is safe.
+ * concurrency is bounded by the run's Semaphore (inside each `agent()`), not here.
+ * `limit` bounds the item chains in flight: every agent queues FIFO on that Semaphore,
+ * so with all items started at once item 0's stage 2 would wait behind every other
+ * item's stage 1. Bounded, it waits behind at most `limit - 1` of them.
  *
  * Each stage receives (previousResult, originalItem, index).
  */

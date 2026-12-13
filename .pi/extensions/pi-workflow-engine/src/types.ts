@@ -1,7 +1,7 @@
 import type { Static, TSchema } from "typebox";
 import type { ClassifierAnswer, ClassifierContext } from "@earendil-works/pi-ai";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
-import type { WorkflowBudget } from "./budget.ts";
+import type { SharedBudgetPool, WorkflowBudget } from "./budget.ts";
 import type { Pipeline, WorkflowParallel } from "./concurrency.ts";
 import type { PerfSink, PerfSnapshot } from "./perf.ts";
 
@@ -61,10 +61,10 @@ export interface WorkflowRunMetadata {
   readonly chainedFrom?: readonly string[];
 }
 
-/** A completed run's full result, handed to a later run as `api.fromRuns[runId]`. */
+/** A completed run's result as its record keeps it, handed to a later run as `api.fromRuns[runId]`. */
 export interface WorkflowRunInput {
   readonly runId: string;
-  /** The result value the run's record keeps, uncut. */
+  /** The result value the run's record keeps: uncut, with keys the record treats as sensitive (message, prompt, env, ...) reading "[redacted]". */
   readonly value: unknown;
 }
 
@@ -81,11 +81,6 @@ export interface WorkflowBackgroundOrigin {
   readonly wakeGroup?: string;
   /** Started under Dynamax, so the turn its completion wakes continues that Dynamax request. */
   readonly dynamaxContinuation?: boolean;
-  /**
-   * Output tokens the Dynamax turn pool had left when the run started; absent when the turn set none. The
-   * run's own spend is subtracted when its wake recreates the pool.
-   */
-  readonly turnBudgetRemaining?: number;
 }
 
 export interface WorkflowRunOptions {
@@ -107,8 +102,13 @@ export interface WorkflowRunOptions {
   usageLimitMaxDelayMs?: number;
   /** Internal count carried into a scheduler-created successor run. */
   usageLimitAttempt?: number;
-  /** Output-token ceiling across recorded subagent attempts. Omit for no limit (budget.total === null). */
+  /** Output-token ceiling across subagent attempts, running ones included. Omit for no limit (budget.total === null). */
   budget?: number;
+  /**
+   * The user's `+N` turn pool the run draws on beside its own `budget`: the run counts its live spend against the
+   * pool from its start, admits agents only while the pool has room, and settles its spend into it once as it ends.
+   */
+  turnPool?: SharedBudgetPool;
   /** Internal/test override for the generated run id. Omit to generate a new id. */
   runId?: string;
   /** Internal origin metadata for an explicitly backgrounded tool invocation. */
@@ -247,6 +247,28 @@ export interface AgentOptions<S extends TSchema = TSchema> {
    * repair exhaustion throws `WorkflowStructuredOutputError` instead of returning null.
    */
   schema?: S;
+  /**
+   * Output tokens this agent may spend. Once a turn reaches it, or the run's budget runs out, the agent is
+   * asked to finish now (a schema agent can then only call `final_answer`); a tool turn after that rejects
+   * with `WorkflowBudgetExceededError`. Not part of the call's replay identity.
+   */
+  maxOutputTokens?: number;
+  /**
+   * Let this agent use the headroom `budget.reserve()` set aside, e.g. for the synthesis after a fan-out that
+   * spent the rest. Not part of the call's replay identity.
+   */
+  reserve?: boolean;
+  /**
+   * This agent's time limit in milliseconds, at most the run's agent timeout (the default). At 80% of it the
+   * agent is asked to finish now; at the limit it rejects with `WorkflowAgentTimeoutError`. Not part of the
+   * call's replay identity.
+   */
+  timeoutMs?: number;
+  /**
+   * Tool turns after which the agent is asked to finish now (a schema agent can then only call `final_answer`);
+   * it is not stopped, so its time limit still bounds it. Not part of the call's replay identity.
+   */
+  maxTurns?: number;
 }
 
 /** Options for `api.classify()`. */
@@ -288,12 +310,13 @@ export interface WorkflowApi {
   /**
    * Run another workflow inline as a sub-step and return its result: a registered workflow by name, or
    * an inline-format script file via `{ scriptPath }` relative to the workflow cwd. The child shares
-   * this run's concurrency cap, abort signal, and perf sink. Nests one level only: calling
+   * this run's concurrency cap, abort signal, and perf sink, and its live-agent limit and budget unless
+   * `options` gives it an allotment. Nests one level only: calling
    * `workflow()` from within a sub-workflow rejects. Rejects on an unknown name, an unreadable
    * scriptPath, or a script compile error — catch it to handle a missing sub-workflow gracefully.
    * `args` is the child's input: a string or any JSON value, read there as `api.input` and `api.args`.
    */
-  workflow(ref: WorkflowRef, args?: unknown): Promise<unknown>;
+  workflow(ref: WorkflowRef, args?: unknown, options?: SubWorkflowOptions): Promise<unknown>;
   /**
    * Run every thunk concurrently and wait for all (a barrier). Recoverable thunk
    * failures become null slots by default; settled mode retains serialisable errors.
@@ -318,16 +341,18 @@ export interface WorkflowApi {
   /** The invocation's arguments verbatim: the slash command's string, or the tool or `workflow()` JSON value. */
   input: unknown;
   /**
-   * The full results of the earlier completed runs the tool call named with `inputFromRun`, keyed by run id: each
-   * the value its run record keeps, uncut. `{}` when the call named none, and in a sub-workflow.
+   * The results of the earlier completed runs the tool call named with `inputFromRun`, keyed by run id: each the
+   * value its run record keeps, uncut, with keys the record treats as sensitive (message, prompt, env, ...) reading
+   * "[redacted]". `{}` when the call named none, and in a sub-workflow.
    */
   fromRuns: Readonly<Record<string, unknown>>;
   /** Working directory of the host session (typically the repo root). */
   cwd: string;
   /**
    * Token budget for the run. `budget.total` is the output-token ceiling (null when unset),
-   * `spent()`/`remaining()` are live. Guard loops with `while (budget.total && budget.remaining() > N)`;
-   * `agent()` throws `WorkflowBudgetExceededError` once the ceiling is reached.
+   * `spent()`/`remaining()` are live and count running agents' ended turns. Guard loops with
+   * `while (budget.total && budget.remaining() > N)`; `agent()` throws `WorkflowBudgetExceededError` once the
+   * ceiling is reached. `budget.reserve(n)` keeps `n` of it for `agent({ reserve: true })` calls.
    */
   budget: WorkflowBudget;
   /**
@@ -337,6 +362,21 @@ export interface WorkflowApi {
   agents: WorkflowAgentCapacity;
   /** Abort signal for the run, propagated from the host. */
   signal: AbortSignal | undefined;
+}
+
+/**
+ * A sub-workflow's allotment of its parent's capacity, so siblings run side by side cannot spend what another
+ * planned on. The child's `api.agents` and `api.budget` show its slice, and every call it makes still counts
+ * against the parent's.
+ */
+export interface SubWorkflowOptions {
+  /** Live agents the child may start: its admissions stop here, or at the parent's limit if that comes first. */
+  maxAgents?: number;
+  /**
+   * Output tokens the child may spend: its budget total is the smaller of this and what the parent's ordinary
+   * agents have left when it starts, and its agents also stop once the parent's budget does.
+   */
+  budget?: number;
 }
 
 export interface WorkflowAgentCapacity {

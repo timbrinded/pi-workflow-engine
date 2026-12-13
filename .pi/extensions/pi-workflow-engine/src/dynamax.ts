@@ -1,9 +1,11 @@
 import { CustomEditor, type BeforeAgentStartEvent, type ExtensionAPI, type ExtensionContext, type Theme } from "@earendil-works/pi-coding-agent";
 import type { EditorComponent } from "@earendil-works/pi-tui";
+import { createSharedBudgetPool, type SharedBudgetPool } from "./budget.ts";
 import { completeCurrentArgument } from "./command-completions.ts";
 import type { DynamaxShortcuts } from "./dynamax-shortcuts.ts";
 import { appendSectionToForcedPrompt } from "./prompt-sections.ts";
 import { sessionKey } from "./session-identity.ts";
+import { formatCount } from "./text.ts";
 import { WORKFLOW_TOOL_NAME } from "./types.ts";
 import { unknownErrorMessage } from "./unknown-error.ts";
 import { dot, GLYPH } from "./ui/kit.ts";
@@ -22,7 +24,7 @@ export interface DynamaxState {
   turnActive: boolean;
   /**
    * Waking deliveries of background runs started under Dynamax, oldest first. pi starts one turn per delivery, in
-   * the order they were sent, and each such turn continues its run's request with the pool that run left.
+   * the order they were sent, and each such turn continues its run's request on that request's turn pool.
    */
   continuations: DynamaxPendingContinuation[];
   /** When the user last switched Dynamax off: a run requested before then continues nothing when it wakes the agent. */
@@ -31,18 +33,19 @@ export interface DynamaxState {
 
 /** A woken turn still to start that continues a Dynamax request. */
 export interface DynamaxPendingContinuation {
-  /** What the request's turn pool has left for the woken turn; absent when the request set no pool. */
-  readonly budgetRemaining?: number;
+  /**
+   * The request's own pool, which the woken turn's runs draw on: the live one while this process holds it, else
+   * one rebuilt from the records of every run that drew on it. Absent when the request set no pool.
+   */
+  readonly pool?: DynamaxTurnBudget;
 }
 
-/** The output-token pool a `+500k`-style directive in the user's prompt sets for that turn's workflow runs. */
-export interface DynamaxTurnBudget {
-  readonly total: number;
-  /** Tokens not yet spent by this turn's synchronous runs; never negative. */
-  remaining(): number;
-  /** Count a finished synchronous run's output tokens against the pool. */
-  spend(outputTokens: number): void;
-}
+/**
+ * The output-token pool a `+500k`-style directive in the user's prompt sets for that request's workflow runs: one
+ * live account every run of the request draws on at once, synchronous and background, so together they never
+ * start an agent once it is spent (see {@link SharedBudgetPool}).
+ */
+export type DynamaxTurnBudget = SharedBudgetPool;
 
 export interface DynamaxRuntime {
   state: DynamaxState;
@@ -67,10 +70,13 @@ export interface DynamaxHandle {
   isActive(ctx: ExtensionContext): boolean;
   /**
    * Opt in the turn a background run's waking delivery starts, which continues the Dynamax request the run
-   * started under (made at `requestedAt`), and give that turn the pool the request has left. A request the user
+   * started under (made at `requestedAt`), and give that turn the request's turn pool. A request the user
    * switched Dynamax off after continues nothing.
    */
-  armContinuation(ctx: ExtensionContext, continuation: { readonly budgetRemaining?: number; readonly requestedAt: number }): void;
+  armContinuation(
+    ctx: ExtensionContext,
+    continuation: { readonly pool?: DynamaxTurnBudget; readonly requestedAt: number },
+  ): void;
 }
 
 export const DYNAMAX_TOKEN_PATTERN = /(^|[^A-Za-z0-9_])dynamax([^A-Za-z0-9_]|$)/i;
@@ -157,25 +163,37 @@ export function parseBudgetDirective(text: string): number | undefined {
   return Number.isSafeInteger(tokens) && tokens >= BUDGET_DIRECTIVE_MIN_TOKENS ? tokens : undefined;
 }
 
+/** The pool a `+N` directive sets: a fresh account of `total` output tokens shared by every run of the request. */
 export function createDynamaxTurnBudget(total: number): DynamaxTurnBudget {
-  let spent = 0;
-  return {
-    total,
-    remaining: () => Math.max(0, total - spent),
-    spend(outputTokens) {
-      if (Number.isFinite(outputTokens) && outputTokens > 0) spent += outputTokens;
-    },
-  };
+  return createSharedBudgetPool(total);
+}
+
+/** `Turn budget: 312k of 500k output tokens left`, naming the running runs whose spend can still lower it. */
+export function formatTurnBudgetLine(pool: DynamaxTurnBudget): string {
+  const running = pool.running();
+  const line = `Turn budget: ${formatCount(pool.remaining())} of ${formatCount(pool.total)} output tokens left`;
+  if (running === 0) return line;
+  return `${line}; ${running} running workflow ${running === 1 ? "run is" : "runs are"} still spending from it`;
+}
+
+/** Why a run cannot start: the user's turn pool has less than a run's minimum left, `running` runs still drawing on it. */
+export function turnBudgetSpentMessage(total: number, running: number): string {
+  const spentBy = running > 0
+    ? `its workflow runs, ${running} of them still running, spent it`
+    : "its earlier workflow runs spent it";
+  return `The user's +${total} output-token budget for this turn is spent: ${spentBy}. Do not start another workflow this turn unless the user raises the budget.`;
 }
 
 export type DynamaxTurnBudgetResolution =
   | { readonly kind: "budget"; readonly budget: number | undefined }
-  | { readonly kind: "spent"; readonly total: number };
+  /** Less than a run's minimum is left; `running` runs still draw on the pool. */
+  | { readonly kind: "spent"; readonly total: number; readonly running: number };
 
 /**
- * A tool run's budget. Only the user sets one: without a turn pool this adds none, and the pool caps
- * every run in its turn at the remainder, clamped to the run budget range. A pool with less than `min`
- * left is spent.
+ * A tool run's budget. Only the user sets one: without a turn pool this adds none. Under a pool the run's own
+ * budget is what the pool has left as it starts, clamped to the run budget range, and the run draws on the pool
+ * live beside every other run of the turn, so its agents also stop once the pool is spent. A pool with less than
+ * `min` left is spent.
  */
 export function resolveTurnBudget(
   pool: DynamaxTurnBudget | undefined,
@@ -183,7 +201,7 @@ export function resolveTurnBudget(
 ): DynamaxTurnBudgetResolution {
   if (pool === undefined) return { kind: "budget", budget: undefined };
   const remaining = pool.remaining();
-  if (remaining < range.min) return { kind: "spent", total: pool.total };
+  if (remaining < range.min) return { kind: "spent", total: pool.total, running: pool.running() };
   return { kind: "budget", budget: Math.min(range.max, Math.floor(remaining)) };
 }
 
@@ -275,11 +293,11 @@ export function registerDynamax(pi: ExtensionAPI, shortcuts: DynamaxShortcuts, o
     markDynamaxOneShot(runtime.state);
     updateDynamaxSurfaces(ctx, runtime);
   };
-  const armContinuation: DynamaxHandle["armContinuation"] = (ctx, { budgetRemaining, requestedAt }) => {
+  const armContinuation: DynamaxHandle["armContinuation"] = (ctx, { pool, requestedAt }) => {
     const runtime = getDynamaxRuntime(runtimes, ctx);
     const switchedOffAt = runtime.state.switchedOffAt;
     if (switchedOffAt !== undefined && requestedAt <= switchedOffAt) return;
-    runtime.state.continuations.push(budgetRemaining === undefined ? {} : { budgetRemaining });
+    runtime.state.continuations.push(pool === undefined ? {} : { pool });
     updateDynamaxSurfaces(ctx, runtime);
   };
   const installEditor = (ctx: ExtensionContext): void => {
@@ -372,10 +390,9 @@ export function registerDynamax(pi: ExtensionAPI, shortcuts: DynamaxShortcuts, o
     const runtime = getDynamaxRuntime(runtimes, ctx);
     const continuation = takeDynamaxContinuation(runtime.state, event.messageType);
     if (!applyDynamaxPromptSection(options.sections, runtime.state, event.messageType, continuation !== undefined)) return undefined;
-    // A woken turn's own runs draw from the pool its run left; agent_settled clears it as for any turn.
-    if (continuation !== undefined) {
-      runtime.turnBudget = continuation.budgetRemaining === undefined ? undefined : createDynamaxTurnBudget(continuation.budgetRemaining);
-    }
+    // A woken turn's own runs draw on the request's pool, the very account its earlier runs, some perhaps still
+    // running, draw on; agent_settled clears the turn's reference as for any turn.
+    if (continuation !== undefined) runtime.turnBudget = continuation.pool;
     updateDynamaxSurfaces(ctx, runtime);
     return appendSectionToForcedPrompt(options, DYNAMAX_SECTION);
   });

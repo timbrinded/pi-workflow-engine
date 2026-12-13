@@ -100,9 +100,9 @@ export function formatWorkflowRunFileLines(runId: string, scriptPersisted: boole
   ];
 }
 
-/** Read after the run files: where to look first, and what the journal does not hold. */
+/** Read after the run files: where to look first, what only the record holds, and what the journal does not. */
 export const WORKFLOW_DIAGNOSIS_GUIDANCE =
-  "To diagnose, read the Health lines first, then the Record for each agent's status and error code; the Journal only holds results a resume can replay.";
+  "To diagnose, read the Health lines first; only the Record lists every agent's status and error code, and the Journal only holds results a resume can replay.";
 
 /** A verified candidate as lens reviews retain it beside their report, reduced to the fields the host listing reads. */
 const VerifiedCandidateSchema = Type.Object({
@@ -179,7 +179,7 @@ function formatResultJson(result: unknown, runId: string | undefined): string | 
   // too large for the record to keep cannot be handed on either, and the record does not hold it.
   const kept = captureWorkflowRunResult(result);
   const where = kept.kind === "value"
-    ? `truncated, the run record holds the full value${runId === undefined ? "" : `; to use it in another workflow, pass inputFromRun: ${JSON.stringify(runId)} and read api.fromRuns[${JSON.stringify(runId)}] instead of copying it`}`
+    ? `truncated, the run record holds the full value (keys such as message and prompt redacted)${runId === undefined ? "" : `; to use it in another workflow, pass inputFromRun: ${JSON.stringify(runId)} and read api.fromRuns[${JSON.stringify(runId)}] instead of copying it`}`
     : `truncated, and the run record could not keep the full value either (${kept.reason})`;
   return `Result (first ${MAX_CONTEXT_RESULT_JSON_CHARS} of ${json.length} characters; ${where}):\n\`\`\`json\n${json.slice(0, MAX_CONTEXT_RESULT_JSON_CHARS)}\n\`\`\``;
 }

@@ -489,6 +489,26 @@ test("pipeline aborts sibling item chains after a fatal failure", async () => {
   assert.equal(siblingUnwound, true);
 });
 
+test("a pipeline chain limit lets an early item finish before items past the limit start", async () => {
+  async function stageOrder(limit: number | undefined): Promise<string[]> {
+    // One FIFO slot, as agents share a run's semaphore.
+    const semaphore = new Semaphore(1);
+    const order: string[] = [];
+    const stage = (name: string) => async (_prev: number, item: number) =>
+      await semaphore.run(async () => {
+        order.push(`${name}:${item}`);
+        await delay(1);
+        return item;
+      });
+    await bindPipeline({ limit })([0, 1, 2, 3], stage("find"), stage("verify"));
+    return order;
+  }
+
+  // Unbounded, every item's first stage queues ahead of item 0's second: a barrier in all but name.
+  assert.deepEqual(await stageOrder(undefined), ["find:0", "find:1", "find:2", "find:3", "verify:0", "verify:1", "verify:2", "verify:3"]);
+  assert.deepEqual(await stageOrder(2), ["find:0", "find:1", "verify:0", "verify:1", "find:2", "find:3", "verify:2", "verify:3"]);
+});
+
 test("Semaphore reserves the released slot before a newcomer microtask", async () => {
   const semaphore = new Semaphore(1);
   const gate = Promise.withResolvers<void>();

@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "bun:test";
+import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { visibleWidth, type TUI } from "@earendil-works/pi-tui";
 import { resolveWorkflowRunOptions } from "../.pi/extensions/pi-workflow-engine/src/options.ts";
+import { ProgressTracker } from "../.pi/extensions/pi-workflow-engine/src/progress.ts";
 import type { PhaseSnapshot, WorkflowProgressSnapshot } from "../.pi/extensions/pi-workflow-engine/src/progress-types.ts";
 import type { LoadedWorkflow } from "../.pi/extensions/pi-workflow-engine/src/types.ts";
 import {
@@ -68,6 +70,31 @@ test("the details pane adds facts the row does not show and explains unavailable
   assert.match(render(browser, 112).join("\n"), /Relaunch\s+unavailable · its arguments were not retained/);
 });
 
+test("details and the browser name the phase a script's agents are in when it names phases only through agent()", () => {
+  // The script never calls api.phase(), so the tracker's current phase stays its implicit first one.
+  const tracker = new ProgressTracker({ hasUI: false } as unknown as ExtensionContext, "phase-only", RUNNING_ID);
+  const find = tracker.agentQueued("Find", "find:a");
+  tracker.agentStart(find);
+  tracker.agentDone(find);
+  tracker.agentStart(tracker.agentQueued("Verify", "verify:a"));
+  const snapshot = tracker.snapshot();
+  assert.equal(snapshot.currentPhase, "Workflow");
+  const workflow: LoadedWorkflow = {
+    meta: { name: "phase-only", description: "phase-only" },
+    default: async () => ({}),
+    source: { kind: "file", path: "/extension/workflows/phase-only.ts", root: "/extension", fingerprint: "source" },
+  };
+  const queued = createWorkflowRunRecord({ runId: RUNNING_ID, workflow, options: resolveWorkflowRunOptions({}, {}), progress: snapshot });
+  const running = transitionWorkflowRun(queued, { state: "running", progress: snapshot, at: NOW - 12_000 });
+  const runs = { activeRunIds: new Set([RUNNING_ID]), resumedAs: new Map<string, string>() };
+
+  assert.match(formatWorkflowRunDetails(running, runs, NOW), /^Phase: Verify$/m);
+  const tui = { requestRender() {}, terminal: { rows: 45, columns: 140 } } as Pick<TUI, "requestRender" | "terminal">;
+  const details = render(new WorkflowRunsBrowser({ records: [running], runs }, tui, createTestTheme(), () => {}, { now: () => NOW }), 112).join("\n");
+  assert.match(details, /Phases\s+Find → Verify\s+│/);
+  assert.doesNotMatch(details, /Workflow →/);
+});
+
 test("the details pane counts the journaled calls a resume would replay", () => {
   const failed = record(FAILED_ID, "code-review", "failed", NOW - 300_000);
   const counted: WorkflowRunRecord = {
@@ -92,6 +119,7 @@ test("an inline run is tagged in its row, and without a seal its relaunch is exp
     ...record(COMPLETED_ID, name, "completed", NOW - 120_000),
     workflow: { name, sourceKind: "fingerprint", sourceFingerprint: "script" },
     scriptFile: `${COMPLETED_ID}.script.js`,
+    scriptSeal: undefined,
   });
   const tui = { requestRender() {}, terminal: { rows: 45, columns: 140 } } as Pick<TUI, "requestRender" | "terminal">;
   let choice: WorkflowRunsBrowserChoice | undefined;
@@ -336,7 +364,10 @@ function record(
       cost: { input: 0.01, output: 0.01, cacheRead: 0, cacheWrite: 0, total: 0.02 },
     },
   };
-  const queued = createWorkflowRunRecord({ runId, workflow, options: resolveWorkflowRunOptions({}, {}), progress: progress(), argumentsPresent });
+  // Sealed, as this install seals every run; the browser checks only that the seal is present.
+  const queued = createWorkflowRunRecord({
+    runId, workflow, options: resolveWorkflowRunOptions({}, {}), progress: progress(), argumentsPresent, scriptSeal: "a".repeat(64),
+  });
   const running = transitionWorkflowRun(queued, { state: "running", progress: progress(), at: createdAt });
   if (state === "running") return running;
   if (state === "completed") {

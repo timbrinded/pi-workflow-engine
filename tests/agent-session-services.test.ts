@@ -18,6 +18,8 @@ import {
   CODEMODE_TOOL,
   FINAL_TOOL,
   openAgentSession,
+  raiseSubagentTurnRetries,
+  SUBAGENT_TURN_RETRIES,
 } from "../.pi/extensions/pi-workflow-engine/src/agent-session.ts";
 import type { RunContext } from "../.pi/extensions/pi-workflow-engine/src/agent-runner.ts";
 import { synchronizeWorkflowModelRuntime } from "../.pi/extensions/pi-workflow-engine/src/agent-session-providers.ts";
@@ -89,7 +91,20 @@ test("provider synchronization mirrors providers registered as objects on pi 1.x
   assert.deepEqual(mirrored, [native]);
 });
 
-test("production session services load skills, tools, host runtime providers, and the user's prompt addendum, and inherit user retry settings without writing them", async () => {
+test("a subagent's turn retries rise in its own settings only, never lowered and never turned back on", () => {
+  const raised = (retry: { enabled?: boolean; maxRetries?: number }) => {
+    const settings = SettingsManager.inMemory({ retry });
+    raiseSubagentTurnRetries(settings);
+    return { effective: settings.getRetrySettings().maxRetries, enabled: settings.getRetryEnabled(), global: settings.getGlobalSettings().retry };
+  };
+
+  assert.deepEqual(raised({ maxRetries: 3 }), { effective: SUBAGENT_TURN_RETRIES, enabled: true, global: { maxRetries: 3 } });
+  assert.deepEqual(raised({ maxRetries: 9 }), { effective: 9, enabled: true, global: { maxRetries: 9 } });
+  assert.deepEqual(raised({ enabled: false, maxRetries: 3 }), { effective: 3, enabled: false, global: { enabled: false, maxRetries: 3 } });
+  assert.deepEqual(raised({ maxRetries: 0 }), { effective: 0, enabled: true, global: { maxRetries: 0 } });
+});
+
+test("production session services load skills, tools, host runtime providers, and the user's prompt addendum, and raise user retry settings in memory without writing them", async () => {
   const root = await mkdtemp(join(tmpdir(), "pi-workflow-session-services-"));
   const cwd = join(root, "project");
   const agentDir = join(root, "agent");
@@ -273,13 +288,15 @@ test("production session services load skills, tools, host runtime providers, an
     assert.equal(session.modelRuntime.getRegisteredProviderConfig("removed-provider"), undefined);
     assert.equal(session.modelRuntime.getProviderAuthStatus("runtime-only").source, "runtime");
     assert.equal((await session.modelRuntime.getAuth(model))?.auth.apiKey, "runtime-only-key");
-    // Subagents inherit the user's pi retry settings and never write retry changes back to them.
+    // Subagents retry turns more often than the user's settings say, in their own settings manager only: the
+    // user's file and the manager's global layer keep the user's count.
     assert.ok("settingsManager" in session);
     assert.ok(session.settingsManager instanceof SettingsManager);
     assert.deepEqual(
       { enabled: session.settingsManager.getRetryEnabled(), maxRetries: session.settingsManager.getRetrySettings().maxRetries },
-      userRetry,
+      { enabled: true, maxRetries: SUBAGENT_TURN_RETRIES },
     );
+    assert.deepEqual(session.settingsManager.getGlobalSettings().retry, userRetry);
     await session.settingsManager.flush();
     assert.deepEqual(JSON.parse(await readFile(userSettingsPath, "utf8")).retry, userRetry);
 
@@ -299,9 +316,15 @@ test("production session services load skills, tools, host runtime providers, an
     const retryDisabledWarnings = () => progress.events.filter((event) => event.startsWith("log:pi auto-retry is disabled"));
     assert.deepEqual(retryDisabledWarnings(), []);
     await writeFile(userSettingsPath, JSON.stringify({ retry: { enabled: false } }), "utf8");
-    sessions.push((await openSession(model, "retry-disabled-1")).session);
+    const disabled = (await openSession(model, "retry-disabled-1")).session;
+    sessions.push(disabled);
     sessions.push((await openSession(model, "retry-disabled-2")).session);
     assert.equal(retryDisabledWarnings().length, 1);
+    // Retry the user turned off stays off.
+    assert.ok("settingsManager" in disabled);
+    assert.ok(disabled.settingsManager instanceof SettingsManager);
+    assert.equal(disabled.settingsManager.getRetryEnabled(), false);
+    assert.equal(disabled.settingsManager.getRetrySettings().maxRetries, 3);
   } finally {
     for (const session of sessions) session.dispose();
     if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;

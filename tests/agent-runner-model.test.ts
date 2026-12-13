@@ -114,7 +114,7 @@ test("runAgent refuses to start once the run is over budget", async () => {
     createSessionCalls += 1;
     return createTextSession();
   };
-  const exhausted: WorkflowBudget = { total: 100, spent: () => 250, remaining: () => 0 };
+  const exhausted: WorkflowBudget = { total: 100, spent: () => 250, remaining: () => 0, reserve: () => 0, reserved: () => 0 };
 
   await assert.rejects(
     () => runAgent(createRunContext({ createSession, budget: exhausted }), "hello", { label: "broke" }),

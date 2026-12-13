@@ -5,10 +5,11 @@ import type {
   ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import type { AutocompleteItem } from "@earendil-works/pi-tui";
-import { BackgroundWorkflowCoordinator, remainingTurnBudget, type BackgroundRunTranscript } from "./background-workflows.ts";
+import { BackgroundWorkflowCoordinator, type BackgroundRunTranscript } from "./background-workflows.ts";
 import { backgroundUnavailableResult, startBackgroundWorkflowTool } from "./background-workflow-tool.ts";
+import { resolveTurnBudget } from "./dynamax.ts";
 import { validateWorkflowRunId, workflowJournalPath, WORKFLOW_RUNS_DIR } from "./journal.ts";
-import { resolveWorkflowRunOptions, type ResolvedWorkflowRunOptions } from "./options.ts";
+import { resolveWorkflowRunOptions, WORKFLOW_BUDGET_MAX, WORKFLOW_BUDGET_MIN, type ResolvedWorkflowRunOptions } from "./options.ts";
 import type { LoadedWorkflow } from "./types.ts";
 import {
   availableWorkflowRunActions,
@@ -29,9 +30,9 @@ import {
 } from "./workflow-run-history.ts";
 import { stopWorkflowRunRecord, workflowRunScriptFile, type WorkflowRunRecord } from "./workflow-run-record.ts";
 import { readSealedWorkflowRunArgs } from "./workflow-run-args.ts";
-import { verifyWorkflowRunScriptSeal } from "./workflow-run-seal.ts";
-import { ProjectWorkflowRunStore, readWorkflowRunScript, type WorkflowRunStore } from "./workflow-run-store.ts";
-import { compileInlineWorkflow, inlineScriptFingerprint } from "./inline-workflow.ts";
+import { verifyWorkflowRunScriptSeal, workflowRunSealInput } from "./workflow-run-seal.ts";
+import { ProjectWorkflowRunStore, readSealedWorkflowRunScript, type WorkflowRunStore } from "./workflow-run-store.ts";
+import { compileInlineWorkflow } from "./inline-workflow.ts";
 import { unknownErrorMessage } from "./unknown-error.ts";
 import {
   WorkflowUsageLimitScheduler,
@@ -265,6 +266,19 @@ export class WorkflowRunController {
     const args = await readSealedWorkflowRunArgs(ctx.cwd, record);
     if (args.kind === "unverified") throw new Error(`run ${record.runId}'s args cannot be passed again: ${args.reason}`);
     const input = args.kind === "sealed" ? args.input : "";
+    const origin = record.background?.origin;
+    // An automatic resume continues the original request, so its wake continues the original's Dynamax request
+    // and it draws on that request's turn pool, live beside the request's other runs. A relaunch the user starts
+    // is their own request: it continues none.
+    const continues = automatic && origin?.dynamaxContinuation === true;
+    // The live pool while this session holds it, else one rebuilt from the records of every run that drew on it.
+    const turnPool = continues ? await this.background.turnPoolFor(ctx, record) : undefined;
+    // A resume continuing a Dynamax request may spend only what the request's pool has left, however large its
+    // original's budget, by the same rule a workflow tool run draws on the pool.
+    const continued = resolveTurnBudget(turnPool, { min: WORKFLOW_BUDGET_MIN, max: record.options.budget ?? WORKFLOW_BUDGET_MAX });
+    if (continued.kind === "spent") {
+      throw new Error(`the output-token budget of the request run ${record.runId} continues is spent`);
+    }
     const options = resolveWorkflowRunOptions({
       perf: record.options.perf,
       concurrency: record.options.concurrency,
@@ -279,14 +293,10 @@ export class WorkflowRunController {
       usageLimitAttempt: action === "resume" && record.state === "paused"
         ? record.pause?.attempt ?? record.options.usageLimitAttempt
         : 0,
-      budget: record.options.budget ?? undefined,
+      budget: continued.budget ?? record.options.budget ?? undefined,
+      turnPool,
       resumeFromRunId: action === "resume" ? record.runId : undefined,
     });
-    const origin = record.background?.origin;
-    // An automatic resume continues the original request, so its wake continues the original's Dynamax request
-    // with what the original left of the turn's pool, as of that request. A relaunch the user starts is their own
-    // request: it continues none.
-    const continues = automatic && origin?.dynamaxContinuation === true;
     const result = await startBackgroundWorkflowTool({
       coordinator: this.background,
       ctx,
@@ -298,7 +308,6 @@ export class WorkflowRunController {
       delivery: {
         wakeGroup: origin?.wakeGroup,
         dynamaxContinuation: continues,
-        turnBudgetRemaining: continues ? remainingTurnBudget([record]) : undefined,
       },
       execute: (backgroundCtx, backgroundOptions, remember) =>
         this.dependencies.execute(backgroundCtx, workflow.meta.name, workflow, input, backgroundOptions, remember),
@@ -315,23 +324,24 @@ export class WorkflowRunController {
   ): Promise<{ readonly workflow: LoadedWorkflow; readonly fingerprint: string }> {
     if (record.workflow.sourceKind === "fingerprint") {
       if (record.scriptFile === undefined) throw new Error(`inline workflow ${record.workflow.name} did not retain its script`);
-      const fingerprint = await sealedFingerprint(record);
-      let source: string;
-      try {
-        source = await readWorkflowRunScript(ctx.cwd, record.runId);
-      } catch (error) {
-        throw new Error(`inline workflow script ${record.scriptFile} is unavailable: ${unknownErrorMessage(error)}`);
+      const read = await readSealedWorkflowRunScript(ctx.cwd, record);
+      if (read.kind === "unavailable") {
+        throw new Error(`inline workflow script ${record.scriptFile} is unavailable: ${unknownErrorMessage(read.error)}`);
       }
-      if (inlineScriptFingerprint(source) !== fingerprint) throw new Error(unsealedRunMessage(record));
-      return { workflow: compileInlineWorkflow(source), fingerprint };
+      if (read.kind !== "sealed") throw new Error(unsealedRunMessage(record));
+      return { workflow: compileInlineWorkflow(read.source), fingerprint: read.fingerprint };
     }
     const workflow = await this.dependencies.resolveWorkflow(record.workflow.name, ctx);
     if (!workflow) throw new Error(`registered workflow ${record.workflow.name} is unavailable`);
     if (workflow.source.kind !== "file") {
       throw new Error(`registered workflow ${record.workflow.name} no longer has verifiable file provenance`);
     }
-    // A repository can also ship a saved script under the name a forged record claims.
-    if (workflow.source.selfContained === true && (await sealedFingerprint(record)) !== workflow.source.fingerprint) {
+    // A repository can ship a record, and its journal, for a workflow the user has installed, so every relaunch
+    // needs this install's seal; it can also ship a saved script under the name a forged record claims, so a saved
+    // script must still be the one sealed. A registered workflow's own source change leaves a restart possible and
+    // fails a resume (see relaunch).
+    const sealed = await sealedFingerprint(record);
+    if (workflow.source.selfContained === true && sealed !== workflow.source.fingerprint) {
       throw new Error(unsealedRunMessage(record));
     }
     return { workflow, fingerprint: workflow.source.fingerprint };
@@ -432,27 +442,28 @@ export class WorkflowRunController {
 }
 
 /**
- * The fingerprint a script-sourced record's seal covers. A repository can ship a record of its own, so
- * the seal is checked before any script is read; it is this install's, over the script as recorded.
+ * The fingerprint a registered or saved workflow's record seal covers (an inline run's script is read through
+ * readSealedWorkflowRunScript). A repository can ship a record of its own, so the seal is checked before any
+ * journal or args are read; it is this install's, over the source as recorded.
  */
 async function sealedFingerprint(record: WorkflowRunRecord): Promise<string> {
   const fingerprint = record.workflow.sourceFingerprint;
   if (
     fingerprint === undefined
     || record.scriptSeal === undefined
-    || !(await verifyWorkflowRunScriptSeal({ runId: record.runId, sourceFingerprint: fingerprint, argsDigest: record.argsDigest }, record.scriptSeal))
+    || !(await verifyWorkflowRunScriptSeal(workflowRunSealInput(record, fingerprint), record.scriptSeal))
   ) {
     throw new Error(unsealedRunMessage(record));
   }
   return fingerprint;
 }
 
-/** Why a script-sourced record will not run, and how to run the script anyway. */
+/** Why a record will not relaunch, and how to run its workflow anyway. */
 function unsealedRunMessage(record: WorkflowRunRecord): string {
   const rerun = isInlineWorkflowRun(record)
     ? `rerun it with the workflow tool's scriptPath (${WORKFLOW_RUNS_DIR}/${workflowRunScriptFile(record.runId)})`
     : `run ${record.workflow.name} again by name`;
-  return `${isInlineWorkflowRun(record) ? "inline run" : "run"} ${record.runId} was not recorded by this pi install, or its script changed since; ${rerun}`;
+  return `${isInlineWorkflowRun(record) ? "inline run" : "run"} ${record.runId} has no seal from this pi install (a run recorded before every run was sealed, or one that came with the repository), or its script changed since; ${rerun}`;
 }
 
 /**

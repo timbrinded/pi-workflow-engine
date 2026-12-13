@@ -26,7 +26,7 @@ import {
   scrollHint,
   type ThemeColor,
 } from "./kit.ts";
-import { countAgents, formatDuration } from "./workflow-format.ts";
+import { countAgents, formatDuration, workflowRunPhase } from "./workflow-format.ts";
 
 export interface WorkflowRunsBrowserChoice {
   readonly action: WorkflowRunLifecycleAction;
@@ -250,7 +250,7 @@ export class WorkflowRunsBrowser implements Component {
     }
 
     // The tracker's implicit opening phase stays empty unless a workflow never names one.
-    const current = record.state === "running" ? record.progress.currentPhase : undefined;
+    const current = record.state === "running" ? workflowRunPhase(record.progress) : undefined;
     const phases = record.progress.phases
       .filter((phase) => phase.agents.length > 0 || phase.title === current)
       .map((phase) => (phase.title === current ? theme.fg("accent", phase.title) : muted(phase.title)));

@@ -28,6 +28,28 @@ export function formatElapsed(ms: number): string {
   return formatDuration(Math.floor(Math.max(0, ms) / 1_000) * 1_000);
 }
 
+/**
+ * How long a running agent's session has done nothing, once that reads as idle: past the row's `idleAfterMs` and
+ * waiting for nothing outside its session. Only a live row carries `idleAfterMs`, so a record's never reads as idle.
+ */
+export function agentIdleMs(agent: AgentRowSnapshot, now: number): number | undefined {
+  if (agent.status !== "running" || agent.idleAfterMs === undefined || agent.waitingFor !== undefined) return undefined;
+  const since = agent.lastActivityAt ?? agent.startedAt;
+  if (since === undefined) return undefined;
+  const idle = now - since;
+  return idle >= agent.idleAfterMs ? idle : undefined;
+}
+
+/** `idle 6m`: whole minutes once there is one, since a row reads as idle only after two. */
+export function formatIdle(ms: number): string {
+  return `idle ${ms < 60_000 ? formatElapsed(ms) : formatDuration(Math.floor(ms / 60_000) * 60_000)}`;
+}
+
+/** `waiting for codemode slot`, for a running agent that waits outside its session. */
+export function formatWaiting(agent: AgentRowSnapshot): string | undefined {
+  return agent.status === "running" && agent.waitingFor !== undefined ? `waiting for ${agent.waitingFor}` : undefined;
+}
+
 export function statusIcon(status: WorkflowDisplayStatus, theme: Theme): string {
   switch (status) {
     case "success":
@@ -99,7 +121,7 @@ export function formatWorkflowInspection(inspection: WorkflowInspectionSource): 
     `Workflow inspector: ${inspection.name}`,
     `Run: ${snapshot.runId}`,
     ...(inspection.chainedFrom && inspection.chainedFrom.length > 0 ? [`Chained from: ${inspection.chainedFrom.join(", ")}`] : []),
-    `Phase: ${snapshot.currentPhase}`,
+    `Phase: ${workflowRunPhase(snapshot)}`,
     `Agents: ${counts.running} running, ${counts.queued} queued, ${counts.done} done, ${counts.failed} failed${counts.skipped > 0 ? `, ${counts.skipped} skipped` : ""}`,
   ];
   const usage = formatWorkflowUsageLine(snapshot.usage);
@@ -116,7 +138,7 @@ export function statusTextFromCounts(snapshot: WorkflowProgressSnapshot, counts:
   const progress = counts.total > 0 ? ` ${finishedAgents(counts)}/${counts.total}` : "";
   return [
     `${theme.fg("accent", GLYPH.workflow)} ${theme.fg("accent", displayName)}`,
-    theme.fg("muted", `${snapshot.currentPhase}${progress}`),
+    theme.fg("muted", `${workflowRunPhase(snapshot)}${progress}`),
     theme.fg("dim", formatElapsed(Date.now() - snapshot.startedAt)),
   ].join(dot(theme));
 }
@@ -124,6 +146,16 @@ export function statusTextFromCounts(snapshot: WorkflowProgressSnapshot, counts:
 /** Agents that will not run again: done, failed, or skipped. */
 export function finishedAgents(counts: WorkflowStatusCounts): number {
   return counts.done + counts.failed + counts.skipped;
+}
+
+/**
+ * The phase a run is in: the newest phase an agent was queued in, unless the script named a later one with
+ * `api.phase()`. A script that only passes `phase` to `agent()` never moves `currentPhase` off its first phase.
+ */
+export function workflowRunPhase(snapshot: WorkflowProgressSnapshot): string {
+  const named = snapshot.phases.findIndex((phase) => phase.title === snapshot.currentPhase);
+  const newest = snapshot.phases.findLastIndex((phase) => phase.agents.length > 0);
+  return newest > named ? snapshot.phases[newest]?.title ?? snapshot.currentPhase : snapshot.currentPhase;
 }
 
 export function countAgents(phases: readonly PhaseSnapshot[]): WorkflowStatusCounts {

@@ -52,11 +52,28 @@ export interface WorkflowAgentSessionUsage {
   readonly messages: readonly unknown[];
   /** The agent had no `model`, `profile` or phase profile, so it ran on the host model. */
   readonly hostFallback?: boolean;
+  /** The running agent's live entry, which this record replaces rather than adds to. */
+  readonly live?: LiveAgentUsage;
+}
+
+/** A running agent's output as its messages end, counted until its session record replaces it. */
+export interface LiveAgentUsage {
+  /** Count one message as it ends: an assistant message's usage, or a tool result's own model usage. */
+  record(message: unknown): void;
+  /** Output tokens this agent's ended messages hold so far. */
+  output(): number;
 }
 
 export interface WorkflowUsageSink {
   recordAgentSession(input: WorkflowAgentSessionUsage): void;
   snapshot(): WorkflowUsageSnapshot;
+  /** Open a running agent's live entry; its session record closes it. */
+  openAgent(): LiveAgentUsage;
+  /**
+   * Output tokens spent so far: recorded sessions plus the messages running agents have ended, so a budget sees
+   * what agents still running already spent. `snapshot()` holds recorded sessions only.
+   */
+  liveOutput(): number;
 }
 
 const ZERO_COST: WorkflowUsageCost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 };
@@ -84,10 +101,32 @@ interface AssistantUsageMessage {
 
 export class WorkflowUsageRecorder implements WorkflowUsageSink {
   private readonly agents: WorkflowAgentUsage[] = [];
+  private readonly live = new Set<LiveAgentUsage>();
 
   constructor(private readonly onSnapshot?: (snapshot: WorkflowUsageSnapshot) => void) {}
 
+  openAgent(): LiveAgentUsage {
+    let output = 0;
+    const entry: LiveAgentUsage = {
+      record(message) {
+        output += messageOutput(message);
+      },
+      output: () => output,
+    };
+    this.live.add(entry);
+    return entry;
+  }
+
+  liveOutput(): number {
+    let output = 0;
+    for (const agent of this.agents) output += agent.usage.output;
+    for (const entry of this.live) output += entry.output();
+    return output;
+  }
+
   recordAgentSession(input: WorkflowAgentSessionUsage): void {
+    // The record holds the messages the live entry counted, so it replaces the entry rather than adding to it.
+    if (input.live) this.live.delete(input.live);
     const assistantMessages = input.messages.flatMap((message) => {
       const parsed = parseAssistantUsageMessage(message);
       return parsed ? [parsed] : [];
@@ -97,9 +136,10 @@ export class WorkflowUsageRecorder implements WorkflowUsageSink {
       const parsed = parseToolResultUsage(message);
       return parsed ? [parsed] : [];
     });
-    if (assistantMessages.length === 0 && toolUsage.length === 0) return;
+    const liveOutput = input.live?.output() ?? 0;
+    if (assistantMessages.length === 0 && toolUsage.length === 0 && liveOutput <= 0) return;
 
-    const usage = sumTotals([...assistantMessages.map((message) => message.usage), ...toolUsage]);
+    const usage = atLeastOutput(sumTotals([...assistantMessages.map((message) => message.usage), ...toolUsage]), liveOutput);
     const latestMetadata = assistantMessages.findLast((message) => message.provider !== undefined || message.model !== undefined);
     this.agents.push({
       label: input.label,
@@ -126,6 +166,55 @@ export class WorkflowUsageRecorder implements WorkflowUsageSink {
 
 export function createWorkflowUsageRecorder(onSnapshot?: (snapshot: WorkflowUsageSnapshot) => void): WorkflowUsageSink {
   return new WorkflowUsageRecorder(onSnapshot);
+}
+
+/**
+ * A sub-workflow's view of the run's usage: everything it records lands in `parent`, so the run's totals stay
+ * whole, while its own `liveOutput()` counts only what its agents spent, never a sibling's.
+ */
+export function createChildUsageSink(parent: WorkflowUsageSink): WorkflowUsageSink {
+  const live = new Set<LiveAgentUsage>();
+  let recorded = 0;
+  return {
+    openAgent() {
+      const entry = parent.openAgent();
+      live.add(entry);
+      return entry;
+    },
+    liveOutput() {
+      let output = recorded;
+      for (const entry of live) output += entry.output();
+      return output;
+    },
+    recordAgentSession(input) {
+      if (input.live) live.delete(input.live);
+      let output = 0;
+      for (const message of input.messages) output += messageOutput(message);
+      recorded += Math.max(output, input.live?.output() ?? 0);
+      parent.recordAgentSession(input);
+    },
+    snapshot: () => parent.snapshot(),
+  };
+}
+
+/**
+ * A session record's totals, with output no lower than its live entry counted: pi compacts a long session's earlier
+ * messages out of `session.messages`, so its record can hold fewer than ended, and spend must never go back down.
+ */
+function atLeastOutput(totals: WorkflowUsageTotals, liveOutput: number): WorkflowUsageTotals {
+  const missing = liveOutput - totals.output;
+  if (missing <= 0) return totals;
+  return {
+    ...totals,
+    output: liveOutput,
+    totalTokens: totals.totalTokens + missing,
+    coverage: { ...totals.coverage, output: totals.coverage.output === "none" ? "partial" : totals.coverage.output },
+  };
+}
+
+/** The output tokens one ended message holds: an assistant message's, or a tool result's own model usage. */
+function messageOutput(message: unknown): number {
+  return (parseAssistantUsageMessage(message)?.usage ?? parseToolResultUsage(message))?.output ?? 0;
 }
 
 export function emptyWorkflowUsageTotals(): WorkflowUsageTotals {
