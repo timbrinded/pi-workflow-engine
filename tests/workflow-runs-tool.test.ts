@@ -8,7 +8,7 @@ import { isRecord } from "../.pi/extensions/pi-workflow-engine/src/guards.ts";
 import { inlineScriptFingerprint } from "../.pi/extensions/pi-workflow-engine/src/inline-workflow.ts";
 import type { WorkflowProgressSnapshot } from "../.pi/extensions/pi-workflow-engine/src/progress-types.ts";
 import type { RunDiagnosticsSnapshot } from "../.pi/extensions/pi-workflow-engine/src/run-diagnostics.ts";
-import type { ActiveWorkflowInspection } from "../.pi/extensions/pi-workflow-engine/src/workflow-inspections.ts";
+import { WorkflowInspections, type ActiveWorkflowInspection } from "../.pi/extensions/pi-workflow-engine/src/workflow-inspections.ts";
 import { createWorkflowRunRecord, transitionWorkflowRun } from "../.pi/extensions/pi-workflow-engine/src/workflow-run-record.ts";
 import { resolveWorkflowRunOptions } from "../.pi/extensions/pi-workflow-engine/src/options.ts";
 import { persistWorkflowRunScript, ProjectWorkflowRunStore, type WorkflowRunStore } from "../.pi/extensions/pi-workflow-engine/src/workflow-run-store.ts";
@@ -750,6 +750,14 @@ test("a retained run's status reads its record: counts and codes, outcome, files
   } finally {
     await rm(cwd, { recursive: true, force: true });
   }
+});
+
+test("the inspector selects the most recently registered run when start times tie", () => {
+  const inspections = new WorkflowInspections();
+  const ctx = createRunsContext(".", { branch: [], notifications: [] });
+  const { active } = inspections.forSession(ctx);
+  for (const runId of ["first", "second"]) active.set(runId, liveRun({ runId, startedAt: NOW }));
+  assert.equal(inspections.current(ctx), active.get("second"));
 });
 
 test("concurrent sync and background runs each stay live, and /workflow:inspector <runId> opens either before its record", async () => {
