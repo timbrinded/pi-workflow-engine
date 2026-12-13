@@ -208,7 +208,7 @@ export async function runResolvedWorkflow(
       }),
     );
     progress.log(resolvedOptions.resumeFromRunId ? `${RUN_ID_LOG_PREFIX}${runId} (resuming from ${resolvedOptions.resumeFromRunId})` : `${RUN_ID_LOG_PREFIX}${runId}`);
-    const replayUnverified = await resolveRunResumeTrust({
+    const trustedWorkspaceFingerprint = await resolveRunResumeTrust({
       cwd: ctx.cwd,
       options: resolvedOptions,
       runStore,
@@ -238,7 +238,7 @@ export async function runResolvedWorkflow(
       providerCooldowns: dependencies.providerCooldowns ?? processProviderCooldowns,
       resumeEditedWorkflow: resolvedOptions.resumeEditedWorkflow,
       resuming: resumePath !== undefined,
-      replayUnverified,
+      trustedWorkspaceFingerprint,
       retryScheduler: dependencies.retryScheduler ?? defaultAgentRetryScheduler,
       modelProfiles,
       progress,
@@ -396,9 +396,8 @@ async function captureEndOfRunFingerprint(cwd: string, diagnostics: RunDiagnosti
 }
 
 /**
- * Whether the resumed run's unverified entries replay: only with `resumeTrust`, and only when the workspace
- * hashes the same now as when that run ended. Checked once, before any agent runs; the Health block says why
- * it did not apply.
+ * Keep the prior fingerprint only if the user enabled trust and the workspace still matches.
+ * A later live agent can change it, so unverified journal hits must match it again.
  */
 async function resolveRunResumeTrust(input: {
   readonly cwd: string;
@@ -407,14 +406,14 @@ async function resolveRunResumeTrust(input: {
   readonly diagnostics: RunDiagnostics;
   readonly progress: ProgressTracker;
   readonly signal: AbortSignal;
-}): Promise<boolean> {
+}): Promise<string | undefined> {
   const { resumeFromRunId, resumeTrust } = input.options;
-  if (resumeTrust === undefined || resumeFromRunId === undefined) return false;
+  if (resumeTrust === undefined || resumeFromRunId === undefined) return undefined;
   const prior = await input.runStore.load(resumeFromRunId).catch(() => undefined);
   const trust = await resolveResumeTrust(input.cwd, prior?.workspaceFingerprintAtEnd, input.signal);
   input.diagnostics.recordResumeTrust(trust.outcome);
   input.progress.log(`resume trust ${describeResumeTrust(trust.outcome)}${trust.detail === undefined ? "" : ` (${trust.detail})`}`);
-  return trust.outcome === "applied";
+  return trust.outcome === "applied" ? prior?.workspaceFingerprintAtEnd : undefined;
 }
 
 function backgroundPauseError(error: unknown, ...signals: Array<AbortSignal | undefined>): unknown {

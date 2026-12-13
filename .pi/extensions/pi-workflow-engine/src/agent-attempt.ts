@@ -112,8 +112,8 @@ export async function executeAgentAttempt(input: {
       }
     }
 
-    // An unverified entry binds the call alone, with no repository capture: a trusted resume checked the workspace
-    // once. A call with no resume policy is journaled that way, and so is a shared call whose repository could not
+    // An unverified entry binds the call alone, with no repository capture: a trusted resume checks for changes
+    // on a hit. A call with no resume policy is journaled that way, and so is a shared call whose repository could not
     // be captured or whose verified contract did not hold, so a shared call looks up its unverified entry too.
     let unverified: UnverifiedReplayContract | undefined;
     if (contract?.kind === "shared") {
@@ -128,12 +128,12 @@ export async function executeAgentAttempt(input: {
       });
       if (capture.kind === "verified") unverified = { key: replay.key, identity: capture.identity };
       else if (replay.kind === "unverified") {
-        if (rc.replayUnverified === true) rc.progress.log(`${label}: unverified replay unavailable (${capture.reason})`);
+        if (rc.trustedWorkspaceFingerprint !== undefined) rc.progress.log(`${label}: unverified replay unavailable (${capture.reason})`);
         resume = { kind: "disabled", reason: capture.reason };
       }
     }
     if (unverified) {
-      if (rc.replayUnverified === true) {
+      if (rc.trustedWorkspaceFingerprint !== undefined) {
         const cached = await lookupReplayResult({ rc, key: unverified.key, identity: unverified.identity, opts, workspace });
         if (cached.hit) return { kind: "unverified-hit", result: cached.result, contract: unverified };
         if (cached.reason) {
