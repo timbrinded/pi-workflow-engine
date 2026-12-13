@@ -117,6 +117,38 @@ test("a run a subagent starts inside its slot runs within that slot instead of w
   assert.equal(slots.activeCount(), 0);
 });
 
+test("nested siblings share the available slots and grandchildren can still proceed", async () => {
+  for (const capacity of [1, 2]) {
+    const slots = new GlobalAgentSlots();
+    let active = 0;
+    let peak = 0;
+    const child = () => slots.run(capacity, async () => {
+      active++;
+      peak = Math.max(peak, active);
+      await slots.run(capacity, async () => { await Promise.resolve(); });
+      active--;
+    });
+    await slots.run(capacity, () => Promise.all([child(), child(), child()]));
+    assert.equal(peak, capacity);
+    assert.equal(slots.activeCount(), 0);
+  }
+});
+
+test("a background child keeps its borrowed slot until it finishes", async () => {
+  const slots = new GlobalAgentSlots();
+  const gate = Promise.withResolvers<void>();
+  let child: Promise<void> | undefined;
+  await slots.run(1, async () => {
+    child = slots.run(1, () => gate.promise);
+  });
+  assert.equal(slots.activeCount(), 1);
+  const next = slots.run(1, async () => "next");
+  gate.resolve();
+  await child;
+  assert.equal(await next, "next");
+  assert.equal(slots.activeCount(), 0);
+});
+
 test("a call cancelled while waiting for a process-wide slot leaves the queue to the next", async () => {
   const slots = new GlobalAgentSlots();
   let release: (() => void) | undefined;

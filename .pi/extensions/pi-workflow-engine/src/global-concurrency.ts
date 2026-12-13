@@ -2,6 +2,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { performance } from "node:perf_hooks";
 import type { RunContext } from "./agent-runner-types.ts";
 import { abortReason, throwIfAborted } from "./cancellation.ts";
+import { Semaphore } from "./concurrency.ts";
 import { parseWorkflowIntegerString } from "./options.ts";
 
 export const GLOBAL_CONCURRENCY_MIN = 1;
@@ -20,6 +21,12 @@ export function globalConcurrencyCap(runConcurrency: number, env: Record<string,
   return Math.min(GLOBAL_CONCURRENCY_MAX, Math.max(GLOBAL_CONCURRENCY_MIN, configured));
 }
 
+interface SlotHolder {
+  readonly slot: { users: number };
+  active: boolean;
+  children?: Semaphore;
+}
+
 interface SlotWaiter {
   readonly capacity: number;
   readonly admit: () => void;
@@ -33,14 +40,13 @@ interface SlotWaiter {
  * Each acquirer brings its own capacity (see {@link globalConcurrencyCap}): it is admitted while fewer agents
  * than that hold a slot. Waiters are admitted strictly in arrival order, so a run asking for less is never starved.
  *
- * Work started inside a held slot, such as a workflow run a subagent starts through an allowlisted `workflow` tool,
- * runs within that slot instead of taking another: waiting for one while holding one would deadlock once every
- * slot is held by an agent waiting on its nested run.
+ * Nested workflows can take spare slots. Once full, each waiting parent can lend its slot to one child at
+ * a time, so nested runs still progress when every slot belongs to an agent waiting for its children.
  */
 export class GlobalAgentSlots {
   private active = 0;
   private readonly waiters: SlotWaiter[] = [];
-  private readonly holding = new AsyncLocalStorage<true>();
+  private readonly holding = new AsyncLocalStorage<SlotHolder>();
 
   async run<T>(
     capacity: number,
@@ -52,22 +58,40 @@ export class GlobalAgentSlots {
       readonly onQueueWaitMs?: (durationMs: number) => void;
     } = {},
   ): Promise<T> {
-    if (this.holding.getStore() === true) return await fn();
+    const parent = this.holding.getStore();
     throwIfAborted(options.signal);
     const queuedAt = performance.now();
     if (this.waiters.length === 0 && this.active < capacity) {
       this.active++;
+    } else if (parent?.active) {
+      const children = parent.children ??= new Semaphore(1);
+      return await children.run(
+        // A background child can outlive its parent, including while queued here.
+        () => parent.active ? this.useSlot(parent.slot, fn) : this.run(capacity, fn, options),
+        options,
+      );
     } else {
       options.onWait?.();
       await this.waitForSlot(capacity, options.signal);
     }
-    try {
+    return await this.useSlot({ users: 0 }, async () => {
       options.onQueueWaitMs?.(performance.now() - queuedAt);
       throwIfAborted(options.signal);
-      return await this.holding.run(true, fn);
+      return await fn();
+    });
+  }
+
+  private async useSlot<T>(slot: SlotHolder["slot"], fn: () => Promise<T>): Promise<T> {
+    const holder: SlotHolder = { slot, active: true };
+    slot.users++;
+    try {
+      return await this.holding.run(holder, fn);
     } finally {
-      this.active--;
-      this.admitWaiters();
+      holder.active = false;
+      if (--slot.users === 0) {
+        this.active--;
+        this.admitWaiters();
+      }
     }
   }
 

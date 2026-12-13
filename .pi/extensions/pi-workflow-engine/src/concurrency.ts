@@ -21,10 +21,11 @@ export class Semaphore {
     if (!Number.isInteger(max) || max < 1) throw new RangeError("Semaphore capacity must be a positive integer");
   }
 
-  async run<T>(fn: () => Promise<T>, options: { onQueueWaitMs?: (durationMs: number) => void; signal?: AbortSignal } = {}): Promise<T> {
+  async run<T>(fn: () => Promise<T>, options: { onWait?: () => void; onQueueWaitMs?: (durationMs: number) => void; signal?: AbortSignal } = {}): Promise<T> {
     throwIfAborted(options.signal);
     const queuedAt = performance.now();
     if (this.active >= this.max) {
+      options.onWait?.();
       await this.waitForSlot(options.signal);
     } else {
       this.active++;
