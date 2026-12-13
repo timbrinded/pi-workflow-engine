@@ -6,7 +6,8 @@ import { captureEffectiveAgentSessionIdentity } from "./agent-session-identity.t
 import { isRecord } from "./guards.ts";
 import { FINAL_TOOL } from "./agent-session.ts";
 import type { AgentWorkspace, IsolatedAgentWorkspace } from "./agent-workspace.ts";
-import { AMBIGUOUS_JOURNAL_MATCH_REASON, captureAgentJournalKey, type JournalEntryLabel, type JournalIdentity } from "./journal.ts";
+import { AMBIGUOUS_JOURNAL_MATCH_REASON, captureAgentJournalKey, isVerifiedJournalIdentity, type JournalEntryLabel, type JournalIdentity } from "./journal.ts";
+import { resolveResumeTrust } from "./resume-trust.ts";
 import { RESUME_POLICY_OFF_REASON, type ResumeCallOutcome } from "./resume-accounting.ts";
 import { unknownErrorMessage } from "./unknown-error.ts";
 import {
@@ -123,8 +124,8 @@ export function isReplayEnabled(
 }
 
 /** Whether a call may return a journaled result in this run, so its budget is checked only before it runs live. */
-export function mayReplay(replay: AgentReplayPlan, rc: Pick<RunContext, "replayUnverified">): boolean {
-  return isReplayEnabled(replay) || (replay.kind === "unverified" && rc.replayUnverified === true);
+export function mayReplay(replay: AgentReplayPlan, rc: Pick<RunContext, "trustedWorkspaceFingerprint">): boolean {
+  return isReplayEnabled(replay) || (replay.kind === "unverified" && rc.trustedWorkspaceFingerprint !== undefined);
 }
 
 export async function captureSharedRepositoryBeforeSetup(
@@ -208,6 +209,11 @@ export async function lookupReplayResult(input: {
     allowWorkflowSourceMismatch: input.rc.resumeEditedWorkflow,
   });
   if (!cached.hit) return cached;
+  if (!isVerifiedJournalIdentity(input.identity)) {
+    const { cwd, trustedWorkspaceFingerprint, signal } = input.rc;
+    const trust = await resolveResumeTrust(cwd, trustedWorkspaceFingerprint, signal);
+    if (trust.outcome !== "applied") return { hit: false, reason: trust.detail ?? "working tree contents changed" };
+  }
   const validation = await validateCachedResult(cached.value, input.opts, input.rc, input.workspace);
   return validation.ok
     ? { hit: true, result: cached.value }

@@ -22,7 +22,7 @@ export interface ResumeTrustResolution {
 }
 
 const RESUME_TRUST_DESCRIPTIONS: Readonly<Record<ResumeTrustOutcome, string>> = {
-  applied: "applied: the workspace is unchanged since the resumed run ended, so its unverified results replay",
+  applied: "applied: unverified results replay while the workspace matches the resumed run's final state",
   "workspace-changed": "not applied: the workspace changed since the resumed run ended, so its unverified calls run live",
   "no-fingerprint": "not applied: the resumed run kept no end-of-run workspace fingerprint, so no unverified call replays",
   unverifiable: "not applied: the workspace could not be fingerprinted, so unverified calls run live",
@@ -51,7 +51,7 @@ export async function captureWorkspaceFingerprint(
   return { kind: "unverifiable", reason: capture.reason === MUTATION_GUARD_NON_GIT_REASON ? "not a Git work tree" : capture.reason };
 }
 
-/** Compare the workspace now with the resumed run's end-of-run fingerprint, once, before any agent runs. */
+/** Compare the workspace now with the resumed run's end-of-run fingerprint. */
 export async function resolveResumeTrust(
   cwd: string,
   priorFingerprint: string | undefined,

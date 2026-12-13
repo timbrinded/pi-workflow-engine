@@ -60,11 +60,8 @@ interface RunContextBase {
   agentRetries: number;
   pauseOnProviderUsageLimit?: boolean;
   resumeEditedWorkflow?: boolean;
-  /**
-   * The run resumes with `resumeTrust` and the workspace is unchanged since the resumed run ended, so that run's
-   * unverified journal entries replay too.
-   */
-  replayUnverified?: boolean;
+  /** Unverified journal entries may replay only while the workspace still matches this fingerprint. */
+  trustedWorkspaceFingerprint?: string;
   retryScheduler: AgentRetryScheduler;
   modelProfiles: ResolvedWorkflowModelProfiles;
   progress: AgentProgress;

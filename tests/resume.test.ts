@@ -462,6 +462,33 @@ test("an unverified result replays only on a trusted resume of an unchanged work
   }
 });
 
+test("a trusted resume rechecks the workspace after a live writer before reusing a reader", async () => {
+  const cwd = await createGitRepo();
+  try {
+    const live: string[] = [];
+    let contents = "baseline";
+    const createSession = createLiveTextSession((prompt) => {
+      live.push(prompt);
+      if (prompt === "generate report") writeFileSync(join(cwd, "tracked.txt"), contents + "\n");
+    });
+    const mod = workflowModule("review-report", async (api) => {
+      await api.agent("generate report", { resume: "off" });
+      return await api.agent("review tracked.txt");
+    });
+    const run = (runId: string, options?: WorkflowRunOptions) => runEngine({ cwd, mod, runId, live, createSession, options });
+    await run("first");
+    const options = { resumeFromRunId: "first", resumeTrust: "unchanged-workspace" } as const;
+    assert.deepEqual((await run("identical", options)).live, ["generate report"]);
+
+    contents = "revised";
+    const changed = await run("changed", options);
+    assert.deepEqual(changed.live, ["generate report", "review tracked.txt"]);
+    assert.equal(changed.record.health?.resume?.["invalidated:repository-changed"], 1);
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
 test("read-only calls with no verified replay are journaled unverified, and a trusted resume replays them", async () => {
   const cwd = await createGitRepo();
   const live: string[] = [];

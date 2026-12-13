@@ -15,7 +15,7 @@ import {
   type JournalLookup,
   type WorkflowJournal,
 } from "../.pi/extensions/pi-workflow-engine/src/journal.ts";
-import type { AgentResumeContext } from "../.pi/extensions/pi-workflow-engine/src/resume-context.ts";
+import { captureRepositoryMutationGuard, type AgentResumeContext } from "../.pi/extensions/pi-workflow-engine/src/resume-context.ts";
 import { RunDiagnostics } from "../.pi/extensions/pi-workflow-engine/src/run-diagnostics.ts";
 import { createWorkflowUsageRecorder } from "../.pi/extensions/pi-workflow-engine/src/usage.ts";
 import {
@@ -412,7 +412,13 @@ test("a trusted run replays an unverified entry without prompting or spending bu
   };
   const progress = createProgress();
   const exhausted: WorkflowBudget = { total: 100, spent: () => 250, remaining: () => 0 };
-  const rc = createRunContext({ createSession: async () => createTextSession(), journal, progress, budget: exhausted, replayUnverified: true });
+  const cwd = process.cwd();
+  const workspace = await captureRepositoryMutationGuard(cwd);
+  assert.equal(workspace.kind, "verified");
+  const rc = createRunContext({
+    cwd, createSession: async () => createTextSession(), journal, progress, budget: exhausted,
+    trustedWorkspaceFingerprint: workspace.fingerprint,
+  });
 
   assert.equal(await runAgent(rc, "hello", { label: "trusted" }), "earlier");
   assert.equal(lookups.length, 1);
