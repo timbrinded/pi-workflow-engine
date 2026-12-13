@@ -94,7 +94,7 @@ test("captures post-creation effective state and preserves active tool order", a
   assert.match(identity.tools[0]!.source.fingerprint, /^sha256:[a-f0-9]{64}$/);
 });
 
-test("effective prompt, model, thinking, tool order, and runtime version all change the identity", async () => {
+test("effective prompt, model, thinking, tool order, output schema, and runtime version all change the identity", async () => {
   const read = syntheticTool("read", executeRead);
   const bash = syntheticTool("bash", executeBash);
   const options = { workspaceRoot: process.cwd(), sessionCwd: process.cwd(), runtimeVersion: "test-runtime-1" } as const;
@@ -115,6 +115,10 @@ test("effective prompt, model, thinking, tool order, and runtime version all cha
       options,
     ),
     captureEffectiveAgentSessionIdentity(fakeSession({ tools: [read, bash], activeTools: ["bash", "read"] }), options),
+    captureEffectiveAgentSessionIdentity(
+      fakeSession({ tools: [{ ...read, definition: { ...read.definition, outputSchema: { type: "object" } } }, bash] }),
+      options,
+    ),
     captureEffectiveAgentSessionIdentity(fakeSession({ tools: [read, bash], activeTools: ["read", "bash"] }), {
       ...options,
       runtimeVersion: "test-runtime-2",

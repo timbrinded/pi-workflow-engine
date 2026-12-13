@@ -1,3 +1,4 @@
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { Usage } from "@earendil-works/pi-ai";
 import { isFiniteNumber, isRecord } from "./guards.ts";
 import { formatCount } from "./text.ts";
@@ -236,7 +237,28 @@ export function hasWorkflowUsage(snapshot: unknown): snapshot is WorkflowUsageSn
 /** The run's subagent totals as pi's `Usage`, so a tool result adds them to the session's cost. */
 export function workflowUsageForPi(snapshot: unknown): Usage | undefined {
   if (!hasWorkflowUsage(snapshot)) return undefined;
-  const { input, output, cacheRead, cacheWrite, totalTokens, cost } = snapshot.totals;
+  return piUsage(snapshot.totals);
+}
+
+/** Pi 1.8+ counts usage outside tool results. Group the run by model so a large fan-out adds few entries. */
+export function appendWorkflowUsage(pi: Partial<Pick<ExtensionAPI, "appendUsage">>, snapshot: WorkflowUsageSnapshot): void {
+  if (!pi.appendUsage) return;
+  const groups = Map.groupBy(snapshot.agents, (agent) => JSON.stringify([agent.provider, agent.model]));
+  for (const agents of groups.values()) {
+    const { provider, model } = agents[0]!;
+    const totals = sumTotals(agents.map((agent) => agent.usage));
+    if (totals.totalTokens === 0 && totals.cost.total === 0) continue;
+    pi.appendUsage({
+      kind: "subagent",
+      provider: provider ?? "unknown",
+      model: model ?? "unknown",
+      usage: piUsage(totals),
+    });
+  }
+}
+
+function piUsage(totals: WorkflowUsageTotals): Usage {
+  const { input, output, cacheRead, cacheWrite, totalTokens, cost } = totals;
   return { input, output, cacheRead, cacheWrite, totalTokens, cost: { ...cost } };
 }
 

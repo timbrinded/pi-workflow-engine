@@ -30,6 +30,7 @@ export interface EffectiveToolDefinitionLike {
   readonly name: string;
   readonly description: string;
   readonly parameters: unknown;
+  readonly outputSchema?: unknown;
   readonly promptSnippet?: string;
   readonly promptGuidelines?: readonly string[];
   readonly executionMode?: string;
@@ -170,6 +171,8 @@ async function captureToolIdentity(
       definition: {
         description: stringValue(definition.description, `definition description for active tool "${name}"`),
         parameters: definition.parameters,
+        // Codemode receives a structured value instead of plain text when the tool declares this.
+        ...(definition.outputSchema === undefined ? {} : { outputSchema: definition.outputSchema }),
         promptSnippet: optionalString(definition.promptSnippet, `prompt snippet for active tool "${name}"`),
         promptGuidelines: definitionGuidelines,
         executionMode: optionalString(definition.executionMode, `execution mode for active tool "${name}"`),

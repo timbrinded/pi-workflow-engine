@@ -30,10 +30,9 @@ const MCP_TOOL_REFERENCE = /mcp__[A-Za-z0-9_-]+/g;
 const SUB_WORKFLOW_CALL = /\bworkflow\s*\(/;
 
 /**
- * Which tools a `workflow` tool call may reach, for pi's `reachesTools`, read from the same request the
- * call executes. Before the call runs, pi's MCP extension waits for every server whose namespace a
- * returned word contains, or for all of them on `"all"`. Without that wait a synchronous run early in a
- * session can start before MCP tools register, and agents that name them then fail at the host-tools bridge.
+ * Up-front `reachesTools` policy for validation and hosts without pending namespaces. For execution on
+ * pi 1.10+, the host bridge waits per agent instead. Older hosts wait for every server whose namespace
+ * a returned word contains, or for all of them on `"all"`.
  *
  * - A `validateOnly` call runs nothing, but it reports which installed tools match each `toolHints` category, MCP
  *   tools included, so it reaches `"all"` to see every server that connects. Each server's readiness settles once.

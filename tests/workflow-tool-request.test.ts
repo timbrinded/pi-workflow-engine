@@ -56,3 +56,11 @@ test("a script file reaches every server unread, since pi asks on its main threa
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("Pi 1.10 starts workflows before MCP discovery finishes, except for a tool inventory preflight", () => {
+  const { tool } = captureWorkflowExtension(undefined, { getPendingNamespaces: () => [] });
+  assert.deepEqual(tool.reachesTools?.({ name: "code-review" }), []);
+  assert.deepEqual(tool.reachesTools?.({ script: MCP_SCRIPT }), []);
+  assert.deepEqual(tool.reachesTools?.({ scriptPath: "/dev/zero" }), []);
+  assert.equal(tool.reachesTools?.({ name: "code-review", validateOnly: true }), "all");
+});

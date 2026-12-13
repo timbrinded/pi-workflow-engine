@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "bun:test";
 import {
+  appendWorkflowUsage,
   createChildUsageSink,
   createWorkflowUsageRecorder,
   emptyWorkflowUsageTotals,
@@ -410,4 +411,27 @@ test("a usage snapshot with a host-fallback flag still validates, and a malforme
 
   const malformed = { ...snapshot, agents: snapshot.agents.map((agent) => ({ ...agent, hostFallback: "yes" })) };
   assert.equal(formatWorkflowUsageLine(malformed, { models: true }), undefined);
+});
+
+test("Pi receives one usage entry per model for a run outside a synchronous tool result", () => {
+  const usage = createWorkflowUsageRecorder();
+  for (const model of ["small", "large", "small"]) {
+    usage.recordAgentSession({ label: "review", messages: [assistantUsage({ provider: "local", model })] });
+  }
+  const entries: unknown[] = [];
+  const host = { appendUsage: (entry: unknown) => entries.push(entry) };
+  appendWorkflowUsage({}, usage.snapshot());
+  appendWorkflowUsage(host, createWorkflowUsageRecorder().snapshot());
+  assert.equal(entries.length, 0);
+  appendWorkflowUsage(host, usage.snapshot());
+  assert.deepEqual(entries, ["small", "large"].map((model) => {
+    const count = model === "small" ? 2 : 1;
+    return {
+      kind: "subagent", provider: "local", model,
+      usage: {
+        input: 10 * count, output: 5 * count, cacheRead: 0, cacheWrite: 0, totalTokens: 15 * count,
+        cost: { input: 0.01 * count, output: 0.02 * count, cacheRead: 0, cacheWrite: 0, total: 0.03 * count },
+      },
+    };
+  }));
 });

@@ -63,7 +63,7 @@ import { registerWorkflowRunCommand, WorkflowRunController } from "./src/workflo
 import { completeCurrentArgument, splitArgumentPrefix } from "./src/command-completions.ts";
 import { assertSupportedPiVersion } from "./src/pi-compat.ts";
 import { formatWorkflowInspection, workflowInspectionSnapshot } from "./src/ui/workflow-format.ts";
-import { workflowUsageForPi, type WorkflowUsageSnapshot } from "./src/usage.ts";
+import { appendWorkflowUsage, workflowUsageForPi, type WorkflowUsageSnapshot } from "./src/usage.ts";
 import { unknownErrorMessage } from "./src/unknown-error.ts";
 import { formatScriptLineExcerpt } from "./src/script-error-location.ts";
 import { createHostToolBridge, isMcpToolName } from "./src/host-tools.ts";
@@ -465,6 +465,8 @@ export async function sendWorkflowResult(
 }
 
 interface WorkflowExecutionHooks {
+  /** A synchronous tool reports usage on its result. Other entry points record it in the Pi session. */
+  readonly onToolUsage?: (snapshot: WorkflowUsageSnapshot) => void;
   readonly perfRecorder?: PerfSink;
   /** Receives the run's Health block and resume call as it settles, a failed run's included. */
   readonly onSettled?: (report: WorkflowRunReport) => void;
@@ -498,6 +500,12 @@ async function executeResolvedWorkflow(
       perfRecorder,
       runResolvedWorkflow,
       resolveWorkflow: (ref) => resolveWorkflowRef(ctx, ref, perfRecorder),
+      onUsageSnapshot(snapshot) {
+        if (hooks.onToolUsage) hooks.onToolUsage(snapshot);
+        else if (liveInspection && inspectionsFor(pi).activeRun(ctx, liveInspection.runId) === liveInspection) {
+          appendWorkflowUsage(pi, snapshot);
+        }
+      },
       onSettled(settledReport) {
         report = settledReport;
         hooks.onSettled?.(settledReport);
@@ -718,6 +726,8 @@ function registerWorkflowTool(
   shortcuts: DynamaxShortcuts,
   dynamax: DynamaxHandle,
 ): void {
+  // Pi 1.10 exposes live MCP readiness. Earlier hosts need the original up-front reach calculation.
+  const pending = typeof pi.getPendingNamespaces === "function" ? () => pi.getPendingNamespaces() : undefined;
   const workflow = defineTool({
     name: WORKFLOW_TOOL_NAME,
     label: "Workflow",
@@ -732,7 +742,7 @@ function registerWorkflowTool(
     // pool, which counts every running run's spend as its agents' turns end, and the process-wide agent cap
     // bounds their agents together, so serializing them would only slow the turn (and every other tool call in
     // the message with them).
-    reachesTools: workflowToolReach,
+    reachesTools: (input) => pending && !input.validateOnly ? [] : workflowToolReach(input),
     promptGuidelines: [
       "Use workflow only when the user opted into workflow orchestration via `dynamax`, sticky `/workflow:dynamax`, an explicit request to run/author a workflow, or a command/skill instruction.",
       `Before writing or editing an inline workflow script, read the workflow-authoring skill (${WORKFLOW_AUTHORING_SKILL_PATH}); it is the script API and pattern reference.`,
@@ -994,13 +1004,9 @@ function registerWorkflowTool(
       // Marks the tool row as running (rendered `● running <name>`) until the envelope replaces it.
       onUpdate?.({ content: [{ type: "text", text: `Running workflow ${resultName}.` }], details: { state: "running", name: resultName } });
       // Only this synchronous path may bridge host MCP tools: executeTool ends with the tool call.
-      const hostTools = createHostToolBridge(() => pi.getAllTools(), ctx);
+      const hostTools = createHostToolBridge(() => pi.getAllTools(), ctx, pending);
       // Keep the latest usage: a failed run still reports what its agents spent instead of dropping it with the error.
       let spent: WorkflowUsageSnapshot | undefined;
-      const onUsageSnapshot = (snapshot: WorkflowUsageSnapshot) => {
-        spent = snapshot;
-        return runOptions.onUsageSnapshot?.(snapshot);
-      };
       // A failed run still names its run, script and journal, so the host can fix the script and resume.
       let run: WorkflowRunMetadata | undefined;
       const onRunMetadata = (metadata: WorkflowRunMetadata) => {
@@ -1017,8 +1023,12 @@ function registerWorkflowTool(
           resultName,
           mod,
           resultArgs,
-          { ...runOptions, hostTools, onUsageSnapshot, onRunMetadata },
-          { perfRecorder, onSettled: (settledReport) => { report = settledReport; } },
+          { ...runOptions, hostTools, onRunMetadata },
+          {
+            perfRecorder,
+            onToolUsage: (snapshot) => { spent = snapshot; },
+            onSettled: (settledReport) => { report = settledReport; },
+          },
         );
         envelope = argsReusedFromRunId === undefined ? settled : { ...settled, argsReusedFromRunId };
       } catch (error) {

@@ -1,5 +1,7 @@
 import type { AgentToolCallOutcome } from "@earendil-works/pi-agent-core";
-import { defineTool, type ExtensionToolContext, type ToolDefinition, type ToolInfo } from "@earendil-works/pi-coding-agent";
+import { defineTool, type ExtensionAPI, type ExtensionToolContext, type ToolDefinition, type ToolInfo } from "@earendil-works/pi-coding-agent";
+import { raceWithAbort, throwIfAborted } from "./cancellation.ts";
+import type { AgentOptions } from "./types.ts";
 
 /** pi names MCP tools `mcp__<server>__<tool>`; its MCP extension also registers these resource tools. */
 const MCP_TOOL_PREFIX = "mcp__";
@@ -33,6 +35,8 @@ export class WorkflowHostToolUnavailableError extends Error {
  * in the host's context, so a local MCP tool sees the main checkout even for an isolated worktree agent.
  */
 export interface HostToolBridge {
+  /** Wait outside agent slots, only for namespaces this agent can use. */
+  waitForTools?(options: Pick<AgentOptions, "tools" | "toolHints">, signal?: AbortSignal): Promise<void>;
   /** Callable host MCP tools, read as each agent starts so servers that connected mid-run are included. */
   tools(): readonly ToolInfo[];
   execute(name: string, args: unknown, signal: AbortSignal | undefined): Promise<AgentToolCallOutcome>;
@@ -45,8 +49,26 @@ export interface HostToolBridge {
 export function createHostToolBridge(
   registeredTools: () => readonly ToolInfo[],
   ctx: Pick<ExtensionToolContext, "tools" | "executeTool">,
+  pending?: ExtensionAPI["getPendingNamespaces"],
 ): HostToolBridge {
   return {
+    async waitForTools({ tools, toolHints }, signal) {
+      if (!pending) return;
+      const all = toolHints?.includes("external-search") || tools?.some((name) => MCP_RESOURCE_TOOLS.has(name));
+      if (!all && !tools?.some(isMcpToolName)) return;
+      const servers = pending().filter(({ namespace }) =>
+        namespace.name.startsWith(MCP_TOOL_PREFIX) &&
+        (all || tools?.some((name) => name.startsWith(`${namespace.name}__`)))
+      );
+      if (servers.length === 0) return;
+      // Match Pi's one-minute limit. A failed server leaves its tools unavailable. The normal allowlist
+      // and required-hint checks in agent-session decide whether the agent can proceed.
+      const timeout = AbortSignal.timeout(60_000);
+      await raceWithAbort(
+        () => Promise.allSettled(servers.map((server) => server.ready)),
+        signal ? AbortSignal.any([signal, timeout]) : timeout,
+      ).catch(() => throwIfAborted(signal));
+    },
     tools() {
       const callable = new Set(ctx.tools.map((tool) => tool.name));
       return registeredTools().filter((tool) => isMcpToolName(tool.name) && callable.has(tool.name));
@@ -65,12 +87,19 @@ export function hostToolProxy(tool: ToolInfo, bridge: HostToolBridge): ToolDefin
     label: tool.name,
     description: tool.description,
     parameters: tool.parameters,
+    outputSchema: tool.outputSchema,
     promptGuidelines: tool.promptGuidelines,
     namespace: tool.namespace,
     annotations: tool.annotations,
     async execute(_toolCallId, params, signal) {
       const outcome = await bridge.execute(tool.name, params, signal);
-      return { content: outcome.result.content, details: undefined, ...(outcome.isError ? { isError: true } : {}) };
+      const { content, structuredContent } = outcome.result;
+      return {
+        content,
+        details: undefined,
+        ...(structuredContent !== undefined ? { structuredContent } : {}),
+        ...(outcome.isError ? { isError: true } : {}),
+      };
     },
   });
 }

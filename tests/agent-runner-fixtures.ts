@@ -225,7 +225,7 @@ export const DEFAULT_SESSION_MODEL = testModel("test", "default-session-model");
 type FinalTool = NonNullable<Parameters<CreateAgentSession>[0]["customTools"]>[number];
 type ToolExecuteContext = Parameters<FinalTool["execute"]>[4];
 
-const unusedToolContext = new Proxy(
+export const unusedToolContext = new Proxy(
   {},
   {
     get(_target, property) {

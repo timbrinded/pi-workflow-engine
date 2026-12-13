@@ -99,6 +99,8 @@ export async function runAgent(
       if (started) rc.progress.agentWaiting(rowId, reason);
     };
     try {
+      // A connecting MCP server must not occupy a model slot or delay independent local agents.
+      if (rc.hostTools?.waitForTools) await rc.hostTools.waitForTools(effectiveOpts, agentRc.signal);
       // Each pass takes the slots for one stretch of work and gives them back to wait: for a provider cooldown, or
       // for a whole-agent retry's backoff, so other agents run meanwhile.
       while (true) {

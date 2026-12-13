@@ -49,6 +49,20 @@ export function lastAssistantTextExcerpt(messages: SessionMessages): string | un
 }
 
 /**
+ * Only a complete answer in the final turn can replace a repair. Reject examples embedded in prose,
+ * earlier tool turns and truncated generations, even when a fragment happens to match the schema.
+ */
+export function completeStructuredAnswer(messages: SessionMessages, schema: TSchema): { found: true; value: unknown } | undefined {
+  const last = messages.at(-1);
+  if (last?.role !== "assistant" || last.stopReason !== "stop" || last.content.some((part) => part.type === "toolCall")) return;
+  const text = assistantText(last).trim();
+  const json = /^```json([\s\S]*)```$/i.exec(text)?.[1]?.trim() ?? text;
+  if (!json.startsWith("{") && !json.startsWith("[")) return;
+  const parsed = parseJson(json);
+  if (parsed.ok && matchesSchema(schema, parsed.value)) return { found: true, value: parsed.value };
+}
+
+/**
  * A schema-valid answer the agent wrote as text instead of calling `final_answer`: its assistant messages newest
  * first, in each the last ```json fence, then its outermost JSON objects and arrays, last first. Only a value that
  * passes the schema is returned, so a salvaged answer is one `final_answer` would have accepted.

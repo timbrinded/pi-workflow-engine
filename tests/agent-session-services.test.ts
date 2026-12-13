@@ -254,7 +254,7 @@ test("production session services load skills, tools, host runtime providers, an
     assert.ok(session.getActiveToolNames().includes("read"));
     assert.ok(session.getActiveToolNames().includes(FINAL_TOOL));
     assert.ok(session.getToolDefinition("read"));
-    assert.ok(session.getToolDefinition(FINAL_TOOL));
+    assert.deepEqual(session.getToolDefinition(FINAL_TOOL)?.constrainedSampling, { type: "json_schema", strict: "prefer" });
     // SDK sessions load no built-ins: codemode exists only for agents that allowlist it.
     assert.equal(session.getAllTools().some((tool) => tool.name === CODEMODE_TOOL), false);
     const scripted = await openAgentSession({
@@ -269,10 +269,10 @@ test("production session services load skills, tools, host runtime providers, an
     assert.deepEqual([...scripted.session.getActiveToolNames()].sort(), [CODEMODE_TOOL, FINAL_TOOL, "read"]);
     // The agent answers itself; a script cannot call final_answer on its behalf.
     assert.equal(scripted.session.getAllTools().find((tool) => tool.name === FINAL_TOOL)?.exposure, "model-only");
-    // Its codemode calls take slots in tool_call, so it runs tool calls one at a time; other agents keep pi's default.
+    // The installed Pi queues workers internally. Both kinds of sessions keep parallel tool execution.
     assert.ok("agent" in scripted.session);
     assert.ok(scripted.session.agent instanceof Agent);
-    assert.equal(scripted.session.agent.toolExecution, "sequential");
+    assert.equal(scripted.session.agent.toolExecution, "parallel");
     assert.ok("agent" in session);
     assert.ok(session.agent instanceof Agent);
     assert.equal(session.agent.toolExecution, "parallel");

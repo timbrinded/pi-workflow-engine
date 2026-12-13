@@ -70,6 +70,7 @@ export interface WorkflowExecutionInput {
   readonly perfRecorder?: PerfSink;
   readonly runResolvedWorkflow: ResolvedWorkflowRunner;
   readonly resolveWorkflow: (ref: WorkflowRef) => Promise<LoadedWorkflow>;
+  readonly onUsageSnapshot?: (snapshot: WorkflowUsageSnapshot) => void;
   readonly onProgressSource?: (source: WorkflowProgressSource | undefined) => void | Promise<void>;
   readonly onProgressSnapshot?: (snapshot: WorkflowProgressSnapshot) => void | Promise<void>;
   /** Called once the run settles, before its result returns or its error is rethrown. */
@@ -100,7 +101,10 @@ export async function executeWorkflowInvocation(input: WorkflowExecutionInput): 
     },
     onUsageSnapshot(snapshot) {
       usageSnapshot = snapshot;
-      return notifyLifecycleObservers(() => options.onUsageSnapshot?.(snapshot));
+      return notifyLifecycleObservers(
+        () => input.onUsageSnapshot?.(snapshot),
+        () => options.onUsageSnapshot?.(snapshot),
+      );
     },
     onRunMetadata(metadata) {
       runMetadata = metadata;

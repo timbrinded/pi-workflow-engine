@@ -98,6 +98,7 @@ export interface CapturedWorkflowExtension {
 
 /** What the no-op pi host reports beyond the extension's own registrations. */
 export interface CapturedHost {
+  readonly getPendingNamespaces?: ExtensionAPI["getPendingNamespaces"];
   /** `pi.getAllTools()`: the tools installed in the host session. */
   readonly tools?: readonly ToolInfo[];
 }
@@ -142,6 +143,7 @@ export function captureWorkflowExtension(
       sentUserMessages.push(content);
     },
     getAllTools: () => [...(host.tools ?? [])],
+    getPendingNamespaces: host.getPendingNamespaces,
   } as unknown as ExtensionAPI;
   workflowEngine(fakePi, shortcuts);
   if (!capturedTool) throw new Error("workflow tool was not registered");

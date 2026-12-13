@@ -8,6 +8,7 @@ export interface ExecResultLike {
   readonly stderr?: string;
   readonly code: number;
   readonly killed?: boolean;
+  readonly truncated?: boolean;
 }
 
 export type ExecLike = (
@@ -166,6 +167,7 @@ async function runCommand(
   try {
     const result = await exec("gh", args, { cwd, timeout: 30_000, signal });
     throwIfAborted(signal);
+    if (result.truncated) return { ok: false, reason: "GitHub CLI output exceeded Pi's buffer limit." };
     if (result.code !== 0) return { ok: false, reason: result.stderr?.trim() || `gh exited with code ${result.code}` };
     return { ok: true, stdout: result.stdout };
   } catch (error) {

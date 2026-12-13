@@ -53,12 +53,12 @@ function createTuiContext(customResult?: unknown, sessionId = "test-session"): {
   ctx: ExtensionContext;
   customCalls: () => number;
   customOptions: () => readonly unknown[];
-  customRenders: () => readonly string[][];
+  customRenders: () => readonly (readonly string[])[];
   notifications: () => readonly string[];
 } {
   let customCallCount = 0;
   const customOptionValues: unknown[] = [];
-  const customRenderLines: string[][] = [];
+  const customRenderLines: (readonly string[])[] = [];
   const notificationMessages: string[] = [];
   const theme = {
     fg: (_color: string, text: string) => text,

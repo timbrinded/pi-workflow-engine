@@ -5,6 +5,7 @@ import {
   createCodemodeExtension,
   defineTool,
   SessionManager,
+  VERSION,
   type CreateAgentSessionOptions,
   type CreateAgentSessionServicesOptions,
   type ModelRegistry,
@@ -14,6 +15,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { prepareAgentSkillResources } from "./agent-skills.ts";
 import { createCodemodeSlotExtension, runToolCallsSequentially } from "./codemode-slots.ts";
+import { piQueuesCodemodeWorkers } from "./pi-compat.ts";
 import type {
   AgentExecutionOptions,
   AgentProgress,
@@ -38,7 +40,7 @@ import {
 } from "./provider-usage-limit.ts";
 import { AgentOutputLimit, wrapUpMessage, type AgentTurnVerdict } from "./agent-output-limit.ts";
 import { agentMaxOutputTokens, AgentTurnWatch, type AgentLifecycle, type AgentLifecycleWrapUpReason } from "./agent-lifecycle.ts";
-import { lastAssistantTextExcerpt, salvageStructuredAnswer } from "./agent-salvage.ts";
+import { completeStructuredAnswer, lastAssistantTextExcerpt, salvageStructuredAnswer } from "./agent-salvage.ts";
 import { synchronizeWorkflowModelRuntime } from "./agent-session-providers.ts";
 import { hostToolProxy, isMcpToolName, WorkflowHostToolUnavailableError, type HostToolBridge } from "./host-tools.ts";
 import { matchesAgentToolHint, WorkflowToolHintUnavailableError } from "./tool-capabilities.ts";
@@ -49,6 +51,7 @@ import { WORKFLOW_RUNS_TOOL_NAME, WORKFLOW_TOOL_NAME, type AgentToolHint } from 
 export const FINAL_TOOL = "final_answer";
 /** pi's codemode tool; SDK sessions only have it when their resource loader registers the extension. */
 export const CODEMODE_TOOL = "codemode";
+const needsCodemodeSlots = !piQueuesCodemodeWorkers(VERSION);
 
 /** pi's stock prompt frames a chat with a person; a subagent's last message is program data instead. */
 const RETURN_VALUE_FRAMING =
@@ -115,6 +118,8 @@ export async function openAgentSession(input: {
           description:
             "Return your final structured answer. This MUST be your last action — do not write a normal reply after calling it.",
           parameters: opts.schema,
+          // Pi falls back to ordinary tool validation for unsupported providers and schemas.
+          constrainedSampling: { type: "json_schema", strict: "prefer" },
           // The agent's own terminal action: a codemode script must not answer on its behalf.
           exposure: "model-only",
           async execute(_toolCallId, params) {
@@ -306,9 +311,11 @@ export async function promptAgentSession(input: {
       opts.schema ? `${prompt}\n\nWhen finished, return your result by calling the ${FINAL_TOOL} tool.` : prompt,
     );
     let repairs = 0;
+    let complete: ReturnType<typeof completeStructuredAnswer>;
     while (opts.schema && !handle.hasStructuredResult() && repairs < MAX_SCHEMA_REPAIR_ATTEMPTS) {
       throwIfAborted(rc.signal);
-      if (!mayPromptAgain("no final answer")) break;
+      complete = completeStructuredAnswer(session.messages, opts.schema);
+      if (complete || !mayPromptAgain("no final answer")) break;
       repairs++;
       narrowToFinalAnswer();
       rc.progress.log(`${label}: no final answer; re-prompting (${repairs}/${MAX_SCHEMA_REPAIR_ATTEMPTS})`);
@@ -342,7 +349,7 @@ export async function promptAgentSession(input: {
         }
         if (handle.hasStructuredResult()) return handle.structuredResult();
         // An answer the agent wrote as text instead counts if it passes the schema, as a final_answer call would.
-        const salvaged = salvageStructuredAnswer(session.messages, opts.schema);
+        const salvaged = complete ?? salvageStructuredAnswer(session.messages, opts.schema);
         if (salvaged.found) {
           rc.progress.log(`${label}: no final_answer call; used the schema-valid answer in its text`);
           rc.perf.counter("agent.structured_salvaged");
@@ -467,6 +474,7 @@ async function prepareAgentSessionResources(input: {
   const codemode = opts.tools?.includes(CODEMODE_TOOL) ?? false;
   const services = await createAgentSessionServices({
     cwd,
+    modelRuntimeSignal: rc.signal,
     resourceLoaderOptions: {
       ...preparedSkills.resourceLoaderOptions,
       ...(codemode
@@ -500,7 +508,7 @@ async function prepareAgentSessionResources(input: {
         services,
         ...commonSessionOptions(sessionOptions),
       });
-      if (codemode) runToolCallsSequentially(created.session);
+      if (codemode && needsCodemodeSlots) runToolCallsSequentially(created.session);
       return created;
     },
   };
@@ -510,14 +518,16 @@ async function prepareAgentSessionResources(input: {
  * SDK sessions load none of pi's built-in extensions, so codemode is registered only for agents whose
  * allowlist names it. Scripts can call just the agent's other allowed tools. Mode "on" keeps those
  * tools declared whatever the user's `codemode.mode`, so the author's allowlist stays what the model sees.
- * Its calls queue for the process-wide codemode slots instead of failing at pi's worker limit, so the
- * session runs its tool calls one at a time.
+ * Let Pi queue workers across the host and agents. Only older hosts need a separate queue and
+ * sequential execution to avoid deadlocking in the tool_call hooks.
  */
 function codemodeExtensions(onWait: ((waiting: boolean) => void) | undefined): Pick<SessionResourceLoaderOptions, "extensionFactories"> {
   return {
     extensionFactories: [
       { name: CODEMODE_TOOL, factory: createCodemodeExtension({ mode: "on" }), replaceable: true },
-      { name: "workflow-codemode-slots", factory: createCodemodeSlotExtension(CODEMODE_TOOL, undefined, onWait), hidden: true },
+      ...(needsCodemodeSlots
+        ? [{ name: "workflow-codemode-slots", factory: createCodemodeSlotExtension(CODEMODE_TOOL, undefined, onWait), hidden: true }]
+        : []),
     ],
   };
 }

@@ -100,7 +100,7 @@ export function decorateDynamaxEditor(
     }, Math.max(0, delayMs));
   };
 
-  const decoratedRender = (width: number): string[] => {
+  const decoratedRender = (width: number): readonly string[] => {
     const lines = originalRender.call(editor, width);
     const signature = visibleDynamaxSignature(lines);
     if (signature !== lastSignature) {
@@ -125,7 +125,8 @@ export function decorateDynamaxEditor(
       cancelAnimation();
     }
 
-    return lines.map((line) => highlightDynamaxTokens(line, shinePosition));
+    // Pi can reuse an unchanged frame. Avoid rebuilding the editor rows for ordinary prompts.
+    return signature ? lines.map((line) => highlightDynamaxTokens(line, shinePosition)) : lines;
   };
 
   editor.render = decoratedRender;
@@ -207,7 +208,7 @@ function foregroundRestoreAt(line: string, rawPosition: number): string {
   return `${RESET_FOREGROUND}${controls}`;
 }
 
-function visibleDynamaxSignature(lines: string[]): string {
+function visibleDynamaxSignature(lines: readonly string[]): string {
   const matches: string[] = [];
   for (let lineIndex = 0; lineIndex < lines.length; lineIndex++) {
     const { visibleText } = mapVisibleCharacters(lines[lineIndex]!);

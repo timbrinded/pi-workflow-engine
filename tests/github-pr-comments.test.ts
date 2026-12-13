@@ -9,6 +9,14 @@ import {
 } from "../.pi/extensions/pi-workflow-engine/src/review/github-pr-comments.ts";
 import { isCommentableIssue, toReviewIssues } from "../.pi/extensions/pi-workflow-engine/src/review/review-issues.ts";
 
+test("a truncated GitHub response reports the output limit before parsing a partial diff", async () => {
+  const result = await resolveGitHubPrContext(
+    async () => ({ code: 143, killed: true, truncated: true, stdout: '{"headRefOid":' }), "/repo", 123,
+  );
+  assert.equal(result.ok, false);
+  if (!result.ok) assert.match(result.reason, /buffer limit/);
+});
+
 test("posts inline comments through gh api with path line and head sha", async () => {
   const calls: Array<{ command: string; args: readonly string[]; cwd: string | undefined }> = [];
   const exec: ExecLike = async (command, args, options) => {

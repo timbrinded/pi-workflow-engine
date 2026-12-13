@@ -2,7 +2,7 @@ import type { AgentSession, ExtensionFactory } from "@earendil-works/pi-coding-a
 import { Semaphore } from "./concurrency.ts";
 
 /**
- * pi runs at most this many codemode scripts per process, and rejects one more with "Codemode worker
+ * Before 1.4, pi runs at most this many codemode scripts per process, and rejects one more with "Codemode worker
  * limit reached" instead of waiting (pi 1.3 `extensions/codemode/execute.js`). Every subagent shares
  * that limit with the others and with the host, so a fan-out of codemode agents would fail calls.
  */

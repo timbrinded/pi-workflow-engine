@@ -2,6 +2,12 @@ const MINIMUM_PI_VERSION = "1.0.0";
 
 const MINIMUM_PI_CORE = [1, 0, 0] as const;
 
+/** Pi 1.4 moved worker admission into codemode execution, after parallel tool hooks finish. */
+export function piQueuesCodemodeWorkers(version: string): boolean {
+  const core = parseVersionCore(version);
+  return core !== undefined && compareVersionCore(core, [1, 4, 0]) >= 0;
+}
+
 /** Fail during extension registration instead of failing later in a workflow. */
 export function assertSupportedPiVersion(version: string): void {
   const core = parseVersionCore(version);

@@ -58,7 +58,7 @@ Agent options:
 | --- | --- |
 | `profile` | `"small"`, `"medium"`, or `"big"`: the user's central model routes. Set one on every agent: with no `model`, `profile` or phase profile it runs on the host model, and the run warns. |
 | `label`, `phase` | Row label and phase group in the progress tree. |
-| `schema` | TypeBox schema; the agent must answer through a validated `final_answer` tool. Two repair attempts, then the call rejects with code `WORKFLOW_STRUCTURED_OUTPUT_NONCOMPLIANCE`. |
+| `schema` | TypeBox schema for the terminating `final_answer` tool. The engine validates the result and makes up to two repair attempts for missing answers. |
 | `tools` | Strict allowlist of tool names, for example `["read", "bash", "grep", "find", "ls"]`. `[]` gives a tool-free agent. Omitted, with no `toolHints` or isolation, the agent gets pi's default tools, `edit` and `write` included, in the shared checkout, and the run warns. |
 | `toolHints` | `["search"]` adds installed grep/find/code-search tools; `["external-search"]` adds web search, browsing, and URL-extraction tools. `requireToolHints: true` fails before prompting when a hint matched nothing. |
 | `skills` | Pi skills to expose to this subagent; none by default. |
@@ -70,7 +70,7 @@ Agent options:
 | `maxTurns` | Tool turns after which the agent is asked to finish; its time limit still bounds it. |
 | `resume`, `resumeInputs`, `cacheKey` | Replay controls (see Resume). `maxOutputTokens`, `reserve`, `timeoutMs` and `maxTurns` are limits, not part of the call's replay identity. |
 
-Add `"codemode"` to an agent's `tools` when it should batch or filter many tool calls in one script; those scripts can call only the agent's other allowed tools. Host MCP tools reach subagents only in synchronous `workflow` tool runs: name them in `tools` (for example `"mcp__linear__create_issue"`) or use `toolHints: ["external-search"]`. Background runs and `/workflow` commands cannot bridge them, and an agent that names one fails before prompting.
+Add `"codemode"` to an agent's `tools` when it should batch or filter many tool calls in one script; those scripts can call only the agent's other allowed tools. On pi 1.4+, independent calls in a script can run concurrently. On current pi, read `content` or `structuredContent` from a structured MCP result. Host MCP tools reach subagents only in synchronous `workflow` tool runs: name them in `tools` (for example `"mcp__linear__create_issue"`) or use `toolHints: ["external-search"]`. Background runs and `/workflow` commands cannot bridge them, and an agent that names one fails before prompting.
 
 ## Profiles, labels, and phases
 
@@ -191,7 +191,7 @@ try {
 ## Limits and salvage
 
 - **Partial results.** A failed agent's error keeps what it can; read it with `parallel(..., { settled: true })` or a `try`/`catch`. A timed-out or skipped agent's `details.partialText` holds an excerpt of its last message. A failed isolated agent's changes are saved to `details.patchPath` (`.pi/.workflow-runs/<runId>.<label>.patch`), which the Health block's `Salvaged patches:` line names; review it before `git apply`.
-- **Structured output.** A schema agent that never calls `final_answer` but wrote a schema-valid JSON answer in its text returns that answer (`structured_salvaged`); otherwise its `WORKFLOW_STRUCTURED_OUTPUT_NONCOMPLIANCE` error carries `details.excerpt`. A text agent whose final message is empty is asked once more, then returns `""` (`empty_result`): treat `""` as no answer.
+- **Structured output.** A complete schema-valid JSON object or array returned as the final text skips repairs (`structured_salvaged`). The engine also checks for embedded answers after repairs. If recovery fails, `WORKFLOW_STRUCTURED_OUTPUT_NONCOMPLIANCE` carries `details.excerpt`. A text agent whose final message is empty is asked once more, then returns `""` (`empty_result`): treat `""` as no answer.
 
 ## Provider limits
 

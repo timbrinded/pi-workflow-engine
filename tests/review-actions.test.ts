@@ -56,7 +56,7 @@ test("fix action returns a programmatic workflow instead of a parent follow-up",
       sent.push({ content: typeof content === "string" ? content : "non-text", deliverAs: options?.deliverAs });
     },
     async exec() {
-      return { code: 1, stdout: "", stderr: "not used", killed: false };
+      return { code: 1, stdout: "", stderr: "not used", killed: false, truncated: false };
     },
   };
   const ctx: ReviewActionContext = {
@@ -106,7 +106,7 @@ test("fix action propagates cancellation raised during snapshot resolution", asy
   const pi: ReviewActionPi = {
     sendUserMessage() {},
     async exec() {
-      return { code: 1, stdout: "", stderr: "not used", killed: false };
+      return { code: 1, stdout: "", stderr: "not used", killed: false, truncated: false };
     },
   };
   const ctx: ReviewActionContext = {
@@ -213,7 +213,7 @@ test("comment action falls back to parent agent when gh context is unavailable",
       sent.push({ content: typeof content === "string" ? content : "non-text", deliverAs: options?.deliverAs });
     },
     async exec() {
-      return { code: 1, stdout: "", stderr: "no pull request found", killed: false };
+      return { code: 1, stdout: "", stderr: "no pull request found", killed: false, truncated: false };
     },
   };
   let confirmations = 0;
@@ -327,7 +327,7 @@ test("comment fallback does not queue after cancellation during confirmation", a
       sent.push(typeof content === "string" ? content : "non-text");
     },
     async exec() {
-      return { code: 1, stdout: "", stderr: "no pull request found", killed: false };
+      return { code: 1, stdout: "", stderr: "no pull request found", killed: false, truncated: false };
     },
   };
   const ctx: ReviewActionContext = {
@@ -415,7 +415,7 @@ test("declining comment confirmation cancels without posting or fallback", async
     },
     async exec() {
       execCalls++;
-      return { code: 1, stdout: "", stderr: "not used", killed: false };
+      return { code: 1, stdout: "", stderr: "not used", killed: false, truncated: false };
     },
   };
   const ctx: ReviewActionContext = {
@@ -464,6 +464,7 @@ test("comment action refuses a PR head that differs from the verified snapshot",
         stdout: JSON.stringify({ number: 123, headRefOid: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", url: "https://github.com/acme/widgets/pull/123" }),
         stderr: "",
         killed: false,
+        truncated: false,
       };
     },
   };
@@ -514,10 +515,11 @@ test("comment action posts only when the resolved PR head matches the verified s
           stdout: JSON.stringify({ number: 123, headRefOid: head, url: "https://github.com/acme/widgets/pull/123" }),
           stderr: "",
           killed: false,
+          truncated: false,
         };
       }
-      if (args.includes("--paginate")) return { code: 0, stdout: "[[]]", stderr: "", killed: false };
-      return { code: 0, stdout: JSON.stringify({ html_url: "https://github.com/acme/widgets/pull/123#discussion_r1" }), stderr: "", killed: false };
+      if (args.includes("--paginate")) return { code: 0, stdout: "[[]]", stderr: "", killed: false, truncated: false };
+      return { code: 0, stdout: JSON.stringify({ html_url: "https://github.com/acme/widgets/pull/123#discussion_r1" }), stderr: "", killed: false, truncated: false };
     },
   };
   const ctx: ReviewActionContext = {

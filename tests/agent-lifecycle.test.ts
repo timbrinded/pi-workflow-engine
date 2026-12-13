@@ -20,6 +20,7 @@ import { promptAgentSession } from "../.pi/extensions/pi-workflow-engine/src/age
 import { createBudget } from "../.pi/extensions/pi-workflow-engine/src/budget.ts";
 import {
   AGENT_TEXT_EXCERPT_CHARS,
+  completeStructuredAnswer,
   jsonCandidates,
   patchFileLabel,
   writeSalvagedPatch,
@@ -493,6 +494,41 @@ function textOnlySchemaSession(text: string): CreateAgentSession {
     };
   };
 }
+
+test("a complete schema answer ends prompting, including a corrected answer on the first repair", async () => {
+  for (const invalidFirst of [false, true]) {
+    const messages: SessionMessage[] = [];
+    const calls: string[] = [];
+    const rc = createRunContext({
+      createSession: async () => ({
+        session: createAgentRunnerSession({
+          messages,
+          async prompt(text) {
+            calls.push(text);
+            const answer = invalidFirst && calls.length === 1 ? '{"ok":0}' : '{"ok":true}';
+            messages.push(assistantTextMessage(answer));
+          },
+        }),
+      }),
+    });
+    assert.deepEqual(await runAgent(rc, "answer", { schema: Type.Object({ ok: Type.Boolean() }) }), { ok: true });
+    assert.equal(calls.length, invalidFirst ? 2 : 1);
+    assert.equal(rc.diagnostics.snapshot().warnings.structured_salvaged, 1);
+  }
+});
+
+test("only a complete final JSON response can skip the normal repair prompts", () => {
+  const schema = Type.Array(Type.Integer());
+  const valid = assistantTextMessage("[1, 2]");
+  const check = (...messages: SessionMessage[]) => completeStructuredAnswer(messages, schema)?.value;
+  assert.deepEqual(check(assistantTextMessage("```json\n[1, 2]\n```")), [1, 2]);
+  assert.equal(check(assistantTextMessage("[true]")), undefined);
+  assert.equal(check(assistantTextMessage("Sample [1, 2]")), undefined);
+  assert.equal(check(assistantTextMessage("[1] [2]")), undefined);
+  assert.equal(check(valid, assistantTextMessage("undecided")), undefined);
+  assert.equal(check({ ...valid, stopReason: "length" }), undefined);
+  assert.equal(check({ ...valid, content: [...valid.content, { type: "toolCall", name: "read", id: "call", arguments: {} }] }), undefined);
+});
 
 test("a schema agent that wrote a schema-valid answer as text instead of calling final_answer returns it", async () => {
   const rc = createRunContext({
