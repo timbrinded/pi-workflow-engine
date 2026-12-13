@@ -23,7 +23,7 @@ import {
   type UnverifiedReplayContract,
 } from "./agent-replay.ts";
 import type { AgentLifecycle } from "./agent-lifecycle.ts";
-import { salvageFailedAgent } from "./agent-salvage.ts";
+import { captureFailedAgentPatch } from "./agent-salvage.ts";
 import { openAgentSession, promptAgentSession, type AgentSessionHandle } from "./agent-session.ts";
 import { abortReason } from "./cancellation.ts";
 import { createAgentWorkspace, type AgentWorkspace } from "./agent-workspace.ts";
@@ -48,8 +48,7 @@ export async function executeAgentAttempt(input: {
   readonly lifecycle?: AgentLifecycle;
   /** The run's signal, beside the agent's own in `rc`: once it aborts, a failed agent's work is not salvaged. */
   readonly runSignal?: AbortSignal;
-  /** A failure the caller retries is not final, so nothing is salvaged from it. */
-  readonly willRetry?: (error: unknown) => boolean;
+  readonly onFailedPatch: (patch: string) => void;
 }): Promise<AgentAttemptResult> {
   const { rc, prompt, opts, resumeBaseContext, model, replay, label, rowId, phase, admitLiveAgent, accountResume, lifecycle } = input;
   // Why the call runs live if it does: each replay check below that fails says so.
@@ -163,17 +162,16 @@ export async function executeAgentAttempt(input: {
       });
       result = await workspace.wrapResult(rawResult);
     } catch (error) {
-      if (input.willRetry?.(error) !== true) {
-        // A timeout or skip surfaces as the agent signal's reason, whatever the aborted prompt rejected with.
-        await salvageFailedAgent({
-          rc,
-          runSignal: input.runSignal,
-          error: rc.signal?.aborted ? abortReason(rc.signal) : error,
-          messages: handle.session.messages,
-          workspace,
-          label,
-        });
-      }
+      // A timeout or skip surfaces as the agent signal's reason, whatever the aborted prompt rejected with.
+      const patch = await captureFailedAgentPatch({
+        rc,
+        runSignal: input.runSignal,
+        error: rc.signal?.aborted ? abortReason(rc.signal) : error,
+        messages: handle.session.messages,
+        workspace,
+        label,
+      });
+      if (patch !== undefined) input.onFailedPatch(patch);
       throw error;
     }
     if (!contract) return unverified ? { kind: "live-unverified", result, contract: unverified } : { kind: "live-unrecordable", result };

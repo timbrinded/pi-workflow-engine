@@ -4,7 +4,7 @@ import type { TSchema } from "typebox";
 import { Value } from "typebox/value";
 import { WorkflowAgentTimeoutError } from "./agent-limits.ts";
 import type { AgentProgress, AgentRunnerSession } from "./agent-runner-types.ts";
-import type { AgentWorkspace, IsolatedAgentWorkspace } from "./agent-workspace.ts";
+import type { AgentWorkspace } from "./agent-workspace.ts";
 import { safeInstanceOf, WorkflowAgentSkippedError } from "./cancellation.ts";
 import { isExistingPathError } from "./filesystem-error.ts";
 import { ensureWorkflowRunsDir, WORKFLOW_RUNS_DIR } from "./journal.ts";
@@ -113,12 +113,8 @@ export interface AgentSalvageContext {
   readonly diagnostics: Pick<RunDiagnostics, "recordSalvagedPatch">;
 }
 
-/**
- * Before a failed agent's session and worktree are disposed, keep what it left behind: the text of an agent that
- * timed out or was skipped, and a failed isolated agent's worktree changes, written beside the run's record with a
- * fresh signal of its own, since the agent's is aborted. Nothing is salvaged once the run itself was stopped.
- */
-export async function salvageFailedAgent(input: {
+/** Capture the diff while the worktree exists. Only the final failure writes it beside the run record. */
+export async function captureFailedAgentPatch(input: {
   readonly rc: AgentSalvageContext;
   /** The run's own signal, not the agent's. */
   readonly runSignal: AbortSignal | undefined;
@@ -126,28 +122,13 @@ export async function salvageFailedAgent(input: {
   readonly messages: SessionMessages;
   readonly workspace: AgentWorkspace;
   readonly label: string;
-}): Promise<void> {
+}): Promise<string | undefined> {
   const { rc, runSignal, error, messages, workspace, label } = input;
   if (runSignal?.aborted) return;
-  const stopped = safeInstanceOf(error, WorkflowAgentTimeoutError) || safeInstanceOf(error, WorkflowAgentSkippedError);
-  const partialText = stopped ? lastAssistantTextExcerpt(messages) : undefined;
-  const patchPath = workspace.kind === "isolated" && rc.runId !== undefined
-    ? await salvagePatch({ rc, runId: rc.runId, runSignal, workspace, label })
-    : undefined;
-  attachAgentSalvage(error, {
-    ...(partialText === undefined ? {} : { partialText }),
-    ...(patchPath === undefined ? {} : { patchPath }),
-  });
-}
-
-async function salvagePatch(input: {
-  readonly rc: AgentSalvageContext;
-  readonly runId: string;
-  readonly runSignal: AbortSignal | undefined;
-  readonly workspace: IsolatedAgentWorkspace;
-  readonly label: string;
-}): Promise<string | undefined> {
-  const { rc, runId, runSignal, workspace, label } = input;
+  if (safeInstanceOf(error, WorkflowAgentTimeoutError) || safeInstanceOf(error, WorkflowAgentSkippedError)) {
+    attachAgentSalvage(error, { partialText: lastAssistantTextExcerpt(messages) });
+  }
+  if (workspace.kind !== "isolated" || rc.runId === undefined) return;
   const timeout = AbortSignal.timeout(PATCH_SALVAGE_TIMEOUT_MS);
   try {
     const captured = await workspace.capturePatch(runSignal ? AbortSignal.any([runSignal, timeout]) : timeout);
@@ -160,12 +141,21 @@ async function salvagePatch(input: {
       rc.progress.log(`${label}: its worktree changes are too large to salvage (over ${SALVAGED_PATCH_MAX_BYTES} bytes)`);
       return undefined;
     }
-    const path = await writeSalvagedPatch(rc.cwd, runId, label, captured.patch);
-    rc.diagnostics.recordSalvagedPatch(path, label, rc.progress);
-    return path;
+    return captured.patch;
   } catch (error) {
     rc.progress.log(`${label}: could not salvage its worktree changes (${unknownErrorMessage(error)})`);
     return undefined;
+  }
+}
+
+export async function saveFailedAgentPatch(rc: AgentSalvageContext, label: string, patch: string, failure: unknown): Promise<void> {
+  if (rc.runId === undefined) return;
+  try {
+    const patchPath = await writeSalvagedPatch(rc.cwd, rc.runId, label, patch);
+    rc.diagnostics.recordSalvagedPatch(patchPath, label, rc.progress);
+    attachAgentSalvage(failure, { patchPath });
+  } catch (error) {
+    rc.progress.log(`${label}: could not salvage its worktree changes (${unknownErrorMessage(error)})`);
   }
 }
 

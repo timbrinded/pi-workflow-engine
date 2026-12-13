@@ -2,6 +2,7 @@ import { performance } from "node:perf_hooks";
 import { assertWorkflowBudgetAvailable } from "./budget.ts";
 import { WorkflowAgentTimeoutError } from "./agent-limits.ts";
 import { abortReason, linkAbortSignal, throwIfAborted, WorkflowAgentSkippedError } from "./cancellation.ts";
+import { saveFailedAgentPatch } from "./agent-salvage.ts";
 import { executeAgentAttempt } from "./agent-attempt.ts";
 import { agentIdleAfterMs, agentMaxTurns, agentTimeoutMs, SOFT_DEADLINE_SHARE, type AgentLifecycle } from "./agent-lifecycle.ts";
 import { runInGlobalSlot } from "./global-concurrency.ts";
@@ -83,12 +84,15 @@ export async function runAgent(
     let slotMs: number | undefined;
     let attemptPlan: AgentReplayPlan = replay;
     let providerRetries = 0;
+    // Budget or agent admission can run out before a scheduled retry reaches its first prompt.
+    let pendingPatch: string | undefined;
     // A call that may replay learns it runs live only once its journal lookup misses.
     let missedJournal = false;
     const admitLiveAgent = (): void => {
       // A cooldown in force when the call is about to run live sends it back to wait, holding no slot.
       if (providerCoolingDown(rc, provider)) throw new ProviderCooldownBounce();
       liveScope.admit();
+      pendingPatch = undefined;
     };
     // Once its row runs, a wait outside the slots shows on it, so a queued agent does not read as idle.
     const waiting = (reason: AgentWaitReason | undefined): void => {
@@ -141,9 +145,7 @@ export async function runAgent(
                     accountResume,
                     lifecycle,
                     runSignal: rc.signal,
-                    // A failure the next pass retries is not final, so its worktree changes are not salvaged.
-                    willRetry: (error) =>
-                      error instanceof WorkflowProviderError && error.retryable && providerRetries < agentRc.agentRetries,
+                    onFailedPatch: (patch) => { pendingPatch = patch; },
                   });
                 } catch (error) {
                   if (error instanceof ProviderCooldownBounce) {
@@ -200,6 +202,7 @@ export async function runAgent(
       let failure = error;
       if (liveScope.signal.aborted) failure = abortReason(liveScope.signal);
       if (rc.signal?.aborted) failure = abortReason(rc.signal);
+      if (pendingPatch !== undefined && !rc.signal?.aborted) await saveFailedAgentPatch(rc, label, pendingPatch, failure);
       if (failure instanceof WorkflowAgentSkippedError) {
         rc.progress.agentSkipped(rowId);
         rc.progress.log(`${label} skipped`);

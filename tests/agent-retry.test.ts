@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { access, readFile, rm, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { test } from "bun:test";
 import type { AssistantMessage, StopReason } from "@earendil-works/pi-ai";
 import type { AgentSessionEvent, AgentSessionEventListener } from "@earendil-works/pi-coding-agent";
@@ -33,6 +35,7 @@ import {
   testModel,
 } from "./agent-runner-fixtures.ts";
 import { Semaphore } from "../.pi/extensions/pi-workflow-engine/src/concurrency.ts";
+import { createGitRepo } from "./resume-fixtures.ts";
 
 interface SessionScript {
   readonly messages: readonly AssistantMessage[];
@@ -399,6 +402,59 @@ test("failed-attempt usage can exhaust the budget before a retry starts", async 
   assert.equal(sessions.sessionsCreated(), 1);
   assert.equal(usage.snapshot().totals.output, 5);
 });
+
+for (const outcome of ["budget exhausted", "last admission used during backoff", "retry succeeds"] as const) {
+  test(`an isolated retry keeps changes until a replacement starts (${outcome})`, async () => {
+    const cwd = await createGitRepo();
+    try {
+      let isolated: string | undefined;
+      const sessions = scriptedSessions([
+        {
+          async onPrompt() {
+            assert.ok(isolated && isolated !== cwd);
+            await writeFile(join(isolated, "tracked.txt"), "work before interruption\n");
+          },
+          messages: [assistantMessage({ stopReason: "error", errorMessage: "503 overloaded", outputTokens: 5 })],
+        },
+        { messages: [assistantMessage({ text: "recovered" })] },
+      ]);
+      const agentLimiter = new WorkflowAgentLimiter(2);
+      const usage = createWorkflowUsageRecorder();
+      const rc = createRunContext({
+        cwd,
+        runId: "partial-review",
+        agentRetries: 2,
+        agentLimiter,
+        retryScheduler: {
+          async sleep() {
+            if (outcome === "last admission used during backoff") agentLimiter.admit(undefined);
+          },
+        },
+        usage,
+        budget: createBudget(outcome === "budget exhausted" ? 5 : 100, usage),
+        createSession: async (options) => {
+          isolated ??= options.cwd;
+          return sessions.createSession(options);
+        },
+      });
+      const attempt = runAgent(rc, "fix", { label: "repair", isolation: "worktree" });
+      const patch = join(cwd, ".pi", ".workflow-runs", "partial-review.repair.patch");
+      if (outcome === "retry succeeds") {
+        await attempt;
+        assert.equal(sessions.promptCalls(), 2);
+        await assert.rejects(access(patch), { code: "ENOENT" });
+      } else {
+        await assert.rejects(attempt, outcome === "budget exhausted" ? WorkflowBudgetExceededError : WorkflowAgentLimitError);
+        assert.equal(sessions.promptCalls(), 1);
+        assert.ok((await readFile(patch, "utf8")).includes("+work before interruption"));
+      }
+      assert.ok(isolated);
+      await assert.rejects(access(isolated), { code: "ENOENT" });
+    } finally {
+      await rm(cwd, { recursive: true, force: true });
+    }
+  });
+}
 
 test("each retry consumes live-agent admission", async () => {
   const sessions = scriptedSessions([
