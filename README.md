@@ -31,8 +31,9 @@ dynamax investigate why typecheck started failing on this branch
 /workflow diagnose "the schema migration broke typecheck"
 ```
 
-Built-in workflows inspect and report by default; they do not edit your working
-tree.
+Built-in workflows give advice by default. To apply behaviour-preserving
+cleanup edits to the current diff, run
+[`/workflow refactor-scout --simplify`](USAGE.md#simplify-a-diff).
 
 ## What you get
 
@@ -52,7 +53,7 @@ tree.
 | Workflow | Best used for |
 | --- | --- |
 | `code-review` | PRs, branch diffs, ref ranges, or focused targets |
-| `refactor-scout` | Small, defensible refactors without broad rewrites |
+| `refactor-scout` | Refactoring advice, or four parallel cleanup reviews and edits with `--simplify` |
 | `diagnose` | Competing explanations for bugs or failing commands |
 | `perf-review` | Measured bottlenecks rather than performance guesses |
 | `research` | Cited external evidence with independent claim verification |

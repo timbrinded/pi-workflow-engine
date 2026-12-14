@@ -23,7 +23,7 @@ From inside a repo:
 /workflow research "Compare the current Node.js and Bun test-runner watch modes; prefer official docs"
 ```
 
-The built-in workflows are advisory by default. They inspect, verify, and report; they do **not** edit files. Saved or inline workflows can opt individual agents into disposable git worktrees when they need reviewable patches.
+The built-in workflows are advisory by default. [Refactor scout with `--simplify`](#simplify-a-diff) edits the working tree. Saved or inline workflows can opt individual agents into disposable git worktrees when they need reviewable patches.
 
 Useful flags:
 
@@ -105,12 +105,48 @@ routes changes nothing.
 | Name | Purpose |
 | --- | --- |
 | `code-review` | Reviews a PR, branch diff, ref range, or focus area. |
-| `refactor-scout` | Finds small, safe refactor opportunities. |
+| `refactor-scout` | Finds small refactors. With `--simplify`, reviews and edits the current diff. |
 | `diagnose` | Investigates a bug, failing command, or regression. |
 | `perf-review` | Reviews a slow path or performance concern. |
 | `research` | Gathers current external evidence, independently verifies claims, and returns a cited synthesis. |
 
 `code-review` auto-detects a diff when you do not pass args. If there is an open GitHub PR for the current branch, it uses the cumulative PR diff; otherwise it falls back to branch-vs-main/master or `HEAD~1`. Per-commit `gh pr diff --patch` input is rejected because it can surface superseded code. If diff capture fails, the review fails instead of returning an empty report or "no findings."
+
+### Simplify a diff
+
+Run `/workflow refactor-scout --simplify` to apply cleanup edits in your
+working tree. Plain `/workflow refactor-scout src/` still gives advice only.
+Put `--simplify` before the optional target.
+
+```text
+/workflow refactor-scout --simplify
+/workflow refactor-scout --simplify src/parser.ts
+/workflow refactor-scout --simplify main
+/workflow refactor-scout --simplify 123
+```
+
+By default the scout compares HEAD with its upstream, falling back to
+`main...HEAD` and then the last commit. It also includes staged and unstaged
+changes from `git diff HEAD`. Stage new files to include them. A path narrows
+both diffs. A branch supplies the comparison base. A PR number selects the
+cumulative GitHub diff and requires its head to be checked out.
+
+Four reviewers inspect the same diff independently. They look for existing
+helpers to reuse, simpler equivalents, wasted work and fixes at the wrong
+level of abstraction (altitude). Use `code-review` for correctness bugs.
+One editor merges overlapping findings, applies behaviour-preserving fixes
+and summarises the edits and skips. Review the resulting `git diff` and run
+the relevant tests. The workflow leaves its edits unstaged.
+
+All five agents use the [`big` profile](#workflow-model-profiles). To select
+GPT-6.3 Astra when your provider offers it, run
+`/workflow:models set big openai/gpt-6.3-astra high --project`.
+This setting also affects other workflows that use `big`.
+
+A failed reviewer stops the run before editing. If fewer than five agent
+calls are available at the start, one agent handles all four angles and
+applies the fixes. The summary identifies this single-pass mode.
+`--concurrency` alone just limits how many reviewers run at once.
 
 ### External research capabilities
 
@@ -892,7 +928,7 @@ that setting is in effect; remove it unless you disabled retry on purpose.
 
 ### Advisory evidence and coverage
 
-`code-review`, `diagnose`, `refactor-scout`, and `perf-review` retain candidate IDs
+`code-review`, `diagnose`, advisory `refactor-scout`, and `perf-review` retain candidate IDs
 from discovery through verification and synthesis. Findings contain
 `sourceCandidateIds`; merged findings retain all contributing IDs, locations, and
 evidence. Code review uses `reviewAnchor` for the changed line that caused the

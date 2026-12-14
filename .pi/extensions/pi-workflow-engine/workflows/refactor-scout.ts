@@ -1,4 +1,5 @@
 import { challengeFindings, parseChallengeArgs } from "../src/advisory-challenge.ts";
+import { simplify } from "../src/review/simplify.ts";
 import { Type } from "typebox";
 import {
   type AdvisoryVerified,
@@ -16,11 +17,11 @@ import {
 } from "../src/workflow-advisory-utils.ts";
 import type { WorkflowApi, WorkflowMeta } from "../src/types.ts";
 
+// Each mode announces its own phases. A single list would show Apply during advisory runs.
 export const meta: WorkflowMeta = {
   name: "refactor-scout",
-  description: "Advisory-only refactor scout: scope → per-lens find → independent verify → synthesize safe refactor opportunities.",
-  whenToUse: "Use to find small, behaviour-preserving refactors (duplication, complexity, type safety, boundaries, dead code) in a path or module without changing it; args name the target.",
-  phases: [{ title: "Scope" }, { title: "Find" }, { title: "Verify" }, { title: "Challenge" }, { title: "Synthesize" }],
+  description: "Find safe refactors, or use --simplify to review a diff and apply cleanup edits.",
+  whenToUse: "Pass a path or module for advice only. When the user wants edits, pass --simplify [path, base branch or PR number] for reuse, simplification, efficiency and altitude reviews followed by one editor.",
 };
 
 const ScopeSchema = Type.Object({
@@ -43,6 +44,9 @@ const PER_LENS = 5;
 
 export default async function run(api: WorkflowApi): Promise<unknown> {
   const { agent, phase, log, progress, args } = api;
+  const cleanup = /^--simplify(?:\s+(.+))?$/s.exec(args.trim());
+  if (cleanup) return simplify(api, cleanup[1] ?? "");
+
   const challengeConfig = parseChallengeArgs(args);
   const target = challengeConfig.args || ".";
 
