@@ -17,13 +17,13 @@ From inside a repo:
 ```text
 /workflow code-review
 /workflow code-review HEAD~3
-/workflow refactor-scout --review-only src/
+/refactor --review-only src/
 /workflow diagnose "typecheck fails after the schema change"
 /workflow perf-review "workflow startup latency"
 /workflow research "Compare the current Node.js and Bun test-runner watch modes; prefer official docs"
 ```
 
-[Refactor scout](#simplify-a-diff) edits the working tree by default. Add `--review-only` for a read-only review. Saved or inline workflows can opt individual agents into disposable git worktrees when they need reviewable patches.
+[`/refactor`](#simplify-a-diff) edits the working tree by default. Add `--review-only` for a read-only review. Saved or inline workflows can opt individual agents into disposable git worktrees when they need reviewable patches.
 
 Useful flags:
 
@@ -105,7 +105,7 @@ routes changes nothing.
 | Name | Purpose |
 | --- | --- |
 | `code-review` | Reviews a PR, branch diff, ref range, or focus area. |
-| `refactor-scout` | Reviews the current diff and applies cleanup edits unless you pass `--review-only`. |
+| `refactor` | Reviews the current diff and applies cleanup edits unless you pass `--review-only`. |
 | `diagnose` | Investigates a bug, failing command, or regression. |
 | `perf-review` | Reviews a slow path or performance concern. |
 | `research` | Gathers current external evidence, independently verifies claims, and returns a cited synthesis. |
@@ -114,20 +114,19 @@ routes changes nothing.
 
 ### Simplify a diff
 
-**`/workflow refactor-scout` now edits the working tree by default.** For
-advice only, add `--review-only` to existing invocations. Both modes review
-changed code. The former whole-module scan and its `--challenge` option have
-been removed.
+**`/refactor` edits the working tree by default.** Add `--review-only` to
+receive findings without edits. The same workflow is available as
+`/workflow refactor` and through the `workflow` tool with `name: "refactor"`.
 
 ```text
-/workflow refactor-scout
-/workflow refactor-scout --review-only
-/workflow refactor-scout src/parser.ts
-/workflow refactor-scout --review-only main
-/workflow refactor-scout --review-only 123
+/refactor
+/refactor --review-only
+/refactor src/parser.ts
+/refactor --review-only main
+/refactor --review-only 123
 ```
 
-The scout compares HEAD with its upstream, falling back to `main...HEAD` and
+The workflow compares HEAD with its upstream, falling back to `main...HEAD` and
 then the last commit. It includes staged and unstaged changes from
 `git diff HEAD`. Stage new files to include them. A path narrows both diffs.
 A branch supplies the comparison base. A PR number selects the cumulative

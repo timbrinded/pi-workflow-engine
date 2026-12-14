@@ -11,18 +11,18 @@ export async function captureCleanupDiff({ cwd, signal }: Pick<WorkflowApi, "cwd
   const commit = (ref: string) => tryResolveCommit(ref, cwd, signal);
   const head = await commit("HEAD");
   throwIfAborted(signal);
-  if (!head) throw new Error("Refactor scout needs a Git working tree with a committed HEAD.");
+  if (!head) throw new Error("/refactor needs a Git working tree with a committed HEAD.");
 
   const pullRequest = /^#?(\d+)$/.exec(target);
   const path = target && !pullRequest && existsSync(resolve(cwd, target)) ? target : undefined;
 
   async function diff(ref: string) {
     const result = await runGit({
-      cwd, signal, label: "Refactor scout diff", timeoutMs: 30_000, maxBufferBytes: 16 << 20,
+      cwd, signal, label: "Refactor diff", timeoutMs: 30_000, maxBufferBytes: 16 << 20,
       args: ["--literal-pathspecs", "diff", "--no-ext-diff", "--no-textconv", ...GIT_DIFF_MACHINE_FORMAT, ref, "--", ...(path ? [path] : [])],
     });
     throwIfAborted(signal);
-    if (!result.ok) throw new Error(`Refactor scout diff failed: ${result.error}`);
+    if (!result.ok) throw new Error(`Refactor diff failed: ${result.error}`);
     return result.stdout;
   }
 
@@ -65,7 +65,7 @@ export async function captureCleanupDiff({ cwd, signal }: Pick<WorkflowApi, "cwd
     text,
     async assertCurrent() {
       if (await commit("HEAD") !== head || await diff(head) !== working) {
-        throw new Error("The working tree changed during cleanup review. Rerun refactor-scout.");
+        throw new Error("The working tree changed during cleanup review. Rerun /refactor.");
       }
     },
   };

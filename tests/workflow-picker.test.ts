@@ -22,7 +22,7 @@ const LIST_THEME: SelectListTheme = {
 
 const ITEMS: SelectItem[] = [
   { value: "code-review", label: "code-review", description: "Fan-out review of the branch's open PR: scope, find, verify, synthesize." },
-  { value: "refactor-scout", label: "refactor-scout", description: "Apply cleanup edits with a deliberately long description that must not wrap." },
+  { value: "refactor", label: "refactor", description: "Apply cleanup edits with a deliberately long description that must not wrap." },
   { value: "author", label: "+ author a one-off workflow" },
 ];
 
@@ -34,8 +34,8 @@ test("the picker aligns descriptions in one column and fits every line to the wi
     assert.match(lines.join("\n"), /↑↓ move · enter run · esc cancel/);
 
     const review = lines.find((line) => line.includes("code-review ")) ?? "";
-    const scout = lines.find((line) => line.includes("refactor-scout ")) ?? "";
-    assert.equal(review.indexOf("Fan-out"), scout.indexOf("Apply"), `descriptions align at width ${width}`);
+    const refactor = lines.find((line) => line.includes("refactor ")) ?? "";
+    assert.equal(review.indexOf("Fan-out"), refactor.indexOf("Apply"), `descriptions align at width ${width}`);
     assert.ok(lines.some((line) => line.includes("+ author a one-off workflow")), "the author option is not truncated by the name column");
   }
 });
@@ -46,7 +46,7 @@ test("the picker returns the chosen value on enter and undefined on escape", () 
   picker.handleInput(DOWN);
   picker.handleInput(ENTER);
   picker.handleInput(ESCAPE);
-  assert.deepEqual(chosen, ["refactor-scout", undefined]);
+  assert.deepEqual(chosen, ["refactor", undefined]);
 });
 
 test("pickWorkflow offers built-ins in discovery order with the author option last", async () => {

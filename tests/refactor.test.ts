@@ -9,7 +9,7 @@ import { runWorkflowWithContext } from "../.pi/extensions/pi-workflow-engine/src
 import { hostWorkflowModelProfiles } from "../.pi/extensions/pi-workflow-engine/src/model-profiles.ts";
 import { parseWorkflowInvocation } from "../.pi/extensions/pi-workflow-engine/src/options.ts";
 import { captureCleanupDiff } from "../.pi/extensions/pi-workflow-engine/src/review/cleanup-diff.ts";
-import * as scout from "../.pi/extensions/pi-workflow-engine/workflows/refactor-scout.ts";
+import * as refactor from "../.pi/extensions/pi-workflow-engine/workflows/refactor.ts";
 import { createAgentRunnerSession, createRunContext, executeTestFinalAnswer, testModel } from "./agent-runner-fixtures.ts";
 import { createGitRepo, gitCommit, runGit } from "./resume-fixtures.ts";
 
@@ -28,12 +28,12 @@ function testInRepo(name: string, run: (cwd: string) => Promise<void>) {
 const finding = { file: "tracked.txt", line: 1, summary: "Use the shared formatter", cost: "Duplicates formatting logic" };
 const angles = ["reuse", "simplification", "efficiency", "altitude"];
 
-async function runScout(
+async function runRefactor(
   cwd: string,
   respond: (prompt: string, tools: string[]) => Promise<string | typeof finding[]>,
   input = "",
 ) {
-  const { args, options } = parseWorkflowInvocation(`refactor-scout ${input}`);
+  const { args, options } = parseWorkflowInvocation(`refactor ${input}`);
   const host = testModel("test", "host");
   const model = testModel("test", "cleanup");
   const rc = createRunContext({
@@ -64,7 +64,7 @@ async function runScout(
     },
   });
   return runWorkflowWithContext(rc, { phase() {}, event() {}, log() {} },
-    { ...scout, source: { kind: "fingerprint", fingerprint: "refactor-scout-test" } }, args,
+    { ...refactor, source: { kind: "fingerprint", fingerprint: "refactor-test" } }, args,
     { abortController: new AbortController(), submissionLimit: 4 });
 }
 
@@ -78,7 +78,7 @@ testInRepo("four independent reviewers see the same scoped diff before one edito
   const reviews: string[] = [];
   const ready = Promise.withResolvers<void>();
   let completed = 0;
-  const result = await runScout(cwd, async (prompt, tools) => {
+  const result = await runRefactor(cwd, async (prompt, tools) => {
     assert.match(prompt, /\+committed duplicate/);
     assert.match(prompt, /\+uncommitted duplicate/);
     assert.doesNotMatch(prompt, /outside the target/);
@@ -114,7 +114,7 @@ testInRepo("review-only reports findings without an editor, including under a on
     ["--max-agents=1 --review-only tracked.txt", 1],
   ] as const) {
     const prompts: string[] = [];
-    const result = await runScout(cwd, async (prompt, tools) => {
+    const result = await runRefactor(cwd, async (prompt, tools) => {
       prompts.push(prompt);
       assert.deepEqual(tools.sort(), ["final_answer", "find", "grep", "ls", "read"]);
       assert.match(prompt, /pending cleanup/);
@@ -134,16 +134,16 @@ testInRepo("review-only reports findings without an editor, including under a on
 testInRepo("a misspelled read-only flag or an obsolete option never falls through to edits", async (cwd) => {
   await writeFile(join(cwd, "tracked.txt"), "pending cleanup\n");
   for (const flag of ["--review-onyl", "--challenge", "--simplify"]) {
-    await assert.rejects(runScout(cwd, async () => assert.fail("unexpected session"), flag), /Unknown option/i);
+    await assert.rejects(runRefactor(cwd, async () => assert.fail("unexpected session"), flag), /Unknown option/i);
   }
 });
 
 testInRepo("empty diffs require no sessions and clean reviews need no editor", async (cwd) => {
-  assert.equal(await runScout(cwd, async () => assert.fail("unexpected session")), "No changes to simplify.");
+  assert.equal(await runRefactor(cwd, async () => assert.fail("unexpected session")), "No changes to simplify.");
   await writeFile(join(cwd, "tracked.txt"), "staged\n");
   runGit(cwd, ["add", "tracked.txt"]);
   let calls = 0;
-  const result = await runScout(cwd, async (prompt, tools) => {
+  const result = await runRefactor(cwd, async (prompt, tools) => {
     assert.match(prompt, /\+staged/);
     assert.ok(!tools.includes("edit"));
     calls++;
@@ -157,7 +157,7 @@ testInRepo("a failed review or a changed working tree stops cleanup before editi
   await writeFile(join(cwd, "tracked.txt"), "duplicate\n");
   let edits = 0;
   for (const failure of ["review", "drift"]) {
-    await assert.rejects(runScout(cwd, async (prompt, tools) => {
+    await assert.rejects(runRefactor(cwd, async (prompt, tools) => {
       if (tools.includes("edit")) edits++;
       if (prompt.includes("Review only for altitude.")) {
         if (failure === "review") throw new Error("review failed");
@@ -171,7 +171,7 @@ testInRepo("a failed review or a changed working tree stops cleanup before editi
 
 testInRepo("an agent limit that cannot fit the full review produces one disclosed pass covering every angle", async (cwd) => {
   await writeFile(join(cwd, "tracked.txt"), "duplicate\n");
-  const result = await runScout(cwd, async (prompt, tools) => {
+  const result = await runRefactor(cwd, async (prompt, tools) => {
     assert.ok(tools.includes("edit"));
     for (const label of angles) assert.ok(prompt.includes(label));
     return "Skipped a behaviour change.";
@@ -190,7 +190,7 @@ testInRepo("the upstream takes precedence over main and a named base overrides t
   await assert.rejects(captureCleanupDiff(context, "--output=unsafe"), /Unknown refactor target/);
 });
 
-testInRepo("without main or an upstream, the scout includes only the last commit and local changes", async (cwd) => {
+testInRepo("without main or an upstream, the diff includes only the last commit and local changes", async (cwd) => {
   runGit(cwd, ["branch", "-m", "trunk"]);
   await writeFile(join(cwd, "earlier.txt"), "earlier\n");
   runGit(cwd, ["add", "earlier.txt"]);

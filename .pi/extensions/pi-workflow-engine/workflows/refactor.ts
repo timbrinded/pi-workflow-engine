@@ -4,7 +4,7 @@ import { captureCleanupDiff } from "../src/review/cleanup-diff.ts";
 import type { AgentOptions, WorkflowApi, WorkflowMeta } from "../src/types.ts";
 
 export const meta: WorkflowMeta = {
-  name: "refactor-scout",
+  name: "refactor",
   description: "Apply cleanup edits to a diff, or pass --review-only for findings without edits.",
   whenToUse: "Check changed code for reuse, simplification, efficiency and altitude. Use --review-only when the user wants advice. Optionally pass a path, base branch or PR number.",
 };

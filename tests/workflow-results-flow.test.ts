@@ -15,7 +15,7 @@ test("code-review results open the viewer only when it is requested in the TUI",
     { name: "code-review", result: createReport(), mode: "tui", resultViewer: "skip", opens: false },
     { name: "code-review", result: { ...createReport(), findings: [] }, mode: "tui", resultViewer: "open", opens: false },
     { name: "code-review", result: createReport(), mode: "rpc", resultViewer: "open", opens: false },
-    { name: "refactor-scout", result: createReport(), mode: "tui", resultViewer: "open", opens: false },
+    { name: "refactor", result: createReport(), mode: "tui", resultViewer: "open", opens: false },
   ] as const;
   for (const { name, result, mode, resultViewer, opens } of cases) {
     let opened = 0;

@@ -648,46 +648,52 @@ export default function workflowEngine(pi: ExtensionAPI, shortcuts: DynamaxShort
     },
   });
 
-  // /workflow <name> [args] — user-invoked.
+  async function runWorkflowCommand(args: string, ctx: ExtensionCommandContext): Promise<void> {
+    const invocation = parseWorkflowInvocation(args);
+    if (invocation.optionErrors.length > 0) {
+      ctx.ui.notify(`Invalid workflow option: ${invocation.optionErrors.join("; ")}`, "warning");
+      return;
+    }
+    const options = resolveWorkflowRunOptions(invocation.options);
+    const perfRecorder = await createInvocationPerf(options);
+    const workflows = await discoverForSession(ctx, { refresh: invocation.refreshDiscovery, perf: perfRecorder });
+    const available = [...workflows.keys()].join(", ") || "(none)";
+    if (!invocation.name && !ctx.hasUI) {
+      ctx.ui.notify(`Usage: /workflow <name> [args]. Available: ${available}`, "warning");
+      return;
+    }
+    const selection: WorkflowPickerSelection | undefined = invocation.name
+      ? { kind: "run", name: invocation.name, args: invocation.args }
+      : await pickWorkflow(workflows, ctx);
+    // Dismissing the picker or one of its follow-up prompts is a deliberate cancel, not a usage error.
+    if (!selection) return;
+
+    if (selection.kind === "author") {
+      // A send while the agent streams is rejected, which would leave the one-shot armed for an unrelated prompt.
+      await ctx.waitForIdle();
+      dynamax.markOneShot(ctx);
+      pi.sendUserMessage(buildTemporaryWorkflowAuthorPrompt(selection.brief));
+      return;
+    }
+
+    const mod = workflows.get(selection.name);
+    if (!mod) {
+      ctx.ui.notify(`Unknown workflow "${selection.name}". Available: ${available}`, "error");
+      return;
+    }
+
+    await sendWorkflowResult(pi, ctx, selection.name, mod, selection.args, options, perfRecorder, reviewSessions);
+  }
+
   pi.registerCommand("workflow", {
     description: "Run a multi-agent workflow: /workflow <name> [args]",
     getArgumentCompletions: (argumentPrefix) => workflowArgumentCompletions(argumentPrefix, sessionProjectDir()),
-    handler: async (args: string, ctx: ExtensionCommandContext) => {
-      const invocation = parseWorkflowInvocation(args);
-      if (invocation.optionErrors.length > 0) {
-        ctx.ui.notify(`Invalid workflow option: ${invocation.optionErrors.join("; ")}`, "warning");
-        return;
-      }
-      const options = resolveWorkflowRunOptions(invocation.options);
-      const perfRecorder = await createInvocationPerf(options);
-      const workflows = await discoverForSession(ctx, { refresh: invocation.refreshDiscovery, perf: perfRecorder });
-      const available = [...workflows.keys()].join(", ") || "(none)";
-      if (!invocation.name && !ctx.hasUI) {
-        ctx.ui.notify(`Usage: /workflow <name> [args]. Available: ${available}`, "warning");
-        return;
-      }
-      const selection: WorkflowPickerSelection | undefined = invocation.name
-        ? { kind: "run", name: invocation.name, args: invocation.args }
-        : await pickWorkflow(workflows, ctx);
-      // Dismissing the picker or one of its follow-up prompts is a deliberate cancel, not a usage error.
-      if (!selection) return;
+    handler: runWorkflowCommand,
+  });
 
-      if (selection.kind === "author") {
-        // A send while the agent streams is rejected, which would leave the one-shot armed for an unrelated prompt.
-        await ctx.waitForIdle();
-        dynamax.markOneShot(ctx);
-        pi.sendUserMessage(buildTemporaryWorkflowAuthorPrompt(selection.brief));
-        return;
-      }
-
-      const mod = workflows.get(selection.name);
-      if (!mod) {
-        ctx.ui.notify(`Unknown workflow "${selection.name}". Available: ${available}`, "error");
-        return;
-      }
-
-      await sendWorkflowResult(pi, ctx, selection.name, mod, selection.args, options, perfRecorder, reviewSessions);
-    },
+  pi.registerCommand("refactor", {
+    description: "Apply cleanup edits to a diff, or pass --review-only for findings without edits.",
+    handler: (args, ctx) => runWorkflowCommand(`refactor ${args}`, ctx),
   });
 
   registerWorkflowTool(pi, reviewSessions, backgroundWorkflows, shortcuts, dynamax);

@@ -19,6 +19,7 @@ import { compileInlineWorkflow, InlineWorkflowCompileError, inlineScriptFingerpr
 import { parallel, pipeline } from "../.pi/extensions/pi-workflow-engine/src/concurrency.ts";
 import type { AgentOptions, LoadedWorkflow, WorkflowApi } from "../.pi/extensions/pi-workflow-engine/src/types.ts";
 import { persistWorkflowRunScript, ProjectWorkflowRunStore } from "../.pi/extensions/pi-workflow-engine/src/workflow-run-store.ts";
+import { loadResumeArgs } from "../.pi/extensions/pi-workflow-engine/src/workflow-run-args.ts";
 import { createWorkflowRunRecord, transitionWorkflowRun, type WorkflowRunRecord, type WorkflowRunState } from "../.pi/extensions/pi-workflow-engine/src/workflow-run-record.ts";
 import { checkWorkflowRunResume } from "../.pi/extensions/pi-workflow-engine/src/workflow-run-resume.ts";
 import { resolveWorkflowRunOptions } from "../.pi/extensions/pi-workflow-engine/src/options.ts";
@@ -29,6 +30,7 @@ import { WORKFLOW_DIAGNOSIS_GUIDANCE } from "../.pi/extensions/pi-workflow-engin
 import { MAX_WORKFLOW_SCRIPT_FILE_BYTES } from "../.pi/extensions/pi-workflow-engine/src/workflow-script-file.ts";
 import { WORKFLOW_INSPECTOR_OVERLAY_OPTIONS } from "../.pi/extensions/pi-workflow-engine/src/ui/workflow-inspector.ts";
 import { captureWorkflowExtension, captureWorkflowTool } from "./workflow-extension-fixtures.ts";
+import { createGitRepo } from "./resume-fixtures.ts";
 import { createRunContext, createTextSession, createToolInfo } from "./agent-runner-fixtures.ts";
 import type { CreateAgentSession } from "../.pi/extensions/pi-workflow-engine/src/agent-runner.ts";
 import { Semaphore } from "../.pi/extensions/pi-workflow-engine/src/concurrency.ts";
@@ -203,6 +205,25 @@ test("/workflow exposes native workflow-name and option completions", async () =
   );
   assert.ok(options?.some((item) => item.value === "code-review --resume-trust"));
   assert.ok(options?.some((item) => item.value === "code-review --agent-retries="));
+});
+
+test("/refactor keeps the review flag and path while the engine handles run options", async () => {
+  const extension = captureWorkflowExtension();
+  const command = extension.commands.get("refactor");
+  assert.ok(command);
+  const cwd = await createGitRepo();
+  try {
+    await command.handler("--review-only tracked.txt --max-agents=1", { ...HEADLESS_CTX, cwd } as ExtensionCommandContext);
+    const message = extension.sentMessages.at(-1);
+    assert.ok(isRecord(message) && isRecord(message.details));
+    const { name, result, runId } = message.details;
+    assert.equal(name, "refactor");
+    assert.equal(result, "No changes to simplify.");
+    assert.ok(typeof runId === "string");
+    assert.deepEqual(await loadResumeArgs(cwd, runId), { kind: "sealed", input: "--review-only tracked.txt" });
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
 });
 
 test("RPC command and inspector surfaces use native selection and text instead of custom components", async () => {

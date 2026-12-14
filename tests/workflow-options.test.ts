@@ -272,10 +272,10 @@ test("pickWorkflow maps Pi's native selection label back to the workflow name ou
   let offered: readonly string[] = [];
   const workflows = new Map<string, WorkflowModule>([
     [
-      "refactor-scout",
+      "refactor",
       {
         meta: {
-          name: "refactor-scout",
+          name: "refactor",
           description:
             "Apply cleanup edits with a deliberately long description that would wrap in narrow terminal selectors.",
         },
@@ -289,7 +289,7 @@ test("pickWorkflow maps Pi's native selection label back to the workflow name ou
     ui: {
       async select(_title: string, options: readonly string[]) {
         offered = options;
-        return options.find((option) => option.startsWith("refactor-scout"));
+        return options.find((option) => option.startsWith("refactor"));
       },
       async input() {
         return "";
@@ -302,8 +302,8 @@ test("pickWorkflow maps Pi's native selection label back to the workflow name ou
 
   const invocation = await pickWorkflow(workflows, ctx);
 
-  assert.match(offered.join("\n"), /refactor-scout — Apply cleanup edits/);
-  assert.deepEqual(invocation, { kind: "run", name: "refactor-scout", args: "" });
+  assert.match(offered.join("\n"), /refactor — Apply cleanup edits/);
+  assert.deepEqual(invocation, { kind: "run", name: "refactor", args: "" });
 });
 
 test("buildTemporaryWorkflowAuthorPrompt asks for an inline one-shot workflow", () => {
