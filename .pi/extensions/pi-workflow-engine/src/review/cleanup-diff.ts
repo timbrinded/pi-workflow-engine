@@ -4,10 +4,10 @@ import { throwIfAborted } from "../cancellation.ts";
 import { runGit } from "../git.ts";
 import { GIT_DIFF_MACHINE_FORMAT } from "../review-diff-target.ts";
 import type { WorkflowApi } from "../types.ts";
-import { captureReviewMaterial, tryResolveCommit } from "./review-snapshot.ts";
+import { captureReviewDiff, captureReviewMaterial, tryResolveCommit } from "./review-snapshot.ts";
 
 /** Review the branch and uncommitted changes separately so the reviewers see what changed since HEAD. */
-export async function captureCleanupDiff({ cwd, signal }: Pick<WorkflowApi, "cwd" | "signal">, target: string) {
+export async function captureCleanupDiff({ cwd, signal }: Pick<WorkflowApi, "cwd" | "signal">, target: string, reviewOnly = false) {
   const commit = (ref: string) => tryResolveCommit(ref, cwd, signal);
   const head = await commit("HEAD");
   throwIfAborted(signal);
@@ -30,7 +30,16 @@ export async function captureCleanupDiff({ cwd, signal }: Pick<WorkflowApi, "cwd
   if (pullRequest) {
     const number = Number(pullRequest[1]);
     if (!Number.isSafeInteger(number) || number < 1) throw new Error("Expected a positive pull request number.");
-    const review = await captureReviewMaterial({ kind: "pull-request", number }, cwd, signal);
+    const pr = { kind: "pull-request", number } as const;
+    if (reviewOnly) {
+      // Reconstructing a PR snapshot can fetch missing commits. Read-only reviews only need its diff.
+      const result = await captureReviewDiff(pr, cwd, signal);
+      throwIfAborted(signal);
+      if (!result.ok) throw new Error(`Pull request diff failed: ${result.error}`);
+      const context = `## PR #${number}\nThe local checkout may differ. Use the PR diff as the source of truth.\n`;
+      return { text: result.stdout && context + result.stdout };
+    }
+    const review = await captureReviewMaterial(pr, cwd, signal);
     if (!review.ok) throw new Error(`Pull request diff failed: ${review.error}`);
     if (review.snapshot.status !== "verified" || review.snapshot.baseline.ref !== head) {
       throw new Error(`Check out the verified head of PR #${number} before applying cleanup.`);
@@ -56,7 +65,7 @@ export async function captureCleanupDiff({ cwd, signal }: Pick<WorkflowApi, "cwd
     text,
     async assertCurrent() {
       if (await commit("HEAD") !== head || await diff(head) !== working) {
-        throw new Error("The working tree changed during cleanup review. Rerun refactor-scout before editing.");
+        throw new Error("The working tree changed during cleanup review. Rerun refactor-scout.");
       }
     },
   };

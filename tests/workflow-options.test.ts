@@ -277,7 +277,7 @@ test("pickWorkflow maps Pi's native selection label back to the workflow name ou
         meta: {
           name: "refactor-scout",
           description:
-            "Advisory-only refactor scout with a deliberately long description that would wrap in narrow terminal selectors.",
+            "Apply cleanup edits with a deliberately long description that would wrap in narrow terminal selectors.",
         },
         default: async () => "ok",
       },
@@ -302,7 +302,7 @@ test("pickWorkflow maps Pi's native selection label back to the workflow name ou
 
   const invocation = await pickWorkflow(workflows, ctx);
 
-  assert.match(offered.join("\n"), /refactor-scout — Advisory-only refactor scout/);
+  assert.match(offered.join("\n"), /refactor-scout — Apply cleanup edits/);
   assert.deepEqual(invocation, { kind: "run", name: "refactor-scout", args: "" });
 });
 

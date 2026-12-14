@@ -31,7 +31,7 @@ const angles = ["reuse", "simplification", "efficiency", "altitude"];
 async function runScout(
   cwd: string,
   respond: (prompt: string, tools: string[]) => Promise<string | typeof finding[]>,
-  input = "--simplify",
+  input = "",
 ) {
   const { args, options } = parseWorkflowInvocation(`refactor-scout ${input}`);
   const host = testModel("test", "host");
@@ -42,11 +42,10 @@ async function runScout(
     createSession: async (session) => {
       assert.equal(session.model, model);
       assert.equal(session.thinkingLevel, "high");
-      let tools: string[] = [];
+      const tools = [...(session.tools ?? [])];
       let answer: string | undefined;
       return { session: createAgentRunnerSession({
         model,
-        setActiveToolsByName(names) { tools = names; },
         getActiveToolNames: () => tools,
         getLastAssistantText: () => answer,
         async prompt(prompt) {
@@ -98,11 +97,45 @@ testInRepo("four independent reviewers see the same scoped diff before one edito
     await ready.promise;
     completed++;
     return angle[0] === "reuse" ? [finding] : [];
-  }, "--simplify tracked.txt");
+  }, "tracked.txt");
   assert.equal(result, "Reused the shared formatter.");
   assert.deepEqual(reviews.sort(), [...angles].sort());
   assert.equal(await readFile(join(cwd, "tracked.txt"), "utf8"), "shared formatter\n");
   assert.equal(await readFile(join(cwd, ".gitignore"), "utf8"), "outside the target\n");
+});
+
+testInRepo("review-only reports findings without an editor, including under a one-agent limit", async (cwd) => {
+  await writeFile(join(cwd, "tracked.txt"), "pending cleanup\n");
+  await writeFile(join(cwd, ".gitignore"), "outside the target\n");
+  const before = runGit(cwd, ["diff", "HEAD"]);
+  for (const [args, expected] of [
+    ["--review-only tracked.txt", 4],
+    ["tracked.txt --review-only --max-agents=4", 4],
+    ["--max-agents=1 --review-only tracked.txt", 1],
+  ] as const) {
+    const prompts: string[] = [];
+    const result = await runScout(cwd, async (prompt, tools) => {
+      prompts.push(prompt);
+      assert.deepEqual(tools.sort(), ["final_answer", "find", "grep", "ls", "read"]);
+      assert.match(prompt, /pending cleanup/);
+      assert.doesNotMatch(prompt, /outside the target|apply each remaining cleanup/);
+      return [finding];
+    }, args);
+    assert.equal(prompts.length, expected);
+    for (const label of angles) assert.ok(prompts.some((prompt) => prompt.includes(label)));
+    assert.ok(typeof result === "string");
+    assert.match(result, /tracked\.txt:1.*Use the shared formatter.*Duplicates formatting logic/);
+    assert.equal(result.match(/tracked\.txt:1/g)?.length, 1);
+    assert.equal(result.includes("Single-pass"), expected === 1);
+    assert.equal(runGit(cwd, ["diff", "HEAD"]), before);
+  }
+});
+
+testInRepo("a misspelled read-only flag or an obsolete option never falls through to edits", async (cwd) => {
+  await writeFile(join(cwd, "tracked.txt"), "pending cleanup\n");
+  for (const flag of ["--review-onyl", "--challenge", "--simplify"]) {
+    await assert.rejects(runScout(cwd, async () => assert.fail("unexpected session"), flag), /Unknown option/i);
+  }
 });
 
 testInRepo("empty diffs require no sessions and clean reviews need no editor", async (cwd) => {
@@ -117,7 +150,7 @@ testInRepo("empty diffs require no sessions and clean reviews need no editor", a
     return [];
   });
   assert.equal(calls, 4);
-  assert.match(String(result), /no cleanup opportunities/);
+  assert.match(String(result), /no cleanup opportunities/i);
 });
 
 testInRepo("a failed review or a changed working tree stops cleanup before editing", async (cwd) => {
@@ -142,7 +175,7 @@ testInRepo("an agent limit that cannot fit the full review produces one disclose
     assert.ok(tools.includes("edit"));
     for (const label of angles) assert.ok(prompt.includes(label));
     return "Skipped a behaviour change.";
-  }, "--max-agents=1 --simplify");
+  }, "--max-agents=1");
   assert.match(String(result), /Single-pass cleanup.*\nSkipped a behaviour change/);
 });
 
