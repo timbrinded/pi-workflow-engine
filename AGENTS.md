@@ -19,6 +19,7 @@ A **pi extension** with canonical entrypoint `.pi/extensions/pi-workflow-engine/
 
 `.pi/extensions/pi-workflow-engine/index.ts` registers these surfaces:
 - `/workflow <name> [args]` — slash command to run a saved workflow.
+- `/refactor [--review-only] [target]` — shortcut for `/workflow refactor`. Applies cleanup edits by default.
 - `/workflow:inspector [last]` — opens the live or most recently completed workflow inspector.
 - `/workflow:results` — reopens the most recent code-review findings without rerunning the workflow.
 - `/workflow:runs` — browses recent durable project runs and their lifecycle actions (inspect, stop, resume, restart).

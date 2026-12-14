@@ -106,9 +106,9 @@ test("collapsed review results list findings most severe first and hide zero cou
 });
 
 test("the triage hint is offered only for code-review results with findings", () => {
-  const scout = render(view("refactor-scout", reviewReport()), false).join("\n");
+  const refactor = render(view("refactor", reviewReport()), false).join("\n");
   const clean = render(view("code-review", { summary: "Clean.", findings: [], nextSteps: [] }), false);
-  assert.doesNotMatch(scout, /triage/);
+  assert.doesNotMatch(refactor, /triage/);
   assert.match(clean[0] ?? "", /^✓ code-review {2}no findings/);
   assert.doesNotMatch(clean.join("\n"), /triage/);
 });

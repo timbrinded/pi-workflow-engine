@@ -1,6 +1,6 @@
 import { fileURLToPath } from "node:url";
 import * as codeReview from "../workflows/code-review.ts";
-import * as refactorScout from "../workflows/refactor-scout.ts";
+import * as refactor from "../workflows/refactor.ts";
 import * as diagnose from "../workflows/diagnose.ts";
 import * as perfReview from "../workflows/perf-review.ts";
 import * as research from "../workflows/research.ts";
@@ -31,7 +31,7 @@ export interface BuiltinWorkflowDefinition {
 
 export const BUILTIN_WORKFLOW_DEFINITIONS: readonly BuiltinWorkflowDefinition[] = [
   defineBuiltinWorkflow(codeReview, "code-review.ts"),
-  defineBuiltinWorkflow(refactorScout, "refactor-scout.ts"),
+  defineBuiltinWorkflow(refactor, "refactor.ts"),
   defineBuiltinWorkflow(diagnose, "diagnose.ts"),
   defineBuiltinWorkflow(perfReview, "perf-review.ts"),
   defineBuiltinWorkflow(research, "research.ts"),

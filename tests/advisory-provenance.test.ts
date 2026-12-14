@@ -10,7 +10,6 @@ import type { WorkflowApi, AgentOptions } from "../.pi/extensions/pi-workflow-en
 import codeReview from "../.pi/extensions/pi-workflow-engine/workflows/code-review.ts";
 import diagnose from "../.pi/extensions/pi-workflow-engine/workflows/diagnose.ts";
 import perfReview from "../.pi/extensions/pi-workflow-engine/workflows/perf-review.ts";
-import refactorScout from "../.pi/extensions/pi-workflow-engine/workflows/refactor-scout.ts";
 
 const candidate: AdvisoryCandidate = { summary: "Wrong condition", category: "bug", locations: [{ file: "src/app.ts", line: 2 }], impact: "Drops requests" };
 function apiFor(handler: (prompt: string, options: AgentOptions) => unknown): WorkflowApi {
@@ -24,7 +23,7 @@ function apiFor(handler: (prompt: string, options: AgentOptions) => unknown): Wo
 const material = async () => ({ ok: true as const, diff: "diff --git a/src/app.ts b/src/app.ts\n--- a/src/app.ts\n+++ b/src/app.ts\n@@ -1 +1,2 @@\n old\n+new\n", snapshot: { status: "unavailable" as const, reason: "test" } });
 const workflows = [
   { name: "code-review", run: (api: WorkflowApi) => codeReview(api, { captureReviewMaterial: material }) },
-  { name: "diagnose", run: diagnose }, { name: "perf-review", run: perfReview }, { name: "refactor-scout", run: refactorScout },
+  { name: "diagnose", run: diagnose }, { name: "perf-review", run: perfReview },
 ];
 
 for (const capacity of [64, 8]) {

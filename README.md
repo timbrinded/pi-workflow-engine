@@ -27,12 +27,12 @@ Restart pi or run `/reload`, then try either style:
 dynamax investigate why typecheck started failing on this branch
 
 /workflow code-review
-/workflow refactor-scout src/
+/refactor --review-only src/
 /workflow diagnose "the schema migration broke typecheck"
 ```
 
-Built-in workflows inspect and report by default; they do not edit your working
-tree.
+[`/refactor`](USAGE.md#simplify-a-diff) **edits the working tree by default**.
+Add `--review-only` to inspect cleanup opportunities without editing files.
 
 ## What you get
 
@@ -52,7 +52,7 @@ tree.
 | Workflow | Best used for |
 | --- | --- |
 | `code-review` | PRs, branch diffs, ref ranges, or focused targets |
-| `refactor-scout` | Small, defensible refactors without broad rewrites |
+| `refactor` | Apply cleanup edits to a diff or inspect findings with `--review-only` |
 | `diagnose` | Competing explanations for bugs or failing commands |
 | `perf-review` | Measured bottlenecks rather than performance guesses |
 | `research` | Cited external evidence with independent claim verification |

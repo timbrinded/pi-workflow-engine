@@ -4,7 +4,6 @@ import { test } from "bun:test";
 import codeReview from "../.pi/extensions/pi-workflow-engine/workflows/code-review.ts";
 import diagnose from "../.pi/extensions/pi-workflow-engine/workflows/diagnose.ts";
 import perfReview from "../.pi/extensions/pi-workflow-engine/workflows/perf-review.ts";
-import refactorScout from "../.pi/extensions/pi-workflow-engine/workflows/refactor-scout.ts";
 import { parallel, pipeline } from "../.pi/extensions/pi-workflow-engine/src/concurrency.ts";
 import type { AdvisoryCandidate, AdvisoryFinding, AdvisoryReport } from "../.pi/extensions/pi-workflow-engine/src/advisory-schema.ts";
 import type { AgentOptions, WorkflowApi, WorkflowProgressEvent, WorkflowRunStats } from "../.pi/extensions/pi-workflow-engine/src/types.ts";
@@ -135,12 +134,6 @@ test("built-in advisory workflows request dynamic search-like tools", async () =
   assert.deepEqual(diagnoseApi.calls[0]?.toolHints, EXPECTED_ADVISORY_TOOL_HINTS);
   assert.equal(diagnoseApi.calls[0]?.profile, "medium");
 
-  const refactorApi = createScriptedApi([{ target: ".", files: [], summary: "Nothing to scout." }]);
-  await refactorScout(refactorApi);
-  assert.deepEqual(refactorApi.calls[0]?.tools, EXPECTED_ADVISORY_TOOLS);
-  assert.deepEqual(refactorApi.calls[0]?.toolHints, EXPECTED_ADVISORY_TOOL_HINTS);
-  assert.equal(refactorApi.calls[0]?.profile, "medium");
-
   const perfApi = createScriptedApi([{ target: "startup", files: [], commands: [], summary: "No path identified." }]);
   await perfReview(perfApi);
   assert.deepEqual(perfApi.calls[0]?.tools, EXPECTED_ADVISORY_TOOLS);
@@ -265,52 +258,6 @@ for (const { when, args, reportingBar } of [
   });
 }
 
-test("refactor-scout returns the empty report when no files are scoped", async () => {
-  const api = createScriptedApi([
-    {
-      target: ".",
-      files: [],
-      summary: "Nothing to scout.",
-    },
-  ]);
-
-  const result = asReportResult(await refactorScout(api));
-
-  assert.equal(result.summary, "No files were identified for refactor scouting.");
-  assert.deepEqual(result.findings, []);
-  assert.equal(result.stats.files, 0);
-});
-
-test("refactor-scout runs all finder agents before verifier agents", async () => {
-  const opportunity = candidate("extract duplicate helper", "duplication");
-  const api = createScriptedApi([
-    {
-      target: "src",
-      files: ["src/example.ts"],
-      summary: "Example module.",
-      conventions: "Keep changes small.",
-    },
-    { candidates: [opportunity] },
-    emptyCandidates(),
-    emptyCandidates(),
-    emptyCandidates(),
-    emptyCandidates(),
-    emptyCandidates(),
-    { verdict: "PLAUSIBLE", evidence: ["Two duplicated branches."] },
-    report("One refactor opportunity.", [{ ...finding("extract duplicate helper", "duplication", "medium"), sourceCandidateIds: identifyCandidates([opportunity], "duplication")[0]!.sourceCandidateIds }]),
-  ]);
-
-  const result = asReportResult(await refactorScout(api));
-  const labels = api.calls.map((call) => call.label ?? "");
-  const firstVerifyIndex = labels.findIndex((label) => label.startsWith("verify:"));
-  const findIndexes = labels.map((label, index) => ({ label, index })).filter(({ label }) => label.startsWith("find:"));
-
-  assert.equal(result.stats.candidates, 1);
-  assert.equal(findIndexes.length, 6);
-  assert.ok(firstVerifyIndex > -1, `expected verifier call in ${JSON.stringify(labels)}`);
-  assert.ok(findIndexes.every(({ index }) => index < firstVerifyIndex), `expected all finders before verify: ${JSON.stringify(labels)}`);
-});
-
 test("diagnose keeps refuted hypotheses out of final findings", async () => {
   const refuted = candidate("stale fixture decoy", "test-fixture");
   const confirmed = candidate("wrong branch condition", "root-cause");
@@ -416,13 +363,11 @@ test("perf-review keeps weak measurement findings advisory", async () => {
   assert.match(synthesize?.prompt ?? "", /Prefer measurement recommendations before optimization recommendations/);
 });
 
-test("perf-review and refactor-scout keep the --challenge flag out of the user instructions", async () => {
+test("perf-review keeps the --challenge flag out of the user instructions", async () => {
   const scope = { target: "src/engine.ts", files: ["src/engine.ts"], commands: [], summary: "Engine module." };
-  for (const workflow of [perfReview, refactorScout]) {
-    const api = createScriptedApi([scope], "--challenge=0 src/engine.ts");
-    await workflow(api);
-    const finder = api.calls.find((call) => call.label?.startsWith("find:"))?.prompt ?? "";
-    assert.match(finder, /## User instructions \(verbatim\)\nsrc\/engine\.ts\n/);
-    assert.doesNotMatch(finder, /--challenge/);
-  }
+  const api = createScriptedApi([scope], "--challenge=0 src/engine.ts");
+  await perfReview(api);
+  const finder = api.calls.find((call) => call.label?.startsWith("find:"))?.prompt ?? "";
+  assert.match(finder, /## User instructions \(verbatim\)\nsrc\/engine\.ts\n/);
+  assert.doesNotMatch(finder, /--challenge/);
 });

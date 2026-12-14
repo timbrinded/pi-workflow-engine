@@ -17,13 +17,13 @@ From inside a repo:
 ```text
 /workflow code-review
 /workflow code-review HEAD~3
-/workflow refactor-scout src/
+/refactor --review-only src/
 /workflow diagnose "typecheck fails after the schema change"
 /workflow perf-review "workflow startup latency"
 /workflow research "Compare the current Node.js and Bun test-runner watch modes; prefer official docs"
 ```
 
-The built-in workflows are advisory by default. They inspect, verify, and report; they do **not** edit files. Saved or inline workflows can opt individual agents into disposable git worktrees when they need reviewable patches.
+[`/refactor`](#simplify-a-diff) edits the working tree by default. Add `--review-only` for a read-only review. Saved or inline workflows can opt individual agents into disposable git worktrees when they need reviewable patches.
 
 Useful flags:
 
@@ -105,12 +105,54 @@ routes changes nothing.
 | Name | Purpose |
 | --- | --- |
 | `code-review` | Reviews a PR, branch diff, ref range, or focus area. |
-| `refactor-scout` | Finds small, safe refactor opportunities. |
+| `refactor` | Reviews the current diff and applies cleanup edits unless you pass `--review-only`. |
 | `diagnose` | Investigates a bug, failing command, or regression. |
 | `perf-review` | Reviews a slow path or performance concern. |
 | `research` | Gathers current external evidence, independently verifies claims, and returns a cited synthesis. |
 
 `code-review` auto-detects a diff when you do not pass args. If there is an open GitHub PR for the current branch, it uses the cumulative PR diff; otherwise it falls back to branch-vs-main/master or `HEAD~1`. Per-commit `gh pr diff --patch` input is rejected because it can surface superseded code. If diff capture fails, the review fails instead of returning an empty report or "no findings."
+
+### Simplify a diff
+
+**`/refactor` edits the working tree by default.** Add `--review-only` to
+receive findings without edits. The same workflow is available as
+`/workflow refactor` and through the `workflow` tool with `name: "refactor"`.
+
+```text
+/refactor
+/refactor --review-only
+/refactor src/parser.ts
+/refactor --review-only main
+/refactor --review-only 123
+```
+
+The workflow compares HEAD with its upstream, falling back to `main...HEAD` and
+then the last commit. It includes staged and unstaged changes from
+`git diff HEAD`. Stage new files to include them. A path narrows both diffs.
+A branch supplies the comparison base. A PR number selects the cumulative
+GitHub diff. To apply fixes to a PR, check out its head first.
+
+Four reviewers inspect the same diff independently. They look for existing
+helpers to reuse, simpler equivalents, wasted work and fixes at the wrong
+level of abstraction (altitude). Use `code-review` for correctness bugs.
+
+- **Default** — One editor merges overlapping findings, applies behaviour-preserving
+  fixes and summarises the edits and skips. A failed reviewer stops the run
+  before editing. Review the unstaged changes with `git diff` and run the
+  relevant tests.
+- **`--review-only`** — The workflow returns each proposed change with its
+  file, line and concrete cost. Reviewers can read and search files. No editor
+  runs. The engine still records the run under `.pi/.workflow-runs/`.
+
+All agents use the [`big` profile](#workflow-model-profiles). To select
+GPT-6.3 Astra when your provider offers it, run
+`/workflow:models set big openai/gpt-6.3-astra high --project`.
+This setting also affects other workflows that use `big`.
+
+If the remaining agent limit cannot fit five calls (four in review-only mode),
+one agent covers all four angles and the summary identifies the single pass.
+`--review-only` still prevents edits. `--concurrency` alone limits how many
+reviewers run at once.
 
 ### External research capabilities
 
@@ -892,7 +934,7 @@ that setting is in effect; remove it unless you disabled retry on purpose.
 
 ### Advisory evidence and coverage
 
-`code-review`, `diagnose`, `refactor-scout`, and `perf-review` retain candidate IDs
+`code-review`, `diagnose`, and `perf-review` retain candidate IDs
 from discovery through verification and synthesis. Findings contain
 `sourceCandidateIds`; merged findings retain all contributing IDs, locations, and
 evidence. Code review uses `reviewAnchor` for the changed line that caused the
@@ -918,7 +960,7 @@ out-of-scope candidates.
 
 Lenses often report the same defect in different words. When a TypeSafe Jev
 classifier is reachable (TypeSafe directly, OpenRouter, Cloudflare Workers AI,
-Vercel AI Gateway, or OpenCode Zen), the four advisory workflows ask it whether
+Vercel AI Gateway, or OpenCode Zen), these three workflows ask it whether
 each pair of candidates in the same file describes one defect. Before
 verification, a candidate joins a group only when the classifier is at least 80%
 sure it matches every member, so each defect gets one verifier. Merged
@@ -935,7 +977,7 @@ report, with or without merging.
 
 ### Selective adversarial challenges
 
-Add `--challenge` to an advisory workflow to challenge up to three uncertain or
+Add `--challenge` to `code-review`, `diagnose`, or `perf-review` to challenge up to three uncertain or
 high-risk findings. `--challenge=N` requires a non-negative integer and sets the
 limit, capped at ten; zero disables it. Invalid values stop the workflow before
 agents start. Ordinary confirmed, low-risk findings bypass this stage.

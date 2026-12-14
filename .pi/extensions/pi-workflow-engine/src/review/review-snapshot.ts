@@ -137,7 +137,7 @@ export function fingerprintReviewWorktreeBaseline(baseline: WorktreeBaseline): s
     .digest("hex");
 }
 
-function captureReviewDiff(target: ReviewDiffTarget, cwd: string, signal: AbortSignal | undefined): Promise<BoundedProcessResult> {
+export function captureReviewDiff(target: ReviewDiffTarget, cwd: string, signal: AbortSignal | undefined): Promise<BoundedProcessResult> {
   return runGit({
     ...reviewDiffCommand(target),
     cwd,
@@ -251,8 +251,8 @@ async function resolveCommit(ref: string, cwd: string, signal: AbortSignal | und
   return resolved;
 }
 
-async function tryResolveCommit(ref: string, cwd: string, signal: AbortSignal | undefined): Promise<string | undefined> {
-  const result = await runReviewCommand("git", ["rev-parse", "--verify", `${ref}^{commit}`], cwd, signal);
+export async function tryResolveCommit(ref: string, cwd: string, signal: AbortSignal | undefined): Promise<string | undefined> {
+  const result = await runReviewCommand("git", ["rev-parse", "--verify", "--end-of-options", `${ref}^{commit}`], cwd, signal);
   const commit = result.stdout.trim();
   return result.ok && isGitObjectId(commit) ? commit : undefined;
 }
