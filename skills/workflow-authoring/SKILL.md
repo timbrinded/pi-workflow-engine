@@ -21,7 +21,7 @@ export const meta = {
 export default async function run(api) {
   const Finding = Type.Object({ file: Type.String(), summary: Type.String() });
   const findings = await api.agent(`Find auth bypasses in ${api.args || "src/"}`, {
-    label: "find", phase: "Find", profile: "small", tools: ["read", "grep", "find", "ls"],
+    label: "find", phase: "Find", profile: "medium", tools: ["read", "grep", "find", "ls"],
     schema: Type.Object({ items: Type.Array(Finding, { maxItems: 20 }) }),
   });
   return { summary: `${findings.items.length} candidate bypasses`, findings: findings.items };
@@ -58,10 +58,10 @@ Agent options:
 | --- | --- |
 | `profile` | `"small"`, `"medium"`, or `"big"`: the user's central model routes. Set one on every agent: with no `model`, `profile` or phase profile it runs on the host model, and the run warns. |
 | `label`, `phase` | Row label and phase group in the progress tree. |
-| `schema` | TypeBox schema for the terminating `final_answer` tool. The engine validates the result and makes up to two repair attempts for missing answers. |
+| `schema` | TypeBox schema for the terminating `final_answer` tool. The engine validates the result and makes up to two repair attempts for missing answers. Its root must be `Type.Object(...)`: wrap a list as `Type.Object({ items: Type.Array(...) })`. `agent()` rejects a list or scalar root, a bare property map (a forgotten `Type.Object`), or a `required` key with no property, with code `script`, before the agent starts. |
 | `tools` | Strict allowlist of tool names, for example `["read", "bash", "grep", "find", "ls"]`. `[]` gives a tool-free agent. Omitted, with no `toolHints` or isolation, the agent gets pi's default tools, `edit` and `write` included, in the shared checkout, and the run warns. |
 | `toolHints` | `["search"]` adds installed grep/find/code-search tools; `["external-search"]` adds web search, browsing, and URL-extraction tools. `requireToolHints: true` fails before prompting when a hint matched nothing. |
-| `skills` | Pi skills to expose to this subagent; none by default. |
+| `skills` | Pi skills to expose to this subagent. Omitted, the agent gets only the skills its prompt opts into (`/skill:name`, `use the name skill`, `skills: a, b`); pass `skills: []` when a prompt mentions skills only as subject matter or embeds other agents' output, which may contain such text. |
 | `isolation: "worktree"` | Run in a disposable git worktree and return the patch (see below). |
 | `model`, `thinkingLevel` | Intentional per-call overrides of the profile. `model` is `"provider/id"`. |
 | `maxOutputTokens` | Output tokens this agent may spend. When a tool turn reaches it the agent is asked to finish now (a schema agent can then only call `final_answer`); another tool turn rejects with `WORKFLOW_AGENT_OUTPUT_CAP` (a `WorkflowBudgetExceededError` with `scope: "agent"`). It can end over the cap by that turn and its answer. |
@@ -74,7 +74,7 @@ Add `"codemode"` to an agent's `tools` when it should batch or filter many tool 
 
 ## Profiles, labels, and phases
 
-- Set `profile` on every `agent()` call: `small` for scouting, finding, and verifying; `medium` for judgement and synthesis; `big` for the hardest reasoning. Use `model`/`thinkingLevel` only for a deliberate override.
+- Set `profile` on every `agent()` call, by the kind of work. `small`: breadth (scouting, listing, gathering) and single-item mechanical checks (verifying one finding, extraction, triage). `medium`: finders that must dig for subtle defects (review and audit lenses), batch verifiers, gap analysis, judges, and synthesis; the built-in `code-review` moved its finders from `small` to `medium` after small finders returned nothing on real PRs. `big`: the hardest reasoning or a deciding judge. Use `model`/`thinkingLevel` only for a deliberate override.
 - A phase declared as `{ title: "Verify", profile: "small" }` routes agents that pass `phase: "Verify"` and set neither `profile` nor `model`. Routing order: the agent's `model`, its `profile`, its phase's `profile`, then the host model. A `phase` that is not a declared title gets no phase profile, and the run warns.
 - Inside `parallel` and `pipeline`, pass `phase` and `label` in each agent's options. The global `phase()` is one shared value that every concurrent branch reads and writes, so calling it inside fan-out branches races and misfiles rows. Call `phase()` only between sequential stages; the compiler warns about a `phase(` inside a `parallel(`, `pipeline(` or `.map(` callback.
 
@@ -85,25 +85,51 @@ Add `"codemode"` to an agent's `tools` when it should batch or filter many tool 
 ```js
 const READ_TOOLS = ["read", "grep", "find", "ls"];
 const found = (await api.parallel(lenses.map((lens) => () =>
-  api.agent(`Review ${api.args} for ${lens}`, { label: `find:${lens}`, phase: "Find", profile: "small", tools: READ_TOOLS, schema: Findings }),
+  api.agent(`Review ${api.args} for ${lens}`, { label: `find:${lens}`, phase: "Find", profile: "medium", tools: READ_TOOLS, schema: Findings }),
 ))).filter((result) => result !== null);
 ```
+
+`api.parallel` takes functions: `items.map((item) => () => api.agent(...))`. Without the inner `() =>`, `items.map((item) => api.agent(...))` passes promises, so every agent starts as the array is built, outside the submission limit. The compiler rejects that form, and `parallel()` rejects any entry that is not a function (and `pipeline()` any stage) before running anything.
 
 Use settled mode when the error detail matters, for example to report which branches failed and why instead of silently shrinking coverage.
 
 **Default to `api.pipeline(items, ...stages)`.** With no barrier between stages, item A can be verified while item B is still being found. The run's concurrency cap bounds the live agents, and at most the submission limit's worth of items (twice the concurrency by default) are in flight at once, so an early item's later stages never queue behind every item's first stage; pass the whole list:
 
 ```js
-const verified = await api.pipeline(
+const reviewed = await api.pipeline(
   files,
-  (file) => api.agent(`Find defects in ${file}`, { label: `find:${file}`, phase: "Find", profile: "small", tools: READ_TOOLS, schema: Findings }),
-  (found, file) => api.parallel(found.items.map((finding, i) => () =>
-    api.agent(`Try to refute this finding in ${file}: ${JSON.stringify(finding)}`, {
-      label: `verify:${file}:${i}`, phase: "Verify", profile: "small", tools: READ_TOOLS, schema: Verdict,
-    }),
-  )),
+  (file) => api.agent(`Find defects in ${file}`, { label: `find:${file}`, phase: "Find", profile: "medium", tools: READ_TOOLS, schema: Findings }),
+  async (found, file) => {
+    const candidates = found.items.map((finding, i) => ({ id: `${file}#${i}`, ...finding }));
+    if (candidates.length === 0) return { file, confirmed: [], unverified: [] };
+    const Verdicts = Type.Object({
+      verdicts: Type.Array(Type.Object({
+        id: Type.String(),
+        verdict: Type.Union([Type.Literal("CONFIRMED"), Type.Literal("NOT_SUBSTANTIATED"), Type.Literal("REFUTED")]),
+        evidence: Type.String(),
+      }), { minItems: candidates.length, maxItems: candidates.length }),
+    });
+    let verdicts = [];
+    try {
+      const checked = await api.agent(
+        `Try to refute each finding in ${file}. Return one verdict per id; REFUTED only with concrete disproof.\n${JSON.stringify(candidates)}`,
+        { label: `verify:${file}`, phase: "Verify", profile: "medium", tools: READ_TOOLS, schema: Verdicts },
+      );
+      verdicts = checked.verdicts;
+    } catch (error) {
+      api.log(`verify:${file} failed, its findings stay unverified: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    const verdictOf = (id) => verdicts.find((v) => v.id === id)?.verdict;
+    return {
+      file,
+      confirmed: candidates.filter((c) => verdictOf(c.id) === "CONFIRMED"),
+      unverified: candidates.filter((c) => verdictOf(c.id) === undefined || verdictOf(c.id) === "NOT_SUBSTANTIATED"),
+    };
+  },
 );
 ```
+
+One batch verifier per file, not one per finding, keeps the verifier count at the finder count. A finding whose verifier failed, or that got no verdict, stays `unverified` rather than vanishing.
 
 Barrier smell test: before writing `await api.parallel(...)` followed by another fan-out over its results, ask whether the next stage needs every result of the previous one. A barrier is justified only for cross-item dedupe or merge, an early exit on a zero count, or a stage that compares against all prior results. Flatten, map, or filter alone is not a reason: do it inside a pipeline stage.
 
@@ -115,11 +141,11 @@ Host-written scripts in practice reached for `Promise.all` and never for `pipeli
 
 ## Quality patterns
 
-- **Adversarial verify.** Give each finding to a separate verifier told to refute it, and keep only what survives. Thin evidence means not substantiated, not confirmed.
+- **Adversarial verify, in batches.** Give one verifier each lens or batch of findings (each file's, say), not one per finding, and no more verifiers than finders. It tries to refute each finding and returns one verdict per finding id, its schema pinning the count (`minItems`/`maxItems`). Drop only what it refutes with concrete evidence; thin evidence means not substantiated, not confirmed. A finding with no verdict, or whose verifier failed (a `null` slot), is unverified, not refuted: report it in `gaps` instead of filtering it out with the nulls. Verify each finding alone only for a short list or when the user asks for depth. The built-in review workflows verify candidates alone when `api.agents.remaining()` allows and batch them by file when it does not.
 - **Filter after discovery, not during it.** When the user sets a reporting bar (evidence or experiment requirements, severity or MVP floors, net-LOC rules, dedupe against posted comments), give finders only where to look and ask for every candidate with a nameable impact; apply the bar in verify and synthesis. Finders told that returning nothing is preferred filter out their own candidates before any verifier sees them, and the run reports nothing.
-- **Perspective-diverse verify.** For findings that matter, use two or three verifiers with different methods (read the callers, reproduce it, check the tests) and require agreement.
+- **Perspective-diverse panel, on request.** Only when the user asks for depth, or for a few high-risk findings the size guideline leaves room for: two or three verifiers per finding, each with a different method (read the callers, reproduce it, check the tests). Drop a finding only when a majority refute it with concrete disproof, and call it confirmed only when every verifier confirms; anything else stays at lower confidence. The built-in review workflows' `--challenge` option is the registered form.
 - **Judge panel.** Generate several independent answers or designs, then have a judge (or several) pick or merge them against stated criteria.
-- **Loop until dry.** Repeat discovery rounds, deduping each round against everything seen so far, not only the last round. Stop when a round adds nothing new, or at a round cap or budget guard.
+- **Loop until dry.** Repeat discovery rounds, deduping against a `seen` set of every candidate any round returned, refuted and unverified ones included, not against what verification kept: otherwise refuted findings come back every round and the loop runs to its cap. List what was seen in later rounds' finder prompts so they look elsewhere. Stop when a round adds nothing new, or at a round cap or budget guard.
 - **Multi-modal sweep.** Cover the space from different angles (per file, per lens, per symptom, search-driven and reading-driven) and take the union.
 - **Completeness critic.** After synthesis, have an agent check the result against the original request or work list and name the gaps; follow up only on material ones.
 - **No silent caps.** Whenever you slice a list, cap rounds, or skip items, `api.log()` what was dropped and report it in the result, for example in a `gaps` or `skipped` field.
@@ -128,6 +154,7 @@ Host-written scripts in practice reached for `Promise.all` and never for `pipeli
 ## Plan the run
 
 - **Scout inline first, then orchestrate.** Use your own tools to find the work list (the files, failing tests, or findings) before writing the script, then fan out over that concrete list. Embed the list in the script or pass it as a JSON `args` value and read it from `api.input`.
+- **Subagents already see the project's rules.** They load the context files pi loads for you: your global `AGENTS.md` and the `AGENTS.md`/`CLAUDE.md` in the agent's working directory and each parent directory. Do not paste those rules into prompts or tell agents to reread them; name only the rule a stage must apply. Files in subdirectories below the working directory are not loaded, so point an agent at the one for the directory it works in.
 - **One single-phase workflow per turn.** For multi-phase work (understand, design, implement, review), run one workflow per phase and read each result before choosing the next, rather than one script that guesses every phase in advance. Hand each phase's result to the next with `inputFromRun` (below).
 - **Scale to the request and the size guideline.** A focused question needs a few agents, a broad sweep more. The `<workflows>` section's size guideline line (set by the user with `/workflow:size`) bounds each workflow unless the user asks for more. The run's `maxAgents` limit (default 64) is a separate hard backstop, not a target. Under a tight limit, size a fan-out from `api.agents.remaining()` and keep the agents later stages need, such as a final synthesize, rather than letting the fan-out spend them; the built-in review workflows batch verification this way.
 - **Read the capacity line.** The `<workflows>` section's `Workflow capacity:` line states a run's `maxAgents`, concurrency (and the process-wide cap when one is lower) and per-agent timeout, each profile's route, whether `api.classify` and worktree isolation are available, and what an agent with no `tools` gets. Size and route the script against it. Leave `concurrency`, `parallelSubmissionLimit` and `perf` unset unless the user asks or a provider rate-limits: a lower cap only makes agents wait for a slot.
@@ -163,6 +190,9 @@ return { summary: `Reviewed ${reviews.length} of ${all.length} files from the sc
 
 The budget is checked between turns, not inside one. A new `agent()` rejects with `WorkflowBudgetExceededError` (code `WORKFLOW_BUDGET_EXCEEDED`, a `null` slot inside `parallel`) once it is spent, which the run logs once and counts as refused. A running agent whose tool turn reaches it is asked to finish now, and one that takes another tool turn anyway is stopped with the same error (`stopped at budget` in the Health line). So a run, and a turn's pool, can end over budget by what each agent running at that moment, in any of the pool's runs, spends on the turn that crossed it and on its answer; `maxOutputTokens` bounds that per agent. Scale fleets from `total`, and guard every loop with it so an unbudgeted run still terminates:
 
+- `remaining()` is `Infinity` when the run has no budget, so `while (api.budget.remaining() > N)` alone never ends.
+- Once the agent limit or the budget is spent, every `agent()` rejects at once (a `null` slot inside `parallel`), so a loop whose exit depends on agent results spins. Give every loop a round cap that does not depend on them. A run whose script keeps calling after 10,000 refusals in a row, with none admitted, is stopped with `WORKFLOW_RUNAWAY_LOOP`.
+
 ```js
 const width = api.budget.total ? Math.max(2, Math.min(8, Math.floor(api.budget.total / 40_000))) : 4;
 for (let round = 0; round < 5 && (api.budget.total === null || api.budget.remaining() > 30_000); round++) {
@@ -175,7 +205,7 @@ Reserve the synthesis before the fan-out: `api.budget.reserve(tokens)` sets head
 ```js
 api.budget.reserve(40_000);
 const found = (await api.parallel(files.map((file) => () =>
-  api.agent(`Find defects in ${file}`, { label: `find:${file}`, phase: "Find", profile: "small", tools: READ_TOOLS, schema: Findings }),
+  api.agent(`Find defects in ${file}`, { label: `find:${file}`, phase: "Find", profile: "medium", tools: READ_TOOLS, schema: Findings }),
 ))).filter((result) => result !== null);
 try {
   return await api.agent(`Merge these findings into one report: ${JSON.stringify(found)}`, {
@@ -211,12 +241,12 @@ Give `isolation: "worktree"` only to agents that edit files. The agent runs in a
 ## Resume
 
 - Every result names its run ID. Pass `resumeFromRunId: "<run id>"` to the tool to replay completed agent calls whose prompt, options, and execution identity still match; the rest run live.
-- Isolated agents and tool-free agents (`tools: []`, no `toolHints` or `skills`) replay by default. Give synthesis, judge, and gap-analysis agents `tools: []`: they replay, and cost less. Give advisory agents whose inputs are Git-visible `resume: "read-only"`, but not one that reads ignored files, services, or the clock. `resume: "off"` forces a live call. Give repeated identical calls a distinct `cacheKey`, such as `` `verify:${finding.id}` ``.
+- Isolated agents and tool-free agents (`tools: []`, no `toolHints` or `skills`, and no skill named in the prompt) replay by default. Give synthesis, judge, and gap-analysis agents `tools: []`, and `skills: []` when their prompt embeds other agents' output: they replay, and cost less. Give advisory agents whose inputs are Git-visible `resume: "read-only"`, but not one that reads ignored files, services, or the clock. `resume: "off"` forces a live call. Give repeated identical calls a distinct `cacheKey`, such as `` `verify:${finding.id}` ``.
 - Other shared agents are journaled unverified: they replay only with `resumeTrust: "unchanged-workspace"`, and only while the workspace is unchanged since that run ended (in a Git work tree without tracked symbolic links or submodules). Set it only when the user accepts reusing results the engine cannot verify. Without it, a synthesis built from their results usually reruns too, because its prompt changes.
 
 ```js
 const reviews = (await api.parallel(files.map((file) => () =>
-  api.agent(`Review ${file} for defects.`, { label: `review:${file}`, phase: "Find", profile: "small", tools: ["read", "grep"], resume: "read-only", schema: Findings }),
+  api.agent(`Review ${file} for defects.`, { label: `review:${file}`, phase: "Find", profile: "medium", tools: ["read", "grep"], resume: "read-only", schema: Findings }),
 ))).filter((review) => review !== null);
 return api.agent(`Merge these reviews into one report: ${JSON.stringify(reviews)}`, { label: "synthesize", profile: "medium", tools: [] });
 ```
