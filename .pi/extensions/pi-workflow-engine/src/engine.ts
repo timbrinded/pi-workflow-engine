@@ -1,13 +1,13 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { Static, TSchema } from "typebox";
 import { bindParallel, bindPipeline, Semaphore, type FanOutReporterFactory } from "./concurrency.ts";
-import { WorkflowAgentLimiter } from "./agent-limits.ts";
+import { WorkflowAgentLimiter, WorkflowRunawayLoopError } from "./agent-limits.ts";
 import { agentAuthoringWarnings } from "./authoring-warnings.ts";
 import { defaultAgentRetryScheduler, type AgentRetryScheduler } from "./agent-retry.ts";
 import { resolveWorkflowModelProfiles, type ResolvedWorkflowModelProfiles } from "./model-profiles.ts";
 import { abortReason, isFatalWorkflowError, isWorkflowPauseError, linkAbortSignal, throwIfAborted, untilAborted } from "./cancellation.ts";
 import { createBudget, createChildBudget } from "./budget.ts";
-import { runAgent, type AgentExecutionOptions, type CreateAgentSession, type RunContext } from "./agent-runner.ts";
+import { noteCallEndedBeforeQueue, runAgent, type AgentExecutionOptions, type CreateAgentSession, type RunContext } from "./agent-runner.ts";
 import { runClassifier } from "./classify.ts";
 import { ProgressTracker } from "./progress.ts";
 import { RUN_ID_LOG_PREFIX, RunDiagnostics, scriptName } from "./run-diagnostics.ts";
@@ -624,8 +624,18 @@ export async function runWorkflowWithContext(
   };
   const workflow: WorkflowApi["workflow"] = (ref, childArgs, options) => calls.track(() => runChild(ref, childArgs, options));
 
-  const reportFanOut: FanOutReporterFactory = (call) =>
-    rc.diagnostics.openFanOut(call, { log: scope.log, locate: mod.locateScriptError, quote: mod.quoteScriptLine, workflow: scriptOwner });
+  const reportFanOut: FanOutReporterFactory = (call) => {
+    const reporter = rc.diagnostics.openFanOut(call, { log: scope.log, locate: mod.locateScriptError, quote: mod.quoteScriptLine, workflow: scriptOwner });
+    return {
+      ...reporter,
+      settled: () => {
+        reporter.settled();
+        // A fan-out whose calls ended before they queued counts once toward a runaway loop, however many items it had.
+        if (reporter.endedBeforeQueue()) noteCallEndedBeforeQueue(rc);
+      },
+    };
+  };
+  const parked = (): boolean => calls.parked;
   const api: WorkflowApi = {
     agent,
     classify: (context, classifyOpts) =>
@@ -636,8 +646,9 @@ export async function runWorkflowWithContext(
       abortController: opts.abortController,
       limit: opts.submissionLimit,
       reportFanOut,
+      parked,
     }),
-    pipeline: bindPipeline({ signal: rc.signal, abortController: opts.abortController, limit: opts.submissionLimit, reportFanOut }),
+    pipeline: bindPipeline({ signal: rc.signal, abortController: opts.abortController, limit: opts.submissionLimit, reportFanOut, parked }),
     phase: scope.phase,
     log: scope.log,
     progress: scope.event,
@@ -660,8 +671,9 @@ export async function runWorkflowWithContext(
     result = await (depth === 0 ? untilAborted(script, rc.signal) : script);
     throwIfAborted(rc.signal);
   } catch (error) {
-    // A child's failure is attributed where its parent called it, as a sub-workflow failure.
-    if (depth === 0 && !isFatalWorkflowError(error, rc.signal)) {
+    // A child's failure is attributed where its parent called it, as a sub-workflow failure. A runaway loop stopped
+    // the run, but is the script's: its record keeps the line that made the call that stopped it.
+    if (depth === 0 && (!isFatalWorkflowError(error, rc.signal) || error instanceof WorkflowRunawayLoopError)) {
       rc.diagnostics.recordRunFailure(error, workflowErrorLocation(mod, error));
     }
     // Nothing reads the calls a failed script left running either.

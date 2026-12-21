@@ -494,6 +494,14 @@ test("calls a script left running are a script bug, so the recovery asks for the
   ]);
 });
 
+test("a runaway loop asks for a round cap in the script, not a higher maxAgents for the refusals it made", () => {
+  const inline = { runId: "run-8", name: "probe", inline: true, scriptPersisted: true, argumentsPresent: false };
+  assert.deepEqual(formatRecoveryHint(inline, { refusedLimit: 10_000, refusedBudget: 3 }, undefined, { runaway_loop: 1 }), [
+    "Before resuming: the script kept calling agent() after its calls were refused, so the engine stopped it as a runaway loop; give every loop a round cap that does not depend on agent results, and end it when api.agents.remaining() or api.budget.remaining() runs out.",
+    'Next: make the edits above in .pi/.workflow-runs/run-8.script.js, then call workflow { scriptPath: ".pi/.workflow-runs/run-8.script.js", resumeFromRunId: "run-8" } to resume this run.',
+  ]);
+});
+
 test("a run whose script reserved part of its budget says how much, in the transcript and the record", () => {
   const clean = snapshot({ Find: [row("a")] });
   const reserved: RunHealthDiagnostics = { counts: {}, warnings: {}, budget: { total: 100_000, reserved: 20_000 } };

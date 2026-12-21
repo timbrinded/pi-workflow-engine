@@ -299,6 +299,15 @@ test("an unanswerable schema fails its own row with code script before any sessi
   assert.deepEqual(rows.map((row) => [row.label, row.status, row.errorCode]), [["list", "failed", "script"]]);
 });
 
+test("a null or false schema asks for text, as it did before schemas were checked", async () => {
+  for (const schema of [null, false]) {
+    const rc = createRunContext({ createSession: TEXT_SESSION, progress: tracker() });
+    // An untyped script's `schema: wantJson ? Findings : null` reaches the engine as null.
+    const options = JSON.parse(JSON.stringify({ label: "list", schema }));
+    assert.equal(await runAgent(rc, "list the files", options), "done");
+  }
+});
+
 test("an agent cut off by its run stopping gets the stopped code; a provider usage limit keeps its own", async () => {
   for (const [reason, code, log] of [
     [new WorkflowAbortError("Workflow stopped"), "stopped", "work stopped"],

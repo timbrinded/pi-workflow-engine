@@ -37,6 +37,11 @@ export class WorkflowCallScope {
     this.unlink = linkAbortSignal(parent, this.controller);
   }
 
+  /** Whether a call or fan-out started now never settles: the script settled, or the whole run stopped. */
+  get parked(): boolean {
+    return this.closed || this.runSignal?.aborted === true;
+  }
+
   /** What the scope's calls run under: the parent's signal, and the scope's own once it closes. */
   get signal(): AbortSignal {
     return this.controller.signal;
@@ -52,7 +57,7 @@ export class WorkflowCallScope {
    */
   track<T>(start: () => Promise<T>): Promise<T> {
     // An abandoned continuation calling again after the script finished or its run stopped: nothing would read the result.
-    if (this.closed || this.runSignal?.aborted) return never();
+    if (this.parked) return never();
     const call = start();
     this.running.add(call);
     const forScript = this.deliver(call);

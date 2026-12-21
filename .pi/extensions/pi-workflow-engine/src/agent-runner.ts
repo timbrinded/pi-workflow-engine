@@ -61,16 +61,17 @@ export async function runAgent(
 ): Promise<unknown> {
   const label = opts.label ?? "agent";
   const phase = opts.phase ?? "Workflow";
-  if (typeof prompt !== "string") {
-    const error = new Error(`agent() prompt must be a string; received ${describeAgentPrompt(prompt)}`);
-    throw failBeforeQueue(rc, opts, label, error, "script");
-  }
-  const schemaProblem = opts.schema === undefined ? undefined : agentSchemaProblem(opts.schema);
-  if (schemaProblem !== undefined) throw failBeforeQueue(rc, opts, label, new TypeError(schemaProblem), "script");
+  const scriptError = agentCallScriptError(prompt, opts);
+  if (scriptError !== undefined) return await endBeforeQueue(rc, failBeforeQueue(rc, opts, label, scriptError, "script"));
 
   return await rc.perf.time("agent.total_ms", async () => {
     throwIfAborted(rc.signal);
-    const routing = resolveAgentRouting(rc, opts, label);
+    let routing: ReturnType<typeof resolveAgentRouting>;
+    try {
+      routing = resolveAgentRouting(rc, opts, label);
+    } catch (error) {
+      return await endBeforeQueue(rc, error);
+    }
     const effectiveOpts = routing.thinkingLevel === opts.thinkingLevel
       ? opts
       : { ...opts, thinkingLevel: routing.thinkingLevel };
@@ -219,9 +220,9 @@ export async function runAgent(
       if (failure instanceof WorkflowAgentSkippedError) {
         rc.progress.agentSkipped(rowId);
         rc.progress.log(`${label} skipped`);
-      } else if (rc.signal?.aborted && workflowErrorCode(failure) === undefined) {
+      } else if (rc.signal?.aborted && (workflowErrorCode(failure) === undefined || failure instanceof WorkflowRunawayLoopError)) {
         // Cut off because the run stopped or paused, not failed on its own. An engine reason, such as a
-        // provider usage limit, keeps its code.
+        // provider usage limit, keeps its code; a runaway loop is the script's, so the agents it cut off only stopped.
         rc.progress.agentFailed(rowId, failure, "stopped");
         rc.progress.log(`${label} stopped`);
       } else {
@@ -262,19 +263,46 @@ async function refuseBeforeQueue(rc: RunContext, reserve: boolean): Promise<void
   } catch (error) {
     rc.diagnostics.recordRefusal(error, rc.progress);
     rc.diagnostics.markReported(error);
-    const streak = rc.diagnostics.noteRefusal();
-    if (streak >= RUNAWAY_REFUSAL_LIMIT && rc.stopRun) {
-      const runaway = new WorkflowRunawayLoopError(streak);
-      rc.diagnostics.markReported(runaway);
-      rc.progress.log(runaway.message);
-      rc.stopRun(runaway);
-      throw runaway;
-    }
-    // A refusal awaits nothing, so a script retrying refused calls in a loop would never yield and a stop could
-    // never land: let timers, I/O and the stop run before the script sees the refusal.
-    await yieldToEventLoop();
-    throw error;
+    await endBeforeQueue(rc, error);
   }
+}
+
+/**
+ * End a call that failed before it queued (refused, or a script error such as a bad schema) with `error`. Such a call
+ * awaits nothing, so a script retrying it in a loop would never yield and a stop could never land: let timers, I/O
+ * and the stop run before the script sees the failure, and stop the run once the calls ending this way are a loop.
+ */
+async function endBeforeQueue(rc: RunContext, error: unknown): Promise<never> {
+  const runaway = noteCallEndedBeforeQueue(rc);
+  if (runaway !== undefined) throw runaway;
+  await yieldToEventLoop();
+  throw error;
+}
+
+/**
+ * Count one call, or one fan-out, that ended before any of its agents queued, and stop the run as a runaway loop once
+ * {@link RUNAWAY_REFUSAL_LIMIT} came in a row; returns the error the run stopped with. A fan-out counts once, so one
+ * over more items than the run admits is not a loop (`RunDiagnostics.noteRefusal`).
+ */
+export function noteCallEndedBeforeQueue(rc: RunContext): WorkflowRunawayLoopError | undefined {
+  const streak = rc.diagnostics.noteRefusal();
+  if (streak === undefined || streak < RUNAWAY_REFUSAL_LIMIT || !rc.stopRun) return undefined;
+  const runaway = new WorkflowRunawayLoopError(streak);
+  rc.diagnostics.markReported(runaway);
+  rc.diagnostics.warn("runaway_loop");
+  rc.progress.log(runaway.message);
+  rc.stopRun(runaway);
+  return runaway;
+}
+
+/** A script bug in the call itself: a prompt that is not a string, or a schema no agent can answer. */
+function agentCallScriptError(prompt: unknown, opts: AgentExecutionOptions): Error | undefined {
+  if (typeof prompt !== "string") return new Error(`agent() prompt must be a string; received ${describeAgentPrompt(prompt)}`);
+  // As everywhere downstream, a falsy schema means none: `schema: wantJson ? Findings : null` asks for text.
+  const schema: unknown = opts.schema;
+  if (schema === undefined || schema === null || schema === false) return undefined;
+  const problem = agentSchemaProblem(schema);
+  return problem === undefined ? undefined : new TypeError(problem);
 }
 
 function yieldToEventLoop(): Promise<void> {

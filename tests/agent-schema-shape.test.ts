@@ -28,3 +28,26 @@ test("agentSchemaProblem passes a schema it cannot read rather than throwing", (
   const hostile = new Proxy({}, { get: () => { throw new Error("trap"); }, has: () => { throw new Error("trap"); } });
   assert.equal(agentSchemaProblem(hostile), undefined);
 });
+
+test("agentSchemaProblem names a root that can only be a literal, an enum or a union of non-objects", () => {
+  assert.match(agentSchemaProblem(Type.Literal("yes")) ?? "", /not a string schema/);
+  assert.match(agentSchemaProblem(Type.Enum(["yes", "no"])) ?? "", /not an enum;/);
+  assert.match(agentSchemaProblem({ const: 3 }) ?? "", /not a literal;/);
+  assert.match(agentSchemaProblem(Type.Union([Type.Literal("yes"), Type.Literal("no")])) ?? "", /not a union of non-object schemas/);
+  assert.match(agentSchemaProblem(Type.Union([Type.String(), Type.Null()])) ?? "", /not a union of non-object schemas/);
+  assert.match(agentSchemaProblem(Type.Union([Type.Array(Type.String()), Type.Null()])) ?? "", /not a union of non-object schemas/);
+  assert.equal(agentSchemaProblem(Type.Union([Type.Object({ a: Type.String() }), Type.Null()])), undefined);
+  assert.equal(agentSchemaProblem({ enum: [{ a: 1 }] }), undefined);
+});
+
+test("agentSchemaProblem lets a required key declared outside properties through", () => {
+  assert.equal(agentSchemaProblem({ type: "object", additionalProperties: { type: "string" }, required: ["name"] }), undefined);
+  assert.equal(agentSchemaProblem({ type: "object", patternProperties: { "^n": { type: "string" } }, required: ["name"] }), undefined);
+  assert.equal(agentSchemaProblem({ type: "object", allOf: [{ properties: { name: { type: "string" } } }], required: ["name"] }), undefined);
+  assert.equal(agentSchemaProblem(Type.Record(Type.String(), Type.Number())), undefined);
+  assert.equal(agentSchemaProblem(Type.Intersect([Type.Object({ a: Type.String() }), Type.Object({ b: Type.String() })])), undefined);
+  assert.match(
+    agentSchemaProblem({ type: "object", additionalProperties: false, properties: {}, required: ["name"] }) ?? "",
+    /requires "name" but declares no such property/,
+  );
+});

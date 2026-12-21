@@ -109,6 +109,8 @@ export interface FanOutSlot {
  * is ignored. `settled` runs once when the call finishes, however it finishes.
  */
 export interface FanOutReporter {
+  /** Run one slot's thunk (a pipeline item's whole chain), so what it does can be told apart from other slots'. */
+  runSlot?<T>(start: () => Promise<T>): Promise<T>;
   onRecoverableFailure(error: unknown, slot: FanOutSlot): void;
   /** The slot's thunk resolved to `undefined`, usually a thunk that forgot to `return`. */
   onUndefinedResult(slot: FanOutSlot): void;
@@ -126,6 +128,8 @@ export interface ParallelOptions {
   readonly drainTimeoutMs?: number;
   /** Reports each call's failed and `undefined` slots; the engine binds one that surfaces script errors. */
   readonly reportFanOut?: FanOutReporterFactory;
+  /** True once the workflow scope stopped taking calls: a fan-out started then never settles ({@link startFanOut}). */
+  readonly parked?: () => boolean;
 }
 
 export interface ParallelSettledOptions {
@@ -157,6 +161,8 @@ export interface PipelineOptions {
   readonly drainTimeoutMs?: number;
   /** Reports each call's failed and `undefined` slots; the engine binds one that surfaces script errors. */
   readonly reportFanOut?: FanOutReporterFactory;
+  /** True once the workflow scope stopped taking calls: a fan-out started then never settles ({@link startFanOut}). */
+  readonly parked?: () => boolean;
 }
 
 const DEFAULT_FATAL_DRAIN_TIMEOUT_MS = 1_000;
@@ -212,17 +218,29 @@ export function bindParallel(options: ParallelOptions): WorkflowParallel {
     thunks: Array<() => Promise<T>>,
     workflowOptions: ParallelSettledOptions,
   ): Promise<Array<ParallelSettledResult<T>>>;
-  async function boundParallel<T>(
+  function boundParallel<T>(
     thunks: Array<() => Promise<T>>,
     workflowOptions?: ParallelSettledOptions,
   ): Promise<Array<T | null> | Array<ParallelSettledResult<T>>> {
-    if (workflowOptions?.settled) {
-      return await parallel(thunks, { ...options, settled: true });
-    }
-    return await parallel(thunks, options);
+    return startFanOut<Array<T | null> | Array<ParallelSettledResult<T>>>(options.parked, () =>
+      workflowOptions?.settled ? parallel(thunks, { ...options, settled: true }) : parallel(thunks, options));
   }
 
   return boundParallel;
+}
+
+/**
+ * Start a workflow scope's fan-out. Once the scope is parked (its script settled, or its run stopped) the fan-out
+ * never settles, as a call does then (`WorkflowCallScope.track`): rejecting at once would let a script that swallows
+ * errors spin on fan-outs without ever yielding. A no-op catch keeps a fan-out the script never awaits, such as one
+ * an abandoned script started before its run stopped, from rejecting unhandled, which ends a Bun process; an await
+ * still sees the rejection.
+ */
+function startFanOut<R>(parked: (() => boolean) | undefined, run: () => Promise<R>): Promise<R> {
+  if (parked?.()) return new Promise<R>(() => {});
+  const fanOut = run();
+  fanOut.catch(() => undefined);
+  return fanOut;
 }
 
 /**
@@ -274,6 +292,7 @@ function isThenable(value: unknown): boolean {
 
 /** A fan-out reporter addressed by slot index. */
 interface SlotReport {
+  run<T>(start: () => Promise<T>): Promise<T>;
   failed(error: unknown, index: number): void;
   undefinedResult(index: number): void;
 }
@@ -290,6 +309,7 @@ function openFanOutReporter(factory: FanOutReporterFactory | undefined, call: Fa
 function slotReport(reporter: FanOutReporter | undefined, slotAt: (index: number) => FanOutSlot): SlotReport | undefined {
   if (!reporter) return undefined;
   return {
+    run: (start) => reporter.runSlot ? reporter.runSlot(start) : start(),
     failed: (error, index) => ignoreReporterFailure(() => reporter.onRecoverableFailure(error, slotAt(index))),
     undefinedResult: (index) => ignoreReporterFailure(() => reporter.onUndefinedResult(slotAt(index))),
   };
@@ -355,7 +375,7 @@ async function runParallel<T, Result>(
         const index = nextIndex++;
         if (index >= thunks.length) return;
         try {
-          const value = await thunks[index]();
+          const value = await (slots ? slots.run(() => thunks[index]()) : thunks[index]());
           if (fatalFailure) return;
           if (value === undefined) slots?.undefinedResult(index);
           results[index] = onSuccess(value);
@@ -452,29 +472,29 @@ function normalizeDrainTimeout(timeoutMs: number | undefined): number {
  * Each stage receives (previousResult, originalItem, index).
  */
 export function bindPipeline(options: PipelineOptions) {
-  async function boundPipeline<Item, A>(
+  function boundPipeline<Item, A>(
     items: readonly Item[],
     stage1: (prev: Item, item: Item, index: number) => Promise<A>,
   ): Promise<Array<A | null>>;
-  async function boundPipeline<Item, A, B>(
+  function boundPipeline<Item, A, B>(
     items: readonly Item[],
     stage1: (prev: Item, item: Item, index: number) => Promise<A>,
     stage2: (prev: A, item: Item, index: number) => Promise<B>,
   ): Promise<Array<B | null>>;
-  async function boundPipeline<Item, A, B, C>(
+  function boundPipeline<Item, A, B, C>(
     items: readonly Item[],
     stage1: (prev: Item, item: Item, index: number) => Promise<A>,
     stage2: (prev: A, item: Item, index: number) => Promise<B>,
     stage3: (prev: B, item: Item, index: number) => Promise<C>,
   ): Promise<Array<C | null>>;
-  async function boundPipeline<Item, A, B, C, D>(
+  function boundPipeline<Item, A, B, C, D>(
     items: readonly Item[],
     stage1: (prev: Item, item: Item, index: number) => Promise<A>,
     stage2: (prev: A, item: Item, index: number) => Promise<B>,
     stage3: (prev: B, item: Item, index: number) => Promise<C>,
     stage4: (prev: C, item: Item, index: number) => Promise<D>,
   ): Promise<Array<D | null>>;
-  async function boundPipeline<Item, A, B, C, D, E>(
+  function boundPipeline<Item, A, B, C, D, E>(
     items: readonly Item[],
     stage1: (prev: Item, item: Item, index: number) => Promise<A>,
     stage2: (prev: A, item: Item, index: number) => Promise<B>,
@@ -482,13 +502,19 @@ export function bindPipeline(options: PipelineOptions) {
     stage4: (prev: C, item: Item, index: number) => Promise<D>,
     stage5: (prev: D, item: Item, index: number) => Promise<E>,
   ): Promise<Array<E | null>>;
-  async function boundPipeline(
+  function boundPipeline(
     items: readonly unknown[],
     ...stages: Array<(prev: unknown, item: unknown, index: number) => Promise<unknown>>
   ): Promise<Array<unknown | null>>;
-  async function boundPipeline(
+  function boundPipeline(
     items: readonly unknown[],
     ...stages: Array<(prev: unknown, item: unknown, index: number) => Promise<unknown>>
+  ): Promise<Array<unknown | null>> {
+    return startFanOut(options.parked, () => runPipeline(items, stages));
+  }
+  async function runPipeline(
+    items: readonly unknown[],
+    stages: ReadonlyArray<(prev: unknown, item: unknown, index: number) => Promise<unknown>>,
   ): Promise<Array<unknown | null>> {
     assertPipelineShape(items, stages);
     const reporter = openFanOutReporter(options.reportFanOut, {

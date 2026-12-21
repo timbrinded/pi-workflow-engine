@@ -536,8 +536,9 @@ export function resumeReplay(counts: Readonly<Partial<RunDiagnosticCounts>> | un
 
 /**
  * The exact call that recovers a failed or degraded run, and what it must get past first: script errors need a
- * fix, calls the script left running an await and a sub-workflow allotment's refusals a larger allotment (both
- * script edits), the run's own refusals a larger budget or agent limit, and a usage-limit pause the time it lifts.
+ * fix, calls the script left running an await, a sub-workflow allotment's refusals a larger allotment, and a runaway
+ * loop a round cap (all script edits), the run's own refusals a larger budget or agent limit, and a usage-limit pause
+ * the time it lifts.
  * The call resumes the run only when that replays something, with `resumeTrust` when only unverified calls would;
  * otherwise it runs the workflow again. Unverified calls beside journaled ones get their own line, since trust needs
  * the user's consent. A resume reuses the args a run sealed; any other call names them as the ones to pass again.
@@ -558,10 +559,12 @@ export function formatRecoveryHint(
   const refusedUsageLimit = counts?.refusedUsageLimit ?? 0;
   const refusedAllotment = counts?.refusedAllotment ?? 0;
   const orphaned = warnings?.orphaned_call ?? 0;
+  // A loop the engine stopped made its own refusals: the fix is in the script, not a larger budget or maxAgents.
+  const runaway = (warnings?.runaway_loop ?? 0) > 0;
   const scriptPath = join(WORKFLOW_RUNS_DIR, workflowRunScriptFile(target.runId));
   const fix = (counts?.scriptErrors ?? 0) > 0;
   // Script edits the lines before the call ask for; rerunning the script unchanged would repeat what they report.
-  const edit = orphaned > 0 || refusedAllotment > 0;
+  const edit = orphaned > 0 || refusedAllotment > 0 || runaway;
   const reusesArgs = resuming && target.argumentsSealed === true && target.argumentsPresent !== false;
   const passArgs = target.argumentsPresent !== false && !reusesArgs;
   const call = (source: string): string => `call workflow { ${[
@@ -570,7 +573,7 @@ export function formatRecoveryHint(
     ...(replay === "trusted" ? ['resumeTrust: "unchanged-workspace"'] : []),
     // The same inputFromRun gives the same values, so the calls built from them replay.
     ...(chainedFrom.length === 0 ? [] : [`inputFromRun: ${JSON.stringify(chainedFrom.length === 1 ? chainedFrom[0] : chainedFrom)}`]),
-    ...(refusedLimit > 0 ? ["maxAgents: <higher than this run's>"] : []),
+    ...(refusedLimit > 0 && !runaway ? ["maxAgents: <higher than this run's>"] : []),
     ...(passArgs ? [`args: <the same args${target.argumentsPresent === undefined ? ", if any" : ""}>`] : []),
   ].join(", ")} }`;
   const purpose = resuming ? "to resume this run" : "to run it again; a resume would replay nothing";
@@ -595,10 +598,13 @@ export function formatRecoveryHint(
     const calls = orphaned === 1 ? "1 agent call was" : `${orphaned} agent calls were`;
     lines.push(`${before}: ${calls} still running when the script returned, so ${orphaned === 1 ? "it" : "they"} stopped without a result; await every call in the script (api.parallel or api.pipeline, not forEach(async ...)).`);
   }
+  if (runaway) {
+    lines.push(`${before}: the script kept calling agent() after its calls were refused, so the engine stopped it as a runaway loop; give every loop a round cap that does not depend on agent results, and end it when api.agents.remaining() or api.budget.remaining() runs out.`);
+  }
   if (refusedAllotment > 0) {
     lines.push(`${before}: sub-workflow allotments refused ${plural(refusedAllotment, "call")}; raise the budget or maxAgents the script passes to api.workflow(ref, args, { budget, maxAgents }), since the run's own budget and maxAgents did not refuse them.`);
   }
-  if (refusedBudget + stoppedAtBudget > 0) {
+  if (refusedBudget + stoppedAtBudget > 0 && !runaway) {
     const spends = resuming ? "a resume spends it again on every call that does not replay" : "a rerun spends it again on every call";
     const hit = [
       ...(refusedBudget > 0 ? [`refused ${plural(refusedBudget, "call")}`] : []),
@@ -606,7 +612,7 @@ export function formatRecoveryHint(
     ].join(" and ");
     lines.push(`${before}: the output budget ${hit}, and ${spends}; ask the user to raise it (a larger +N token in their message).`);
   }
-  if (refusedLimit > 0) {
+  if (refusedLimit > 0 && !runaway) {
     lines.push(`${before}: the agent limit refused ${plural(refusedLimit, "call")}; pass a higher maxAgents${resuming ? " (replayed calls do not count against it)" : ""}.`);
   }
   if (refusedUsageLimit > 0 && pause === undefined) {

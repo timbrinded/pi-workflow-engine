@@ -8,6 +8,7 @@ import { agentErrorCode, workflowErrorCode } from "./error-codes.ts";
 import { percentile } from "./perf.ts";
 import type { ProviderCooldown } from "./provider-cooldown.ts";
 import { WorkflowUsageLimitReachedError, type ProviderUsageLimitDetails } from "./provider-usage-limit.ts";
+import { RefusalStreak } from "./refusal-streak.ts";
 import { RESUME_OUTCOME_KEYS, resumeOutcomeKey, type ResumeCallOutcome, type ResumeOutcomeKey } from "./resume-accounting.ts";
 import type { ResumeTrustOutcome } from "./resume-trust.ts";
 import { formatDuration } from "./ui/workflow-format.ts";
@@ -44,6 +45,11 @@ export const RUN_WARNING_KINDS = [
    * await, e.g. `forEach(async ...)`), so it was stopped; one per call.
    */
   "orphaned_call",
+  /**
+   * The script kept making `agent()` calls that ended before they queued (refused, or rejected as script errors), with
+   * none admitted, so the engine stopped the run as a runaway loop.
+   */
+  "runaway_loop",
   /** An agent waited for a process-wide agent slot, all of which agents of this or other runs held. */
   "global_slot_wait",
   /** pi auto-retry is disabled in the user's settings, so subagent turns are never retried. */
@@ -380,8 +386,8 @@ export class RunDiagnostics {
   private untrustableReason: string | undefined;
   private readonly cooldowns = new Map<string, { throttles: number; waitMs: number }>();
   private usageLimit: RunUsageLimit | undefined;
-  /** `agent()` calls refused before they queued since the last one that was admitted or could replay. */
-  private refusalStreak = 0;
+  /** `agent()` calls that ended before they queued since the last one that was admitted or could replay. */
+  private readonly refusals = new RefusalStreak();
   private salvagedPatchCount = 0;
   private readonly salvagedPatchFiles: string[] = [];
   private readonly loggedOnce = new Set<string>();
@@ -400,14 +406,17 @@ export class RunDiagnostics {
     if (isObjectLike(error)) this.reported.add(error);
   }
 
-  /** Count one pre-queue refusal and return how many came in a row, with no admitted or replayable call between. */
-  noteRefusal(): number {
-    return ++this.refusalStreak;
+  /**
+   * Count one call (or fan-out) that ended before it queued and return how many came in a row, with no admitted or
+   * replayable call between; undefined when the call's fan-out counts it as it settles ({@link RefusalStreak}).
+   */
+  noteRefusal(): number | undefined {
+    return this.refusals.note();
   }
 
   /** A call passed the pre-queue checks, so the script is not looping on refusals. */
   noteAdmissibleCall(): void {
-    this.refusalStreak = 0;
+    this.refusals.reset();
   }
 
   isReported(error: unknown): boolean {
@@ -577,12 +586,18 @@ export class RunDiagnostics {
     if (!this.isReported(error)) this.counts.scriptErrors++;
   }
 
-  /** Open the reporter for one fan-out call of a workflow scope. */
-  openFanOut(call: FanOutCall, out: ScriptErrorOutput): FanOutReporter {
+  /**
+   * Open the reporter for one fan-out call of a workflow scope. `endedBeforeQueue` says, once it settled, whether a
+   * call in it ended before it queued, which counts the fan-out once toward a runaway loop.
+   */
+  openFanOut(call: FanOutCall, out: ScriptErrorOutput): FanOutReporter & { endedBeforeQueue(): boolean } {
+    const streak = this.refusals.openFanOut();
     // Slots that threw the same error at the same stage share one log line, written when the fan-out settles.
     const scriptErrors = new Map<string, ScriptErrorGroup>();
     let undefinedSlots = 0;
     return {
+      runSlot: streak.runSlot,
+      endedBeforeQueue: streak.refused,
       onRecoverableFailure: (error, slot) => {
         if (!call.settled) this.counts.nullSlots++;
         if (this.isReported(error)) return;
