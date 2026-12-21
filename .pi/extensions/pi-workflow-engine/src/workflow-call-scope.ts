@@ -25,7 +25,15 @@ export class WorkflowCallScope {
   private readonly unlink: () => void;
   private closed = false;
 
-  constructor(parent: AbortSignal | undefined) {
+  /**
+   * `runSignal` is the whole run's own signal, which a sub-workflow's `parent` signal does not replace: once it
+   * aborts the run is over, so a new call never settles. A sub-workflow whose own scope aborted while the run carries
+   * on still gets its calls' rejections, so its script can end.
+   */
+  constructor(
+    parent: AbortSignal | undefined,
+    private readonly runSignal?: AbortSignal,
+  ) {
     this.unlink = linkAbortSignal(parent, this.controller);
   }
 
@@ -38,13 +46,13 @@ export class WorkflowCallScope {
    * Start a call in this scope. The promise the script gets settles as the call does while the scope is open, and
    * never once it has closed: the script is done, so a continuation it abandoned neither runs on with a stopped
    * call's error nor rejects unhandled, which ends a Bun process. A no-op catch on that promise keeps a call the
-   * script never awaited from rejecting unhandled; an await still sees its failure. A call started once the scope was
+   * script never awaited from rejecting unhandled; an await still sees its failure. A call started once the whole run
    * stopped never settles either: rejecting it at once would let a script that swallows errors spin on new calls
    * without ever yielding, while the stopped run has already discarded whatever it would return.
    */
   track<T>(start: () => Promise<T>): Promise<T> {
     // An abandoned continuation calling again after the script finished or its run stopped: nothing would read the result.
-    if (this.closed || this.controller.signal.aborted) return never();
+    if (this.closed || this.runSignal?.aborted) return never();
     const call = start();
     this.running.add(call);
     const forScript = this.deliver(call);

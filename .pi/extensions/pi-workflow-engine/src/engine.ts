@@ -250,6 +250,7 @@ export async function runResolvedWorkflow(
       worktrees,
       diagnostics,
       stopRun: (reason) => runAbortController.abort(reason),
+      runSignal: runAbortController.signal,
       hostTools: resolvedOptions.hostTools,
       classifierRoutes: new Map(),
     };
@@ -576,7 +577,7 @@ export async function runWorkflowWithContext(
   throwIfAborted(rc.signal);
   // The script's agent(), classify() and workflow() calls run under this scope's signal, so the ones it leaves
   // running when it returns stop without stopping the run (or, for a sub-workflow, its parent).
-  const calls = new WorkflowCallScope(rc.signal);
+  const calls = new WorkflowCallScope(rc.signal, rc.runSignal);
   const scopeRc: WorkflowRunContext = { ...rc, signal: calls.signal };
   const agent = createWorkflowAgent(scopeRc, scope, mod, resumeContext, calls);
 

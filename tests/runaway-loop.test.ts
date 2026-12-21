@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "bun:test";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { WorkflowAgentLimiter, WorkflowRunawayLoopError } from "../.pi/extensions/pi-workflow-engine/src/agent-limits.ts";
+import { WorkflowAbortError } from "../.pi/extensions/pi-workflow-engine/src/cancellation.ts";
 import { RUNAWAY_REFUSAL_LIMIT, type CreateAgentSession } from "../.pi/extensions/pi-workflow-engine/src/agent-runner.ts";
 import { runWorkflowWithContext, type WorkflowContextOptions } from "../.pi/extensions/pi-workflow-engine/src/engine.ts";
 import { ProgressTracker } from "../.pi/extensions/pi-workflow-engine/src/progress.ts";
@@ -18,7 +19,7 @@ function workflowModule(name: string, run: (api: WorkflowApi) => Promise<unknown
   return { meta: { name, description: "" }, default: run, source: { kind: "fingerprint", fingerprint: `runaway-test:${name}` } };
 }
 
-/** A run context whose `stopRun` aborts its own signal, as the engine wires a top-level run. */
+/** A run context whose `stopRun` aborts its own signal and whose `runSignal` is that signal, as the engine wires a top-level run. */
 function stoppableRun(maxAgents: number) {
   const controller = new AbortController();
   const progress = tracker();
@@ -29,6 +30,7 @@ function stoppableRun(maxAgents: number) {
     agentLimiter: new WorkflowAgentLimiter(maxAgents),
   });
   rc.stopRun = (reason) => controller.abort(reason);
+  rc.runSignal = controller.signal;
   const opts = (resolveWorkflow?: (ref: WorkflowRef) => Promise<LoadedWorkflow>): WorkflowContextOptions => ({
     abortController: controller,
     submissionLimit: 4,
@@ -126,4 +128,28 @@ test("a sub-workflow that swallows refusals is stopped too, and its parked loop 
 
   assert.ok(error instanceof WorkflowRunawayLoopError, String(error));
   assert.ok(performance.now() - started < 10_000);
+});
+
+test("a sub-workflow whose own scope aborted while the run carries on still sees its calls reject and ends", async () => {
+  const { rc, progress, opts } = stoppableRun(4);
+  const child = workflowModule("child-fatal", async (api) => {
+    try {
+      // A fatal fan-out failure aborts the child's own controller, not the run.
+      await api.parallel([async () => { throw new WorkflowAbortError("child gave up"); }]);
+    } catch {
+      // Swallowed; the next call must still settle (reject) rather than park the child forever.
+    }
+    return await api.agent("after", { label: "child:after", tools: [] }).then(() => "ran", () => "rejected");
+  });
+  const parent = workflowModule("parent", async (api) => {
+    try {
+      return await api.workflow("child-fatal");
+    } catch {
+      return "child failed";
+    }
+  });
+
+  const result = await runWorkflowWithContext(rc, progress, parent, "", opts(async () => child));
+
+  assert.equal(result, "child failed");
 });
