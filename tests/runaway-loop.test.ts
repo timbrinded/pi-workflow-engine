@@ -71,8 +71,8 @@ test("a loop that swallows refusals is stopped as a runaway loop instead of spin
   assert.ok(error instanceof WorkflowRunawayLoopError, String(error));
   assert.equal(error.code, "WORKFLOW_RUNAWAY_LOOP");
   assert.equal(error.calls, RUNAWAY_LOOP_LIMIT);
-  // One admitted call, then the refusals, then the call that finds the loop and parks the script.
-  assert.equal(calls, RUNAWAY_LOOP_LIMIT + 2);
+  // One admitted call, then the refusals, then the 100 a stopped script may still make, then the one that parks it.
+  assert.equal(calls, 1 + RUNAWAY_LOOP_LIMIT + 100 + 1);
   assert.ok(progress.snapshot().logs.some((line) => line.startsWith("Stopped the workflow: 10000 calls in a row started no agent")));
 });
 
@@ -238,7 +238,7 @@ test("a loop that swallows fan-out failures parks once its run stopped, so the e
       try {
         await api.parallel([() => api.agent("find", { label: "find", tools: [] })]);
       } catch {
-        // A fan-out a stopped run rejected would come back here at once, without yielding.
+        // Each fan-out of a stopped run comes back here too, until the script has made too many of them.
       }
     }
   });
@@ -247,7 +247,7 @@ test("a loop that swallows fan-out failures parks once its run stopped, so the e
   await new Promise((resolve) => setTimeout(resolve, 20));
 
   assert.ok(error instanceof WorkflowRunawayLoopError, String(error));
-  assert.ok(roundsAfterStop <= 1, `rounds after stop: ${roundsAfterStop}`);
+  assert.equal(roundsAfterStop, 100);
 });
 
 test("a fan-out an abandoned script never awaited does not reject unhandled once its run stopped", async () => {

@@ -58,7 +58,7 @@ export function isWorkflowPauseError(error: unknown): error is WorkflowPauseErro
 /**
  * Settles as `work` does, or rejects with `signal`'s reason as soon as it aborts. A workflow script that catches
  * its run's stop, or keeps calling into a stopped run, cannot then keep the run from ending; its abandoned promise
- * gets a no-op catch so it never rejects unhandled.
+ * gets a no-op catch, since nothing else reads it.
  */
 export function untilAborted<T>(work: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
   if (!signal) return work;
@@ -94,6 +94,25 @@ export function linkAbortSignal(parent: AbortSignal | undefined, controller: Abo
   const onAbort = () => controller.abort(abortReason(parent));
   parent.addEventListener("abort", onAbort, { once: true });
   return () => parent.removeEventListener("abort", onAbort);
+}
+
+const abortCallbacks = new WeakMap<AbortSignal, Set<() => void>>();
+
+/**
+ * Call back once when `signal` aborts; returns what cancels it. Every callback shares one listener, since Node walks
+ * a signal's listeners to add another and a script can hold tens of thousands of fan-outs open at once.
+ */
+export function onAborted(signal: AbortSignal | undefined, callback: () => void): () => void {
+  if (signal === undefined) return () => {};
+  let callbacks = abortCallbacks.get(signal);
+  if (callbacks === undefined) {
+    const waiting = new Set<() => void>();
+    signal.addEventListener("abort", () => waiting.forEach((waitingCallback) => waitingCallback()), { once: true });
+    abortCallbacks.set(signal, waiting);
+    callbacks = waiting;
+  }
+  callbacks.add(callback);
+  return () => void callbacks.delete(callback);
 }
 
 export async function raceWithAbort<T>(operation: () => Promise<T>, signal: AbortSignal | undefined): Promise<T> {

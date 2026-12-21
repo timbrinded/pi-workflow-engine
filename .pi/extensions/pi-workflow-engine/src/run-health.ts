@@ -230,8 +230,12 @@ function tallyRows(snapshot: WorkflowProgressSnapshot): RowTally {
  * stopped, which share its row code; a record written before a count was kept falls back to the rows.
  */
 function healthParts(tally: RowTally, counts: Readonly<Partial<RunDiagnosticCounts>>, live: boolean): string[] {
-  const parts = [tally.total === 0 ? (live ? "no agents yet" : "no agents ran") : `${tally.done}/${tally.total} agents ok`];
-  if (tally.failed.length > 0) parts.push(`${tally.failed.length} failed (${formatCodeCounts(tally.failed)})`);
+  const unlisted = counts.unlistedFailures ?? 0;
+  const parts = [tally.total === 0 ? (live ? "no agents yet" : "no agents ran") : `${tally.done}/${tally.total + unlisted} agents ok`];
+  if (tally.failed.length > 0) {
+    const codes = [formatCodeCounts(tally.failed), ...(unlisted > 0 ? [`${unlisted} not listed`] : [])].join(", ");
+    parts.push(`${tally.failed.length + unlisted} failed (${codes})`);
+  }
   if (tally.skipped > 0) parts.push(`${tally.skipped} skipped`);
   if (tally.stopped > 0) parts.push(`${tally.stopped} stopped`);
   if ((counts.stoppedAtBudget ?? 0) > 0) parts.push(`${counts.stoppedAtBudget} stopped at budget`);
@@ -486,7 +490,10 @@ function repeatedLogPrefixes(failed: readonly FailedRow[], diagnostics: RunHealt
     ...(authoring ? [AUTHORING_WARNING_LOG_PREFIX] : []),
     // Only the failures listed above; a failure folded into "… N more failed" keeps its log line and message.
     ...failed.slice(0, MAX_FAILURE_LINES).map(({ row }) => `${row.label} failed: `),
-    ...(diagnostics?.scriptErrors ?? []).map((site) => `${describeScriptErrorSite(site)} threw `),
+    // A fan-out rejected for its arguments has no slots, and its log line says so.
+    ...(diagnostics?.scriptErrors ?? []).map((site) => site.indexes.length > 0
+      ? `${describeScriptErrorSite(site)} threw `
+      : `${site.workflow === undefined ? "" : `${site.workflow}: `}${site.kind} call rejected: `),
   ];
 }
 

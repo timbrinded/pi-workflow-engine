@@ -196,6 +196,7 @@ The budget is checked between turns, not inside one. A new `agent()` rejects wit
 
 - `remaining()` is `Infinity` when the run has no budget, so `while (api.budget.remaining() > N)` alone never ends.
 - Once the agent limit or the budget is spent, every `agent()` rejects at once (a `null` slot inside `parallel`), so a loop whose exit depends on agent results spins; so does one whose work list ran out. Give every loop a round cap that does not depend on them. A script that makes 10,000 calls in a row that start no agent (refused, rejected as script errors such as a bad schema, or fan-outs with nothing to run) is stopped with `WORKFLOW_RUNAWAY_LOOP`; a fan-out counts once, so one over more items than the run admits is not a loop.
+- When a run stops or pauses, pending and later calls reject and the script gets up to two seconds to end, so clean up what the script itself started in `finally`, and keep it short. Pass `api.signal` to anything else it waits on.
 
 ```js
 const width = api.budget.total ? Math.max(2, Math.min(8, Math.floor(api.budget.total / 40_000))) : 4;

@@ -58,6 +58,7 @@ function workingSessions(onWorking: () => void): CreateAgentSession {
 
 function recordingJournal(recorded: unknown[]): WorkflowJournal {
   return {
+    has: () => true,
     lookup: () => ({ hit: false }),
     async record(_key, value) {
       recorded.push(value);

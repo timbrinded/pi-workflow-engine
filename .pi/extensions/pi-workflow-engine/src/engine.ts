@@ -15,6 +15,7 @@ import { workflowErrorLocation } from "./script-error-location.ts";
 import { createPerfRecorder, formatPerfSummary, type PerfSink } from "./perf.ts";
 import { createChildUsageSink, createWorkflowUsageRecorder, type WorkflowUsageSink } from "./usage.ts";
 import { globalConcurrencyCap, processAgentSlots } from "./global-concurrency.ts";
+import { runScript, scriptSignal, type ScriptOwner } from "./script-rejections.ts";
 import { WorkflowCallScope, type SubWorkflowCall } from "./workflow-call-scope.ts";
 import {
   resolveWorkflowRunOptions,
@@ -662,10 +663,18 @@ export async function runWorkflowWithContext(
     reportFanOut: (call) => rc.diagnostics.openFanOut(call, scriptErrors),
     reportMisuse: (error, kind) => rc.diagnostics.recordFanOutMisuse(error, kind, scriptErrors),
   };
+  const script: ScriptOwner = {
+    onUnawaited: (reason) => {
+      if (!rc.signal?.aborted) rc.diagnostics.recordUnawaitedRejection(reason, scriptErrors);
+    },
+  };
   const api: WorkflowApi = {
     agent,
     classify: (context, classifyOpts) =>
-      calls.call(() => runClassifier(scopeRc, context, { ...classifyOpts, phase: scope.agentOptions({ phase: classifyOpts?.phase }).phase })),
+      calls.call(
+        () => runClassifier(scopeRc, context, { ...classifyOpts, phase: scope.agentOptions({ phase: classifyOpts?.phase }).phase }),
+        "classifier",
+      ),
     workflow,
     parallel: bindParallel(fanOut),
     pipeline: bindPipeline(fanOut),
@@ -679,16 +688,18 @@ export async function runWorkflowWithContext(
     cwd: rc.cwd,
     budget: rc.budget,
     agents: { max: rc.agentLimiter.maxAgents, remaining: () => rc.agentLimiter.remaining() },
-    signal: rc.signal,
+    signal: scriptSignal(script, rc.signal),
   };
 
   let result: unknown;
+  let running: Promise<unknown> | undefined;
   try {
     // A top-level script is raced against its run's stop, so one that swallows the stop (or a refusal loop the engine
     // stopped) cannot keep the run alive. A sub-workflow's is awaited directly: a bridge between it and its parent's
     // script would cut the async stack its errors are located by, and the parent's race already ends the run.
-    const script = mod.default(api);
-    result = await (depth === 0 ? untilAborted(script, rc.signal) : script);
+    // A drop-in module's default export need not be async; `Promise.resolve` returns an async one's promise as it is.
+    running = Promise.resolve(runScript(script, () => mod.default(api)));
+    result = await (depth === 0 ? untilAborted(running, rc.signal) : running);
     throwIfAborted(rc.signal);
   } catch (error) {
     // A child's failure is attributed where its parent called it, as a sub-workflow failure. A runaway loop stopped
@@ -696,12 +707,15 @@ export async function runWorkflowWithContext(
     if (depth === 0 && (!isFatalWorkflowError(error, rc.signal) || error instanceof WorkflowRunawayLoopError)) {
       rc.diagnostics.recordRunFailure(error, workflowErrorLocation(mod, error));
     }
-    // Nothing reads the calls a failed script left running either.
-    await calls.close();
+    // Nothing reads the calls a failed script left running either; a stopped one gets to clean up.
+    await calls.close(depth === 0 ? { script: running } : {});
+    if (depth === 0) rc.diagnostics.closeScript();
     throw error;
   }
   // The result is captured, so stopping the calls the script left running cannot change it.
-  rc.diagnostics.recordOrphanedCalls(await calls.close(), scope);
+  const orphaned = await calls.close();
+  if (depth === 0) rc.diagnostics.closeScript();
+  rc.diagnostics.recordOrphanedCalls(orphaned, scope);
   return result;
 }
 

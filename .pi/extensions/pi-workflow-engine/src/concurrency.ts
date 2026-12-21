@@ -1,5 +1,5 @@
 import { performance } from "node:perf_hooks";
-import { abortReason, isFatalWorkflowError, throwIfAborted } from "./cancellation.ts";
+import { abortReason, isFatalWorkflowError, onAborted, throwIfAborted } from "./cancellation.ts";
 import { isFiniteNumber } from "./guards.ts";
 import { unknownErrorMessage } from "./unknown-error.ts";
 
@@ -351,7 +351,7 @@ async function runParallel<T, Result>(
     let fatalFailure: { readonly error: unknown } | undefined;
     let drainTimer: ReturnType<typeof setTimeout> | undefined;
     const cleanup = () => {
-      options.signal?.removeEventListener("abort", onAbort);
+      cancelOnAbort();
       if (drainTimer) clearTimeout(drainTimer);
     };
     const settle = (force = false) => {
@@ -372,7 +372,7 @@ async function runParallel<T, Result>(
       workersRemaining--;
       settle();
     };
-    const onAbort = () => recordFatalFailure(abortReason(options.signal));
+    const cancelOnAbort = onAborted(options.signal, () => recordFatalFailure(abortReason(options.signal)));
     const runWorker = async () => {
       while (!fatalFailure) {
         throwIfAborted(options.signal);
@@ -395,7 +395,6 @@ async function runParallel<T, Result>(
       }
     };
 
-    options.signal?.addEventListener("abort", onAbort, { once: true });
     for (let worker = 0; worker < limit; worker++) {
       void runWorker().then(completeWorker, (error) => {
         recordFatalFailure(error);

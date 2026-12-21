@@ -2,13 +2,34 @@ import assert from "node:assert/strict";
 import { test } from "bun:test";
 import type { CreateAgentSession } from "../.pi/extensions/pi-workflow-engine/src/agent-runner.ts";
 import { WorkflowBudgetExceededError } from "../.pi/extensions/pi-workflow-engine/src/budget.ts";
-import { isFatalWorkflowError, WorkflowAbortError } from "../.pi/extensions/pi-workflow-engine/src/cancellation.ts";
+import { isFatalWorkflowError, onAborted, WorkflowAbortError } from "../.pi/extensions/pi-workflow-engine/src/cancellation.ts";
 import { Semaphore } from "../.pi/extensions/pi-workflow-engine/src/concurrency.ts";
 import { createAgentRunnerSession, createProgress, createRunContext, runAgent } from "./agent-runner-fixtures.ts";
 
 function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
+
+test("onAborted calls back once per registration that was not cancelled, through one listener", () => {
+  const controller = new AbortController();
+  let listeners = 0;
+  const add = controller.signal.addEventListener.bind(controller.signal);
+  controller.signal.addEventListener = (...args: Parameters<typeof add>): void => {
+    listeners++;
+    add(...args);
+  };
+  const called: string[] = [];
+  onAborted(controller.signal, () => called.push("first"));
+  const cancel = onAborted(controller.signal, () => called.push("cancelled"));
+  onAborted(controller.signal, () => called.push("last"));
+  cancel();
+  onAborted(undefined, () => called.push("no signal"))();
+
+  controller.abort();
+
+  assert.deepEqual(called, ["first", "last"]);
+  assert.equal(listeners, 1);
+});
 
 test("Semaphore rejects an aborted queued waiter without leaking slots", async () => {
   const semaphore = new Semaphore(1);

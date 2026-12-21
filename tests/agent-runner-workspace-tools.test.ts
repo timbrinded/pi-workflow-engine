@@ -64,6 +64,7 @@ test("isolated agents that mutate the main repository are not recorded", async (
   const { registry } = createFakeWorktreeRegistry({ repoCwd });
   let records = 0;
   const journal: WorkflowJournal = {
+    has: () => true,
     lookup() {
       return { hit: false };
     },
@@ -102,6 +103,7 @@ test("resume off disables journal reads and writes for isolated agents", async (
   const { registry } = createFakeWorktreeRegistry({ repoCwd });
   let journalCalls = 0;
   const journal: WorkflowJournal = {
+    has: () => true,
     lookup() {
       journalCalls += 1;
       return { hit: true, value: { result: "stale", patch: "", changed: false } };
@@ -211,6 +213,7 @@ test("runAgent prepares isolated tool and workspace identity before a cached hit
   const opts = { label: "cached-isolated", isolation: "worktree" as const };
   const cached = { result: "cached", patch: "", changed: false };
   const journal: WorkflowJournal = {
+    has: () => true,
     lookup() {
       return { hit: true, value: cached };
     },
@@ -241,6 +244,7 @@ test("isolated replay binds to prepared contents and same-tree commit identity",
   const registry = new WorktreeRegistry(repoCwd);
   let stored: { readonly key: string; readonly result: unknown; readonly identity: AgentResumeContext } | undefined;
   const journal: WorkflowJournal = {
+    has: () => true,
     lookup(key, identity) {
       if (!stored || stored.key !== key || !isVerifiedJournalIdentity(identity)) return { hit: false };
       const mismatch = resumeContextMismatchReason(stored.identity, identity);

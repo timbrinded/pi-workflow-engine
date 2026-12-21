@@ -146,6 +146,7 @@ test("a replay hit consumes neither a live-agent admission nor provider work", a
     | { readonly key: string; readonly result: unknown; readonly identity: JournalIdentity }
     | undefined;
   const recordingJournal: WorkflowJournal = {
+    has: () => true,
     lookup: () => ({ hit: false }),
     async record(key, result, identity) {
       recorded = { key, result, identity };
@@ -161,6 +162,7 @@ test("a replay hit consumes neither a live-agent admission nor provider work", a
   assert.ok(recorded);
 
   const replayJournal: WorkflowJournal = {
+    has: () => true,
     lookup: (key) => key === recorded?.key ? { hit: true, value: recorded.result } : { hit: false },
     async record() {
       return { ok: true };
@@ -258,6 +260,7 @@ test("outside a resume, a call that could replay is refused before it queues, so
 test("a call that may replay in a resumed run is not refused early once the agent limit is spent", async () => {
   let recorded: { readonly key: string; readonly result: unknown } | undefined;
   const recordingJournal: WorkflowJournal = {
+    has: () => true,
     lookup: () => ({ hit: false }),
     async record(key, result) {
       recorded = { key, result };
@@ -277,6 +280,7 @@ test("a call that may replay in a resumed run is not refused early once the agen
     agentLimiter: exhausted,
     resuming: true,
     journal: {
+      has: () => true,
       lookup: (key) => key === recorded?.key ? { hit: true, value: recorded.result } : { hit: false },
       async record() {
         return { ok: true };
@@ -286,6 +290,26 @@ test("a call that may replay in a resumed run is not refused early once the agen
 
   assert.equal(await runAgent(replay, "replay me", { resume: "read-only" }), "done");
   await assert.rejects(runAgent(replay, "live", { resume: "off" }), WorkflowAgentLimitError);
+});
+
+test("in a resumed run, a call the journal has no entry for is refused before it builds a session", async () => {
+  const exhausted = new WorkflowAgentLimiter(1);
+  exhausted.admit(undefined);
+  const rc = createRunContext({
+    cwd: process.cwd(),
+    createSession: async () => assert.fail("a refused call must not build a session"),
+    agentLimiter: exhausted,
+    resuming: true,
+    journal: {
+      has: () => false,
+      lookup: () => assert.fail("a call with no entry has nothing to look up"),
+      async record() {
+        return { ok: true };
+      },
+    },
+  });
+
+  await assert.rejects(runAgent(rc, "new work", { resume: "read-only" }), WorkflowAgentLimitError);
 });
 
 test("a sub-workflow allotment admits against its own cap first, then its parent's", () => {

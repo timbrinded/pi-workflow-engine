@@ -195,7 +195,7 @@ test("once its scope closes, a running call never settles for the script and a n
     settled = true;
   });
 
-  assert.equal(await scope.close(20), 1);
+  assert.equal(await scope.close({ drainMs: 20 }), 1);
   assert.equal(scope.signal.aborted, true);
   finish?.();
   await delay(5);

@@ -52,7 +52,8 @@ export async function runAgent(
   opts: AgentExecutionOptions,
   resumeBaseContext: AgentResumeBaseContext,
 ): Promise<unknown> {
-  const label = opts.label ?? "agent";
+  // An untyped script may pass an index or a PR number.
+  const label = String(opts.label ?? "agent");
   const phase = opts.phase ?? "Workflow";
   const scriptError = agentCallScriptError(prompt, opts);
   if (scriptError !== undefined) throw failBeforeQueue(rc, opts, label, scriptError, "script");
@@ -286,8 +287,10 @@ function failBeforeQueue(
   error: unknown,
   code?: AgentErrorCode,
 ): unknown {
-  rc.progress.agentFailed(rc.progress.agentQueued(opts.phase, label), error, code);
-  rc.progress.log(`${label} failed: ${unknownErrorMessage(error)}`);
+  if (rc.diagnostics.listsRejection(rc.progress)) {
+    rc.progress.agentFailed(rc.progress.agentQueued(opts.phase, label), error, code);
+    rc.progress.log(`${label} failed: ${unknownErrorMessage(error)}`);
+  }
   rc.diagnostics.markReported(error);
   return error;
 }

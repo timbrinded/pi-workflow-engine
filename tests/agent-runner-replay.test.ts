@@ -44,6 +44,7 @@ test("runAgent resume cache uses effective model identity rather than model ref 
 
   let observedModel: AgentResumeContext["session"]["model"] | undefined;
   const journal: WorkflowJournal = {
+    has: () => true,
     lookup(_key, identity) {
       observedModel = identity.session.model;
       return { hit: true, value: "cached-value" };
@@ -76,6 +77,7 @@ test("runAgent invalidates resume cache when the inherited host model changes", 
   const prompt = "hello";
   const opts = { label: "inherited-model-cache", resume: "read-only" as const, resumeInputs: [] };
   const journal: WorkflowJournal = {
+    has: () => true,
     lookup(_key, identity) {
       return identity.session.model.id === hostA.id
         ? { hit: true, value: "cached-value" }
@@ -114,6 +116,7 @@ test("runAgent resolves replay identity before returning a cached result without
   const progress = createProgress();
   const usage = createWorkflowUsageRecorder();
   const journal: WorkflowJournal = {
+    has: () => true,
     lookup() {
       return { hit: true, value: "cached-value" };
     },
@@ -137,6 +140,7 @@ test("runAgent resolves replay identity before returning a cached result without
 test("tool-free structured agents can replay without fingerprinting the workspace", async () => {
   const schema = Type.Object({ ok: Type.Boolean() });
   const journal: WorkflowJournal = {
+    has: () => true,
     lookup() {
       return { hit: true, value: { ok: true } };
     },
@@ -201,6 +205,7 @@ test("tool-free structured agents can replay without fingerprinting the workspac
 test("runAgent records successful live results into the journal", async () => {
   const recorded: Array<{ readonly key: string; readonly value: unknown; readonly label: unknown }> = [];
   const journal: WorkflowJournal = {
+    has: () => true,
     lookup(): JournalLookup {
       return { hit: false };
     },
@@ -231,6 +236,7 @@ test("runAgent records successful live results into the journal", async () => {
 test("a structured agent that needed a schema re-prompt is still journaled", async () => {
   const recorded: unknown[] = [];
   const journal: WorkflowJournal = {
+    has: () => true,
     lookup(): JournalLookup {
       return { hit: false };
     },
@@ -290,6 +296,7 @@ test("a structured agent that needed a schema re-prompt is still journaled", asy
 test("an agent that recovers through an agentRetries restart is still journaled", async () => {
   const recorded: unknown[] = [];
   const journal: WorkflowJournal = {
+    has: () => true,
     lookup(): JournalLookup {
       return { hit: false };
     },
@@ -320,6 +327,7 @@ test("an agent that recovers through an agentRetries restart is still journaled"
 test("a resumed call is accounted once however many attempts it takes, its reason text kept for the transcript", async () => {
   const reason = "repository replay does not support tracked symbolic links: secrets/key.pem";
   const journal: WorkflowJournal = {
+    has: () => true,
     lookup: () => ({ hit: false, reason }),
     async record() {
       return { ok: true };
@@ -373,6 +381,7 @@ test("shared-workspace agents with no resume policy run live and are journaled u
   let lookups = 0;
   const recorded: { readonly key: string; readonly identity: JournalIdentity }[] = [];
   const journal: WorkflowJournal = {
+    has: () => true,
     lookup() {
       lookups += 1;
       return { hit: true, value: "stale" };
@@ -402,6 +411,7 @@ test("shared-workspace agents with no resume policy run live and are journaled u
 test("a trusted run replays an unverified entry without prompting or spending budget", async () => {
   const lookups: JournalIdentity[] = [];
   const journal: WorkflowJournal = {
+    has: () => true,
     lookup(_key, identity) {
       lookups.push(identity);
       return isVerifiedJournalIdentity(identity) ? { hit: false } : { hit: true, value: "earlier" };
@@ -430,6 +440,7 @@ test("read-only workspace replay defaults to the Git-visible repository contract
   let journalCalls = 0;
   const progress = createProgress();
   const journal: WorkflowJournal = {
+    has: () => true,
     lookup() {
       journalCalls += 1;
       return { hit: true, value: "stale" };
@@ -456,6 +467,7 @@ test("read-only agents that mutate the repository are journaled only unverified"
   const recorded: JournalIdentity[] = [];
   const progress = createProgress();
   const journal: WorkflowJournal = {
+    has: () => true,
     lookup() {
       return { hit: false };
     },
@@ -511,6 +523,7 @@ test("cache hits are invalidated when session disposal changes the repository", 
   const cwd = await mkdtemp(join(tmpdir(), "pi-workflow-cache-dispose-race-"));
   const progress = createProgress();
   const journal: WorkflowJournal = {
+    has: () => true,
     lookup() {
       return { hit: true, value: "cached-value" };
     },
@@ -555,6 +568,7 @@ test("cache hits are invalidated when session setup changes the repository", asy
   const cwd = await mkdtemp(join(tmpdir(), "pi-workflow-cache-setup-race-"));
   const progress = createProgress();
   const journal: WorkflowJournal = {
+    has: () => true,
     lookup() {
       return { hit: true, value: "cached-value" };
     },
@@ -617,6 +631,7 @@ test("resume off never inspects hostile schemas", async () => {
 test("runAgent returns cached results when journal write-through fails", async () => {
   const progress = createProgress();
   const journal: WorkflowJournal = {
+    has: () => true,
     lookup(): JournalLookup {
       return { hit: true, value: "cached-value" };
     },
@@ -644,6 +659,7 @@ test("runAgent returns cached results when journal write-through fails", async (
 test("invalid cached text values are treated as misses", async () => {
   const progress = createProgress();
   const journal: WorkflowJournal = {
+    has: () => true,
     lookup() {
       return { hit: true, value: { stale: true } };
     },
@@ -661,6 +677,7 @@ test("invalid cached text values are treated as misses", async () => {
 test("null cached structured values are treated as misses", async () => {
   const progress = createProgress();
   const journal: WorkflowJournal = {
+    has: () => true,
     lookup() {
       return { hit: true, value: null };
     },
@@ -696,6 +713,7 @@ test("null cached structured values are treated as misses", async () => {
 test("runAgent returns live results when journal append fails", async () => {
   const progress = createProgress();
   const journal: WorkflowJournal = {
+    has: () => true,
     lookup(): JournalLookup {
       return { hit: false };
     },

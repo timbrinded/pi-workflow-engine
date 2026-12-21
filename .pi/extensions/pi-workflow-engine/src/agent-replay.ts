@@ -125,11 +125,16 @@ export function isReplayEnabled(
 
 /**
  * Whether a call may return a journaled result in this run, so its budget is checked only before it runs live. Only
- * a resumed run has a journal to replay from; in any other run a call with a replay policy still runs live.
+ * a resumed run has a journal to replay from; in any other run a call with a replay policy still runs live. So does a
+ * call the journal has no entry for, which would otherwise build its workspace and session only to be refused.
  */
-export function mayReplay(replay: AgentReplayPlan, rc: Pick<RunContext, "resuming" | "trustedWorkspaceFingerprint">): boolean {
+export function mayReplay(
+  replay: AgentReplayPlan,
+  rc: Pick<RunContext, "resuming" | "trustedWorkspaceFingerprint" | "journal">,
+): boolean {
   if (rc.resuming !== true) return false;
-  return isReplayEnabled(replay) || (replay.kind === "unverified" && rc.trustedWorkspaceFingerprint !== undefined);
+  if (!isReplayEnabled(replay) && !(replay.kind === "unverified" && rc.trustedWorkspaceFingerprint !== undefined)) return false;
+  return rc.journal.has(replay.key);
 }
 
 export async function captureSharedRepositoryBeforeSetup(

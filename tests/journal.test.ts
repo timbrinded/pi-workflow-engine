@@ -170,6 +170,7 @@ test("journal lookup matches exact contextual keys without suffix invalidation",
   assert.deepEqual(journal.lookup("a", RESUME_CONTEXT), { hit: true, value: "one" });
   assert.deepEqual(journal.lookup("changed", RESUME_CONTEXT), { hit: false });
   assert.deepEqual(journal.lookup("c", RESUME_CONTEXT), { hit: true, value: "three" });
+  assert.deepEqual(["a", "changed"].map((key) => journal.has(key)), [true, false]);
 });
 
 test("journal lookup treats duplicate keys as ambiguous misses", async () => {

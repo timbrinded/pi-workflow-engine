@@ -206,9 +206,31 @@ test("a recent log leaves out the lines the result already shows, and keeps the 
     "  checked 4 files",
   ]);
 
+  // A fan-out rejected for its arguments ran no slot; its log line reads differently and is left out all the same.
+  const misuse = formatRunHealth(
+    snapshot({ Find: [row("a")] }, ["parallel call rejected: TypeError: not an array", "child: pipeline call rejected: TypeError: no stage", "checked 4 files"]),
+    {
+      counts: { scriptErrors: 2 },
+      warnings: {},
+      authoring: {},
+      scriptErrors: [
+        { kind: "parallel", indexes: [], count: 1, name: "TypeError", message: "not an array" },
+        { kind: "pipeline", indexes: [], count: 1, workflow: "child", name: "TypeError", message: "no stage" },
+      ],
+    },
+    { audience: "transcript" },
+  );
+  assert.deepEqual(misuse.slice(misuse.indexOf("Recent log (last 1):")), ["Recent log (last 1):", "  checked 4 files"]);
+
   // Without an authoring warning in the block, a log line that only looks like one stays.
   const noAuthoring = formatRunHealth(failed, { ...diagnostics, authoring: {} }, { audience: "transcript" });
   assert.ok(noAuthoring.includes("  authoring warning default_tools (find:#): pass tools"), noAuthoring.join("\n"));
+});
+
+test("calls counted without a row are part of the failed and total agent counts", () => {
+  const failed = snapshot({ Find: [row("a"), row("list", { status: "failed", errorCode: "script", error: "bad schema" })] });
+  const [line] = formatRunHealth(failed, { counts: { unlistedFailures: 9_900 }, warnings: {}, authoring: {} }, { audience: "record" });
+  assert.equal(line, "Health: 1/9902 agents ok · 9901 failed (script ×1, 9900 not listed)");
 });
 
 test("a live run's Health block reads queued and running agents as in progress and leaves the log to its digest", () => {

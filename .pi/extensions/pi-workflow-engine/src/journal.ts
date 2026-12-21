@@ -78,6 +78,8 @@ export type AgentJournalKeyCapture =
   | { readonly kind: "unverifiable"; readonly reason: string };
 
 export interface WorkflowJournal {
+  /** Whether the prior run journaled any call under `key`; without one, `lookup` misses whatever the identity. */
+  has(key: string): boolean;
   /** A verified identity reads only the prior run's verified entries, an unverified one only its unverified entries. */
   lookup(key: string, identity: JournalIdentity, options?: ResumeContextComparisonOptions): JournalLookup;
   /** An unverified identity writes an unverified entry. */
@@ -225,6 +227,7 @@ export function createMemoryBackedJournal(priorEntries: readonly JournalEntry[] 
   }
 
   return {
+    has: (key) => priorByKey.has(key),
     lookup(key, identity, options) {
       const entries = priorByKey.get(key);
       if (!entries || entries.length === 0) return { hit: false };

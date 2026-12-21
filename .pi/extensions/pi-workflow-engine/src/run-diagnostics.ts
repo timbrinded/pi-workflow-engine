@@ -74,6 +74,9 @@ export const RUN_WARNING_KINDS = [
   "seal_failed",
 ] as const;
 
+/** How many of a run's calls that failed before they were queued get a row and a log line. */
+export const MAX_LISTED_REJECTIONS = 100;
+
 export type RunWarningKind = (typeof RUN_WARNING_KINDS)[number];
 
 /**
@@ -117,6 +120,11 @@ export const RUN_DIAGNOSTIC_COUNT_KEYS = [
   "classifierFailures",
   /** `api.workflow()` calls that rejected for a reason other than an abort. */
   "subWorkflowFailures",
+  /**
+   * Calls that failed before they were queued, past the first {@link MAX_LISTED_REJECTIONS} that got a failed row each:
+   * a script that repeats a call no agent can run would otherwise fill the run's rows with it.
+   */
+  "unlistedFailures",
   /** Completed agent calls whose result this run's journal holds, so a resume from it replays them. */
   "journaledCalls",
   /**
@@ -368,6 +376,7 @@ export class RunDiagnostics {
     stoppedAtBudget: 0,
     classifierFailures: 0,
     subWorkflowFailures: 0,
+    unlistedFailures: 0,
     journaledCalls: 0,
     unjournaledCalls: 0,
     unverifiedCalls: 0,
@@ -391,6 +400,10 @@ export class RunDiagnostics {
   private salvagedPatchCount = 0;
   private readonly salvagedPatchFiles: string[] = [];
   private readonly loggedOnce = new Set<string>();
+  /** Writes the report of each fan-out still open. */
+  private readonly openFanOuts = new Set<() => void>();
+  private scriptClosed = false;
+  private listedRejections = 0;
   private slowestAgents: AgentTiming[] = [];
   private agentMs = 0;
   private readonly now: () => number;
@@ -586,11 +599,44 @@ export class RunDiagnostics {
     this.keepScriptErrorExample({ error, location, thrown, indexes: [] }, kind, out);
   }
 
+  /**
+   * A promise the script built itself rejected with nothing awaiting it: a script error, unless an engine boundary
+   * already attributed it (a failed agent a helper passed on).
+   */
+  recordUnawaitedRejection(reason: unknown, out: ScriptErrorOutput): void {
+    if (this.scriptClosed || this.isReported(reason)) return;
+    this.markReported(reason);
+    this.counts.scriptErrors++;
+    out.log(`rejected with nothing awaiting it: ${describeThrown(reason, locateSafely(out.locate, reason), out.workflow)}`);
+  }
+
+  /**
+   * The run's script is over. Report the fan-outs it never saw settle (one it did not await, or one cut off by a
+   * stop) while the run's result and record can still name their errors, and nothing of the script's after that.
+   */
+  closeScript(): void {
+    this.scriptClosed = true;
+    for (const report of this.openFanOuts) report();
+  }
+
   /** Open the reporter for one fan-out call of a workflow scope. */
   openFanOut(call: FanOutCall, out: ScriptErrorOutput): FanOutReporter {
     // Slots that threw the same error at the same stage share one log line, written when the fan-out settles.
     const scriptErrors = new Map<string, ScriptErrorGroup>();
     let undefinedSlots = 0;
+    const report = (): void => {
+      if (!this.openFanOuts.delete(report)) return;
+      for (const group of scriptErrors.values()) {
+        const site = { kind: call.kind, indexes: group.indexes, count: group.indexes.length, stage: group.stage };
+        out.log(`${describeSlots(site)} threw ${group.thrown}`);
+        this.keepScriptErrorExample(group, call.kind, out);
+      }
+      if (undefinedSlots > 0) {
+        const unit = call.kind === "pipeline" ? "items" : "slots";
+        out.log(`${call.kind}: ${undefinedSlots} of ${call.size} ${unit} resolved to undefined; check for a missing return`);
+      }
+    };
+    this.openFanOuts.add(report);
     return {
       onRecoverableFailure: (error, slot) => {
         if (!call.settled) this.counts.nullSlots++;
@@ -609,18 +655,19 @@ export class RunDiagnostics {
         this.counts.undefinedSlots++;
         undefinedSlots++;
       },
-      settled: () => {
-        for (const group of scriptErrors.values()) {
-          const site = { kind: call.kind, indexes: group.indexes, count: group.indexes.length, stage: group.stage };
-          out.log(`${describeSlots(site)} threw ${group.thrown}`);
-          this.keepScriptErrorExample(group, call.kind, out);
-        }
-        if (undefinedSlots > 0) {
-          const unit = call.kind === "pipeline" ? "items" : "slots";
-          out.log(`${call.kind}: ${undefinedSlots} of ${call.size} ${unit} resolved to undefined; check for a missing return`);
-        }
-      },
+      settled: report,
     };
+  }
+
+  /** Whether a call that failed before it was queued gets a row, or is only counted. */
+  listsRejection(out: DiagnosticsLog): boolean {
+    if (this.listedRejections < MAX_LISTED_REJECTIONS) {
+      this.listedRejections++;
+      return true;
+    }
+    this.counts.unlistedFailures++;
+    this.logOnce(out, "unlisted", `more than ${MAX_LISTED_REJECTIONS} calls failed before they were queued; counting the rest without listing them`);
+    return false;
   }
 
   /** Count a completed agent call by whether a resume from this run can replay it. */

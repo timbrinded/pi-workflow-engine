@@ -93,6 +93,7 @@ test("engine-reported failures are null slots but not script errors; a thrown pr
     stoppedAtBudget: 0,
     classifierFailures: 0,
     subWorkflowFailures: 0,
+    unlistedFailures: 0,
     journaledCalls: 0,
     unjournaledCalls: 0,
     unverifiedCalls: 0,
@@ -358,6 +359,14 @@ test("a fan-out rejected for its arguments that fails the run is counted as one 
   await assert.rejects(runWorkflowWithContext(rc, progress, mod, "", contextOpts()), /takes an array of functions; received an object/);
 
   assert.equal(rc.diagnostics.snapshot().counts.scriptErrors, 1);
+});
+
+test("a drop-in workflow whose default export is not async runs like an async one", async () => {
+  const progress = tracker();
+  const rc = createRunContext({ createSession: TEXT_SESSION, progress });
+  // A drop-in module loads without a type check.
+  const run = (() => ({ labelled: 3 })) as unknown as WorkflowModule["default"];
+  assert.deepEqual(await runWorkflowWithContext(rc, progress, workflowModule("plain", run), "", contextOpts()), { labelled: 3 });
 });
 
 test("an agent cut off by its run stopping gets the stopped code; a provider usage limit keeps its own", async () => {

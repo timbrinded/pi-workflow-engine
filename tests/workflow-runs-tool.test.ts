@@ -195,6 +195,7 @@ function diagnostics(): RunDiagnosticsSnapshot {
       stoppedAtBudget: 0,
       classifierFailures: 0,
       subWorkflowFailures: 0,
+      unlistedFailures: 0,
       journaledCalls: 0,
       unjournaledCalls: 1,
       unverifiedCalls: 0,
