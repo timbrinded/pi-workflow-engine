@@ -18,17 +18,17 @@ export class WorkflowAgentLimitError extends Error {
 }
 
 /**
- * The run was stopped because its script kept calling `agent()` after every call was being refused: a loop whose
- * exit depends on agent results spins once the agent limit, budget or a usage window refuses them all, or once a
- * script error (a bad schema) rejects them.
+ * The run was stopped because its script kept making calls that started no agent: a loop whose exit depends on agent
+ * results spins once the agent limit, budget or a usage window refuses them all, once a script error (a bad schema)
+ * rejects them, or once its fan-outs have nothing left to run.
  */
 export class WorkflowRunawayLoopError extends Error {
   override readonly name = "WorkflowRunawayLoopError";
   readonly code = "WORKFLOW_RUNAWAY_LOOP";
 
-  constructor(readonly refusals: number) {
+  constructor(readonly calls: number) {
     super(
-      `Stopped the workflow: ${refusals} agent() calls or fan-outs in a row ended before any agent started (refused by the agent limit, budget or a usage window, or rejected as script errors) with none admitted, so the script is looping on them. Give every loop a round cap that does not depend on agent results, and stop it when api.agents.remaining() or api.budget.remaining() runs out.`,
+      `Stopped the workflow: ${calls} calls in a row started no agent (refused by the agent limit, budget or a usage window, rejected as script errors, or fan-outs with nothing to run), so the script is looping on them. Give every loop a round cap that does not depend on agent results, and stop it when api.agents.remaining() or api.budget.remaining() runs out.`,
     );
   }
 }

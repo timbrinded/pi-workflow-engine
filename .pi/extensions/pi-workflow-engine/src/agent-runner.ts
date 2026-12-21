@@ -32,13 +32,6 @@ import { resolveAgentModelProfile } from "./model-profiles.ts";
 import type { AgentWaitReason } from "./progress-types.ts";
 import { workflowErrorCode, type AgentErrorCode } from "./error-codes.ts";
 
-/**
- * Pre-queue refusals in a row, with no admitted or replayable call between, after which a run is stopped as a loop
- * spinning on refusals. Far above any fan-out a script sizes from `api.agents.remaining()`, and reached within a
- * second by a loop that retries refused calls.
- */
-export const RUNAWAY_REFUSAL_LIMIT = 10_000;
-
 export type {
   AgentExecutionOptions,
   AgentProgress,
@@ -62,23 +55,17 @@ export async function runAgent(
   const label = opts.label ?? "agent";
   const phase = opts.phase ?? "Workflow";
   const scriptError = agentCallScriptError(prompt, opts);
-  if (scriptError !== undefined) return await endBeforeQueue(rc, failBeforeQueue(rc, opts, label, scriptError, "script"));
+  if (scriptError !== undefined) throw failBeforeQueue(rc, opts, label, scriptError, "script");
 
   return await rc.perf.time("agent.total_ms", async () => {
     throwIfAborted(rc.signal);
-    let routing: ReturnType<typeof resolveAgentRouting>;
-    try {
-      routing = resolveAgentRouting(rc, opts, label);
-    } catch (error) {
-      return await endBeforeQueue(rc, error);
-    }
+    const routing = resolveAgentRouting(rc, opts, label);
     const effectiveOpts = routing.thinkingLevel === opts.thinkingLevel
       ? opts
       : { ...opts, thinkingLevel: routing.thinkingLevel };
-    const replay = createAgentReplayPlan(prompt, effectiveOpts);
+    const replay = planAgentReplay(rc, prompt, effectiveOpts, label);
     const replayable = mayReplay(replay, rc);
-    if (!replayable) await refuseBeforeQueue(rc, opts.reserve === true);
-    rc.diagnostics.noteAdmissibleCall();
+    if (!replayable) refuseBeforeQueue(rc, opts.reserve === true);
 
     const rowId = rc.progress.agentQueued(opts.phase, label);
     const timeoutMs = agentTimeoutMs(rc.agentTimeoutMs, opts.timeoutMs);
@@ -104,6 +91,7 @@ export async function runAgent(
       // A cooldown in force when the call is about to run live sends it back to wait, holding no slot.
       if (providerCoolingDown(rc, provider)) throw new ProviderCooldownBounce();
       liveScope.admit();
+      rc.diagnostics.runaway.noteAdmission();
       pendingPatch = undefined;
     };
     // Once its row runs, a wait outside the slots shows on it, so a queued agent does not read as idle.
@@ -257,56 +245,27 @@ type AgentStep =
  * just to refuse it. Their refusal gets no row: a spent budget, agent limit or usage window refuses every later
  * call, so the run counts refusals and logs the first instead of filling the tree with them.
  */
-async function refuseBeforeQueue(rc: RunContext, reserve: boolean): Promise<void> {
+function refuseBeforeQueue(rc: RunContext, reserve: boolean): void {
   try {
     assertAdmissible(rc, reserve);
   } catch (error) {
     rc.diagnostics.recordRefusal(error, rc.progress);
     rc.diagnostics.markReported(error);
-    await endBeforeQueue(rc, error);
+    throw error;
   }
 }
 
-/**
- * End a call that failed before it queued (refused, or a script error such as a bad schema) with `error`. Such a call
- * awaits nothing, so a script retrying it in a loop would never yield and a stop could never land: let timers, I/O
- * and the stop run before the script sees the failure, and stop the run once the calls ending this way are a loop.
- */
-async function endBeforeQueue(rc: RunContext, error: unknown): Promise<never> {
-  const runaway = noteCallEndedBeforeQueue(rc);
-  if (runaway !== undefined) throw runaway;
-  await yieldToEventLoop();
-  throw error;
-}
-
-/**
- * Count one call, or one fan-out, that ended before any of its agents queued, and stop the run as a runaway loop once
- * {@link RUNAWAY_REFUSAL_LIMIT} came in a row; returns the error the run stopped with. A fan-out counts once, so one
- * over more items than the run admits is not a loop (`RunDiagnostics.noteRefusal`).
- */
-export function noteCallEndedBeforeQueue(rc: RunContext): WorkflowRunawayLoopError | undefined {
-  const streak = rc.diagnostics.noteRefusal();
-  if (streak === undefined || streak < RUNAWAY_REFUSAL_LIMIT || !rc.stopRun) return undefined;
-  const runaway = new WorkflowRunawayLoopError(streak);
-  rc.diagnostics.markReported(runaway);
-  rc.diagnostics.warn("runaway_loop");
-  rc.progress.log(runaway.message);
-  rc.stopRun(runaway);
-  return runaway;
-}
-
-/** A script bug in the call itself: a prompt that is not a string, or a schema no agent can answer. */
+/** A script bug in the call itself: a prompt that is not a string, a schema no agent can answer, or a list option that is not one. */
 function agentCallScriptError(prompt: unknown, opts: AgentExecutionOptions): Error | undefined {
   if (typeof prompt !== "string") return new Error(`agent() prompt must be a string; received ${describeAgentPrompt(prompt)}`);
-  // As everywhere downstream, a falsy schema means none: `schema: wantJson ? Findings : null` asks for text.
-  const schema: unknown = opts.schema;
-  if (schema === undefined || schema === null || schema === false) return undefined;
-  const problem = agentSchemaProblem(schema);
-  return problem === undefined ? undefined : new TypeError(problem);
-}
-
-function yieldToEventLoop(): Promise<void> {
-  return new Promise((resolve) => setImmediate(resolve));
+  const schemaProblem = opts.schema === undefined ? undefined : agentSchemaProblem(opts.schema);
+  if (schemaProblem !== undefined) return new TypeError(schemaProblem);
+  for (const option of ["tools", "toolHints", "skills"] as const) {
+    const names: unknown = opts[option];
+    if (names === undefined || (Array.isArray(names) && names.every((name) => typeof name === "string"))) continue;
+    return new TypeError(`agent() ${option} must be an array of names; received ${Array.isArray(names) ? "an array with other values" : typeof names}`);
+  }
+  return undefined;
 }
 
 /**
@@ -389,6 +348,15 @@ function resolveAgentRouting(
     );
   } catch (error) {
     throw failBeforeQueue(rc, opts, label, error);
+  }
+}
+
+/** The call's replay plan. Options it cannot read (a schema with no JSON form) are the script's bug. */
+function planAgentReplay(rc: RunContext, prompt: string, opts: AgentExecutionOptions, label: string): AgentReplayPlan {
+  try {
+    return createAgentReplayPlan(prompt, opts);
+  } catch (error) {
+    throw failBeforeQueue(rc, opts, label, error, "script");
   }
 }
 

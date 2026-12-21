@@ -53,11 +53,7 @@ export function agentSchemaProblem(schema: unknown): string | undefined {
       return `agent() schema root must be Type.Object({ ... }), not ${nonObject}; wrap it, e.g. Type.Object({ items: Type.Array(...) })`;
     }
     const type: unknown = Reflect.get(schema, "type");
-    if (type === undefined) {
-      return looksLikePropertyMap(schema)
-        ? "agent() schema looks like a bare property map; wrap it in Type.Object({ ... })"
-        : undefined;
-    }
+    if (looksLikePropertyMap(schema)) return "agent() schema looks like a bare property map; wrap it in Type.Object({ ... })";
     if (type !== "object" || declaresKeysOutsideProperties(schema)) return undefined;
     const required: unknown = Reflect.get(schema, "required");
     if (!Array.isArray(required)) return undefined;
@@ -99,17 +95,23 @@ function declaresKeysOutsideProperties(schema: object): boolean {
   return additional !== undefined && additional !== false;
 }
 
-function isObjectValue(value: unknown): boolean {
+function isObjectValue(value: unknown): value is object {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+/**
+ * Whether every value is itself a schema, as in `{ file: Type.String(), type: Type.String() }`. A field may be named
+ * like a schema keyword, but the keywords that make a root one hold a string or a list there. `not` and `const` can
+ * hold a schema-shaped value of their own, so a root with only those is left alone.
+ */
 function looksLikePropertyMap(schema: object): boolean {
-  if (SCHEMA_COMPOSITION_KEYWORDS.some((keyword) => Reflect.has(schema, keyword))) return false;
-  const values = Object.values(schema);
-  return values.length > 0 && values.every((value) =>
-    typeof value === "object" && value !== null && !Array.isArray(value) &&
-    (typeof Reflect.get(value, "type") === "string" || SCHEMA_COMPOSITION_KEYWORDS.some((keyword) => Reflect.has(value, keyword))),
-  );
+  const entries = Object.entries(schema);
+  return entries.some(([key]) => key !== "not" && key !== "const") && entries.every(([, value]) => looksLikeSchema(value));
+}
+
+function looksLikeSchema(value: unknown): boolean {
+  return isObjectValue(value) &&
+    (typeof Reflect.get(value, "type") === "string" || SCHEMA_COMPOSITION_KEYWORDS.some((keyword) => Reflect.has(value, keyword)));
 }
 
 function describeSchemaValue(value: unknown): string {

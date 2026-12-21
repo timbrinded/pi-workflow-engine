@@ -10,9 +10,9 @@ import { runWorkflowWithContext, type WorkflowContextOptions } from "../.pi/exte
 import type { CreateAgentSession } from "../.pi/extensions/pi-workflow-engine/src/agent-runner.ts";
 import { ProgressTracker } from "../.pi/extensions/pi-workflow-engine/src/progress.ts";
 import { WorkflowProviderUsageLimitError } from "../.pi/extensions/pi-workflow-engine/src/provider-usage-limit.ts";
-import { RunDiagnostics, type ScriptErrorOutput } from "../.pi/extensions/pi-workflow-engine/src/run-diagnostics.ts";
+import { describeScriptErrorSite, RunDiagnostics, type ScriptErrorOutput } from "../.pi/extensions/pi-workflow-engine/src/run-diagnostics.ts";
 import type { LoadedWorkflow, WorkflowModule, WorkflowRef } from "../.pi/extensions/pi-workflow-engine/src/types.ts";
-import { createRunContext, createTextSession, runAgent } from "./agent-runner-fixtures.ts";
+import { assistantTextMessage, createAgentRunnerSession, createRunContext, createTextSession, runAgent } from "./agent-runner-fixtures.ts";
 
 function diagnosticsFor(semaphore = new Semaphore(2)): RunDiagnostics {
   return new RunDiagnostics({ semaphore });
@@ -299,13 +299,65 @@ test("an unanswerable schema fails its own row with code script before any sessi
   assert.deepEqual(rows.map((row) => [row.label, row.status, row.errorCode]), [["list", "failed", "script"]]);
 });
 
-test("a null or false schema asks for text, as it did before schemas were checked", async () => {
-  for (const schema of [null, false]) {
-    const rc = createRunContext({ createSession: TEXT_SESSION, progress: tracker() });
+test("an option a script sets to null, or a false schema, is unset: the agent keeps its defaults and answers in text", async () => {
+  for (const unset of [{ schema: null }, { schema: false }, { schema: null, tools: null, skills: null, model: null, maxTurns: null, label: null }]) {
+    const seen: string[] = [];
+    const session = createAgentRunnerSession({
+      getLastAssistantText: () => "done",
+      messages: [assistantTextMessage("done")],
+      async prompt(text) { seen.push(text); },
+    });
+    const progress = tracker();
+    const rc = createRunContext({ createSession: async () => ({ session }), progress });
     // An untyped script's `schema: wantJson ? Findings : null` reaches the engine as null.
-    const options = JSON.parse(JSON.stringify({ label: "list", schema }));
-    assert.equal(await runAgent(rc, "list the files", options), "done");
+    const options = JSON.parse(JSON.stringify(unset));
+    const mod = workflowModule("unset", async (api) => await api.agent("list the files", options));
+
+    assert.equal(await runWorkflowWithContext(rc, progress, mod, "", contextOpts()), "done");
+    assert.deepEqual(seen, ["list the files"], "no final_answer instruction");
   }
+});
+
+test("a list option that is not a list of names fails its call as a script error before the agent starts", async () => {
+  for (const [options, message] of [
+    [{ tools: "read" }, "agent() tools must be an array of names; received string"],
+    [{ skills: "review" }, "agent() skills must be an array of names; received string"],
+    [{ toolHints: [1] }, "agent() toolHints must be an array of names; received an array with other values"],
+  ] as const) {
+    const progress = tracker();
+    const rc = createRunContext({ createSession: async () => assert.fail("no agent should start"), progress });
+    await assert.rejects(runAgent(rc, "list the files", { label: "list", ...JSON.parse(JSON.stringify(options)) }), { name: "TypeError", message });
+    assert.deepEqual(progress.snapshot().phases.flatMap((phase) => phase.agents).map((row) => [row.label, row.errorCode]), [["list", "script"]]);
+  }
+});
+
+test("a fan-out rejected for its arguments is a script error even when the script never awaits it", async () => {
+  const progress = tracker();
+  const rc = createRunContext({ createSession: TEXT_SESSION, progress });
+  const mod = workflowModule("misuse", async (api) => {
+    const stage = JSON.parse("null");
+    void api.pipeline(["a"], stage);
+    void api.pipeline(["b"], stage);
+    return await api.agent("summarise", { label: "summary" });
+  });
+
+  assert.equal(await runWorkflowWithContext(rc, progress, mod, "", contextOpts()), "done");
+
+  const { counts, scriptErrors } = rc.diagnostics.snapshot();
+  assert.equal(counts.scriptErrors, 2);
+  assert.deepEqual(scriptErrors.map((site) => describeScriptErrorSite(site)), ["pipeline calls (×2)"]);
+  const logged = progress.snapshot().logs.filter((line) => line.startsWith("pipeline call rejected: TypeError: api.pipeline() stage 1 is null"));
+  assert.equal(logged.length, 1);
+});
+
+test("a fan-out rejected for its arguments that fails the run is counted as one script error", async () => {
+  const progress = tracker();
+  const rc = createRunContext({ createSession: TEXT_SESSION, progress });
+  const mod = workflowModule("misuse", async (api) => await api.parallel(JSON.parse("{}")));
+
+  await assert.rejects(runWorkflowWithContext(rc, progress, mod, "", contextOpts()), /takes an array of functions; received an object/);
+
+  assert.equal(rc.diagnostics.snapshot().counts.scriptErrors, 1);
 });
 
 test("an agent cut off by its run stopping gets the stopped code; a provider usage limit keeps its own", async () => {

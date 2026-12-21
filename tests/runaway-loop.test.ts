@@ -4,9 +4,10 @@ import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { WorkflowAgentLimiter, WorkflowRunawayLoopError } from "../.pi/extensions/pi-workflow-engine/src/agent-limits.ts";
 import { WorkflowAbortError } from "../.pi/extensions/pi-workflow-engine/src/cancellation.ts";
-import { RUNAWAY_REFUSAL_LIMIT, type CreateAgentSession } from "../.pi/extensions/pi-workflow-engine/src/agent-runner.ts";
+import type { CreateAgentSession } from "../.pi/extensions/pi-workflow-engine/src/agent-runner.ts";
 import { runWorkflowWithContext, type WorkflowContextOptions } from "../.pi/extensions/pi-workflow-engine/src/engine.ts";
 import { ProgressTracker } from "../.pi/extensions/pi-workflow-engine/src/progress.ts";
+import { RUNAWAY_LOOP_LIMIT } from "../.pi/extensions/pi-workflow-engine/src/runaway-watch.ts";
 import type { LoadedWorkflow, WorkflowApi, WorkflowRef } from "../.pi/extensions/pi-workflow-engine/src/types.ts";
 import { createAgentRunnerSession, createRunContext, createTextSession } from "./agent-runner-fixtures.ts";
 
@@ -69,10 +70,10 @@ test("a loop that swallows refusals is stopped as a runaway loop instead of spin
 
   assert.ok(error instanceof WorkflowRunawayLoopError, String(error));
   assert.equal(error.code, "WORKFLOW_RUNAWAY_LOOP");
-  assert.equal(error.refusals, RUNAWAY_REFUSAL_LIMIT);
-  // One admitted call, then the refusals; the stop closes the script's scope, so it parks on the last refusal.
-  assert.equal(calls, RUNAWAY_REFUSAL_LIMIT + 1);
-  assert.ok(progress.snapshot().logs.some((line) => line.startsWith("Stopped the workflow: 10000 agent() calls or fan-outs in a row ended before any agent started")));
+  assert.equal(error.calls, RUNAWAY_LOOP_LIMIT);
+  // One admitted call, then the refusals, then the call that finds the loop and parks the script.
+  assert.equal(calls, RUNAWAY_LOOP_LIMIT + 2);
+  assert.ok(progress.snapshot().logs.some((line) => line.startsWith("Stopped the workflow: 10000 calls in a row started no agent")));
 });
 
 test("a refusal loop over api.parallel ends when the runaway stop turns its fan-out fatal", async () => {
@@ -108,7 +109,7 @@ test("a refused call yields to the event loop, so a stop lands on a loop long be
   const error = await failure(runWorkflowWithContext(rc, progress, mod, "", opts()));
 
   assert.match(String(error), /stopped by the user/);
-  assert.ok(refusals > 0 && refusals < RUNAWAY_REFUSAL_LIMIT, `refusals: ${refusals}`);
+  assert.ok(refusals > 0 && refusals < RUNAWAY_LOOP_LIMIT, `refusals: ${refusals}`);
 });
 
 test("a sub-workflow that swallows refusals is stopped too, and its parked loop does not hold the run", async () => {
@@ -190,12 +191,12 @@ test("a retried call with a schema no agent can answer yields, so a stop lands o
   const error = await failure(runWorkflowWithContext(rc, progress, mod, "", opts()));
 
   assert.match(String(error), /stopped by the user/);
-  assert.ok(attempts > 0 && attempts < RUNAWAY_REFUSAL_LIMIT, `attempts: ${attempts}`);
+  assert.ok(attempts > 0 && attempts < RUNAWAY_LOOP_LIMIT, `attempts: ${attempts}`);
 });
 
 test("one fan-out over more items than the run admits completes with null slots instead of a runaway stop", async () => {
   const { rc, progress, opts } = stoppableRun(1);
-  const items = Array.from({ length: RUNAWAY_REFUSAL_LIMIT + 10 }, (_, index) => index);
+  const items = Array.from({ length: RUNAWAY_LOOP_LIMIT + 10 }, (_, index) => index);
   const mod = workflowModule("wide-fan-out", async (api) =>
     await api.pipeline(items, (item) => api.agent(`check ${item}`, { label: "check", tools: [] })),
   );

@@ -8,6 +8,7 @@ import { ProgressTracker } from "../.pi/extensions/pi-workflow-engine/src/progre
 import { formatRunHealth } from "../.pi/extensions/pi-workflow-engine/src/run-health.ts";
 import type { LoadedWorkflow, WorkflowModule, WorkflowRef } from "../.pi/extensions/pi-workflow-engine/src/types.ts";
 import { WorkflowCallScope } from "../.pi/extensions/pi-workflow-engine/src/workflow-call-scope.ts";
+import { RunawayWatch } from "../.pi/extensions/pi-workflow-engine/src/runaway-watch.ts";
 import { assistantTextMessage, createAgentRunnerSession, createRunContext } from "./agent-runner-fixtures.ts";
 
 const ORPHAN_LOG = "agent calls were still running when the workflow returned (missing await, e.g. forEach(async ...)?)";
@@ -157,15 +158,19 @@ test("calls a failing script leaves running are stopped too, without the orphan 
   assert.equal(rc.diagnostics.snapshot().warnings.orphaned_call, undefined);
 });
 
+function callScope(): WorkflowCallScope {
+  return new WorkflowCallScope({ signal: undefined, watch: new RunawayWatch(), onRunaway: () => {} });
+}
+
 test("a call the script never awaits cannot reject unhandled, while an awaited one still rejects", async () => {
-  const scope = new WorkflowCallScope(undefined);
+  const scope = callScope();
 
   const unhandled = await withUnhandledRejections(async () => {
-    void scope.track(async () => {
+    void scope.call(async () => {
       throw new Error("never awaited");
     });
     await assert.rejects(
-      scope.track(async () => {
+      scope.call(async () => {
         throw new Error("awaited");
       }),
       /awaited/,
@@ -177,10 +182,10 @@ test("a call the script never awaits cannot reject unhandled, while an awaited o
 });
 
 test("once its scope closes, a running call never settles for the script and a new call never starts", async () => {
-  const scope = new WorkflowCallScope(undefined);
+  const scope = callScope();
   let finish: (() => void) | undefined;
   // This call ignores the abort, so closing waits out its bounded drain.
-  const call = scope.track(() => new Promise<string>((resolve) => {
+  const call = scope.call(() => new Promise<string>((resolve) => {
     finish = () => resolve("late");
   }));
   let settled = false;
@@ -197,7 +202,7 @@ test("once its scope closes, a running call never settles for the script and a n
   assert.equal(settled, false);
 
   let lateCallStarted = false;
-  void scope.track(async () => {
+  void scope.call(async () => {
     lateCallStarted = true;
   });
   assert.equal(lateCallStarted, false);

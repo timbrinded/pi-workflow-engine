@@ -599,9 +599,13 @@ export function formatRecoveryHint(
     lines.push(`${before}: ${calls} still running when the script returned, so ${orphaned === 1 ? "it" : "they"} stopped without a result; await every call in the script (api.parallel or api.pipeline, not forEach(async ...)).`);
   }
   if (runaway) {
-    lines.push(`${before}: the script kept calling agent() after its calls were refused, so the engine stopped it as a runaway loop; give every loop a round cap that does not depend on agent results, and end it when api.agents.remaining() or api.budget.remaining() runs out.`);
+    // Refusals end with the limit that made them; a loop nothing refused retries a call that can never start an agent.
+    const refused = refusedLimit + refusedBudget + refusedAllotment + refusedUsageLimit > 0;
+    lines.push(`${before}: the script looped on calls that started no agent, so the engine stopped it as a runaway loop; give every loop a round cap that does not depend on agent results, and ${refused
+      ? "end it when api.agents.remaining() or api.budget.remaining() runs out"
+      : "fix the call it repeats (a failed agent's or script error's message says what is wrong) or end the loop when its work list is empty"}.`);
   }
-  if (refusedAllotment > 0) {
+  if (refusedAllotment > 0 && !runaway) {
     lines.push(`${before}: sub-workflow allotments refused ${plural(refusedAllotment, "call")}; raise the budget or maxAgents the script passes to api.workflow(ref, args, { budget, maxAgents }), since the run's own budget and maxAgents did not refuse them.`);
   }
   if (refusedBudget + stoppedAtBudget > 0 && !runaway) {

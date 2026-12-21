@@ -8,7 +8,7 @@ import { agentErrorCode, workflowErrorCode } from "./error-codes.ts";
 import { percentile } from "./perf.ts";
 import type { ProviderCooldown } from "./provider-cooldown.ts";
 import { WorkflowUsageLimitReachedError, type ProviderUsageLimitDetails } from "./provider-usage-limit.ts";
-import { RefusalStreak } from "./refusal-streak.ts";
+import { RunawayWatch } from "./runaway-watch.ts";
 import { RESUME_OUTCOME_KEYS, resumeOutcomeKey, type ResumeCallOutcome, type ResumeOutcomeKey } from "./resume-accounting.ts";
 import type { ResumeTrustOutcome } from "./resume-trust.ts";
 import { formatDuration } from "./ui/workflow-format.ts";
@@ -46,8 +46,8 @@ export const RUN_WARNING_KINDS = [
    */
   "orphaned_call",
   /**
-   * The script kept making `agent()` calls that ended before they queued (refused, or rejected as script errors), with
-   * none admitted, so the engine stopped the run as a runaway loop.
+   * The script kept making calls that started no agent (refused, rejected as script errors, or fan-outs with nothing
+   * to run), so the engine stopped the run as a runaway loop.
    */
   "runaway_loop",
   /** An agent waited for a process-wide agent slot, all of which agents of this or other runs held. */
@@ -182,7 +182,7 @@ export interface ScriptErrorOutput extends DiagnosticsLog {
  */
 export interface ScriptErrorSite {
   readonly kind: FanOutKind;
-  /** The first few 0-based slot (or pipeline item) indexes that threw it, as the script sees them. */
+  /** The first few 0-based slot (or pipeline item) indexes that threw it, as the script sees them; empty when the call itself was rejected for its arguments. */
   readonly indexes: readonly number[];
   /** How many slots threw it; more than `indexes` lists when it recurred. */
   readonly count: number;
@@ -386,8 +386,8 @@ export class RunDiagnostics {
   private untrustableReason: string | undefined;
   private readonly cooldowns = new Map<string, { throttles: number; waitMs: number }>();
   private usageLimit: RunUsageLimit | undefined;
-  /** `agent()` calls that ended before they queued since the last one that was admitted or could replay. */
-  private readonly refusals = new RefusalStreak();
+  /** The run's calls that started no agent, sub-workflows' included, so a script looping on them can be stopped. */
+  readonly runaway = new RunawayWatch();
   private salvagedPatchCount = 0;
   private readonly salvagedPatchFiles: string[] = [];
   private readonly loggedOnce = new Set<string>();
@@ -404,19 +404,6 @@ export class RunDiagnostics {
   /** Mark an error an engine boundary already attributed. A thrown primitive cannot be marked and stays unreported. */
   markReported(error: unknown): void {
     if (isObjectLike(error)) this.reported.add(error);
-  }
-
-  /**
-   * Count one call (or fan-out) that ended before it queued and return how many came in a row, with no admitted or
-   * replayable call between; undefined when the call's fan-out counts it as it settles ({@link RefusalStreak}).
-   */
-  noteRefusal(): number | undefined {
-    return this.refusals.note();
-  }
-
-  /** A call passed the pre-queue checks, so the script is not looping on refusals. */
-  noteAdmissibleCall(): void {
-    this.refusals.reset();
   }
 
   isReported(error: unknown): boolean {
@@ -587,17 +574,24 @@ export class RunDiagnostics {
   }
 
   /**
-   * Open the reporter for one fan-out call of a workflow scope. `endedBeforeQueue` says, once it settled, whether a
-   * call in it ended before it queued, which counts the fan-out once toward a runaway loop.
+   * A `parallel()` or `pipeline()` call rejected for its arguments: a script error counted and logged here, since a
+   * script that never awaited the call would otherwise finish as if that work had run.
    */
-  openFanOut(call: FanOutCall, out: ScriptErrorOutput): FanOutReporter & { endedBeforeQueue(): boolean } {
-    const streak = this.refusals.openFanOut();
+  recordFanOutMisuse(error: Error, kind: FanOutKind, out: ScriptErrorOutput): void {
+    this.counts.scriptErrors++;
+    this.markReported(error);
+    const location = locateSafely(out.locate, error);
+    const thrown = describeThrown(error, location, out.workflow);
+    this.logOnce(out, `misuse:${kind}:${thrown}`, `${kind} call rejected: ${thrown}`);
+    this.keepScriptErrorExample({ error, location, thrown, indexes: [] }, kind, out);
+  }
+
+  /** Open the reporter for one fan-out call of a workflow scope. */
+  openFanOut(call: FanOutCall, out: ScriptErrorOutput): FanOutReporter {
     // Slots that threw the same error at the same stage share one log line, written when the fan-out settles.
     const scriptErrors = new Map<string, ScriptErrorGroup>();
     let undefinedSlots = 0;
     return {
-      runSlot: streak.runSlot,
-      endedBeforeQueue: streak.refused,
       onRecoverableFailure: (error, slot) => {
         if (!call.settled) this.counts.nullSlots++;
         if (this.isReported(error)) return;
@@ -755,7 +749,7 @@ export class RunDiagnostics {
       && example.name === name && example.message === message && example.line === line
     );
     if (earlier) {
-      earlier.count += group.indexes.length;
+      earlier.count += Math.max(1, group.indexes.length);
       earlier.indexes.push(...group.indexes.slice(0, MAX_SITE_INDEXES - earlier.indexes.length));
       return;
     }
@@ -764,7 +758,8 @@ export class RunDiagnostics {
     this.scriptErrorExamples.push({
       kind,
       indexes: group.indexes.slice(0, MAX_SITE_INDEXES),
-      count: group.indexes.length,
+      // A call rejected for its arguments ran no slot, and counts as one error.
+      count: Math.max(1, group.indexes.length),
       ...(group.stage === undefined ? {} : { stage: group.stage }),
       ...(out.workflow === undefined ? {} : { workflow: out.workflow }),
       ...(line === undefined ? {} : { line }),
@@ -816,6 +811,8 @@ export function describeScriptErrorSite(site: Omit<ScriptErrorSite, "line">): st
 
 function describeSlots(site: Omit<ScriptErrorSite, "line" | "workflow">): string {
   const many = site.count > 1;
+  // Rejected for its arguments, so no slot threw.
+  if (site.indexes.length === 0) return `${site.kind} ${many ? `calls (×${site.count})` : "call"}`;
   const unit = site.kind === "parallel" ? "slot" : "item";
   const label = many ? `${unit} indexes` : `${unit} index`;
   const shown = site.indexes.slice(0, MAX_SITE_INDEXES);

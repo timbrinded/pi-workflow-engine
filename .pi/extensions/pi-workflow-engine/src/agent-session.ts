@@ -210,7 +210,7 @@ export async function promptAgentSession(input: {
       if (opts.schema) narrowToFinalAnswer();
       // Sent as an extension's input, so this extension's own input hook ignores it in the subagent session. A
       // request pi did not queue never reaches the model, so the agent's next tool turn stops it instead.
-      void session.steer(wrapUpMessage(verdict.reason, opts.schema !== undefined), undefined, { source: "extension" }).then(
+      void session.steer(wrapUpMessage(verdict.reason, Boolean(opts.schema)), undefined, { source: "extension" }).then(
         (disposition) => {
           if (disposition !== "queued") outputLimit.messageDelivered();
         },
@@ -231,7 +231,7 @@ export async function promptAgentSession(input: {
     rc.progress.log(`${label}: asked to wrap up (${reason})`);
     rc.diagnostics.warn("agent_wrap_up");
     if (opts.schema) narrowToFinalAnswer();
-    void session.steer(wrapUpMessage(reason, opts.schema !== undefined), undefined, { source: "extension" }).catch(() => undefined);
+    void session.steer(wrapUpMessage(reason, Boolean(opts.schema)), undefined, { source: "extension" }).catch(() => undefined);
   };
   // pi reads a steer when a turn's tool calls have run, and again only once the next turn is prepared; one that
   // misses both reaches the agent after its next turn, and when that turn was its answer, pi runs one more to read

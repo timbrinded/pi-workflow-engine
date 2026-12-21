@@ -51,3 +51,11 @@ test("agentSchemaProblem lets a required key declared outside properties through
     /requires "name" but declares no such property/,
   );
 });
+
+test("agentSchemaProblem names a bare property map whose fields are named like schema keywords", () => {
+  for (const field of ["type", "enum", "const", "$ref", "anyOf", "title", "required"]) {
+    assert.match(agentSchemaProblem({ [field]: Type.String(), summary: Type.String() }) ?? "", /bare property map/, field);
+  }
+  assert.match(agentSchemaProblem({ type: Type.Union([Type.Literal("bug"), Type.Literal("nit")]) }) ?? "", /bare property map/);
+  assert.equal(agentSchemaProblem({ not: { type: "string" } }), undefined);
+});

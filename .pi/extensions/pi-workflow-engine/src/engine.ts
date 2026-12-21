@@ -1,13 +1,13 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { Static, TSchema } from "typebox";
-import { bindParallel, bindPipeline, Semaphore, type FanOutReporterFactory } from "./concurrency.ts";
+import { bindParallel, bindPipeline, Semaphore, type PipelineOptions } from "./concurrency.ts";
 import { WorkflowAgentLimiter, WorkflowRunawayLoopError } from "./agent-limits.ts";
 import { agentAuthoringWarnings } from "./authoring-warnings.ts";
 import { defaultAgentRetryScheduler, type AgentRetryScheduler } from "./agent-retry.ts";
 import { resolveWorkflowModelProfiles, type ResolvedWorkflowModelProfiles } from "./model-profiles.ts";
 import { abortReason, isFatalWorkflowError, isWorkflowPauseError, linkAbortSignal, throwIfAborted, untilAborted } from "./cancellation.ts";
 import { createBudget, createChildBudget } from "./budget.ts";
-import { noteCallEndedBeforeQueue, runAgent, type AgentExecutionOptions, type CreateAgentSession, type RunContext } from "./agent-runner.ts";
+import { runAgent, type AgentExecutionOptions, type CreateAgentSession, type RunContext } from "./agent-runner.ts";
 import { runClassifier } from "./classify.ts";
 import { ProgressTracker } from "./progress.ts";
 import { RUN_ID_LOG_PREFIX, RunDiagnostics, scriptName } from "./run-diagnostics.ts";
@@ -15,7 +15,7 @@ import { workflowErrorLocation } from "./script-error-location.ts";
 import { createPerfRecorder, formatPerfSummary, type PerfSink } from "./perf.ts";
 import { createChildUsageSink, createWorkflowUsageRecorder, type WorkflowUsageSink } from "./usage.ts";
 import { globalConcurrencyCap, processAgentSlots } from "./global-concurrency.ts";
-import { WorkflowCallScope } from "./workflow-call-scope.ts";
+import { WorkflowCallScope, type SubWorkflowCall } from "./workflow-call-scope.ts";
 import {
   resolveWorkflowRunOptions,
   type ResolvedWorkflowRunOptions,
@@ -87,6 +87,8 @@ export interface WorkflowContextOptions {
   progressNamespace?: string;
   /** Completed runs' results the top-level script reads as `api.fromRuns`; a sub-workflow gets none. */
   fromRuns?: readonly WorkflowRunInput[];
+  /** The `api.workflow()` call a sub-workflow runs for, which its own call scope attaches to. */
+  subWorkflow?: SubWorkflowCall;
 }
 
 type Outcome<T> =
@@ -523,6 +525,10 @@ function createWorkflowAgent(
   function agent<S extends TSchema>(prompt: string, opts: AgentOptions<S> & { schema: S }): Promise<Static<S>>;
   function agent(prompt: string, opts?: AgentOptions): Promise<string>;
   function agent(prompt: string, agentOpts?: AgentOptions): Promise<unknown> {
+    // All of it runs inside the scope's call, so an option it cannot read rejects the call like any other failure.
+    return calls.call(() => startAgent(prompt, withoutUnsetOptions(agentOpts)));
+  }
+  function startAgent(prompt: string, agentOpts: AgentOptions | undefined): Promise<unknown> {
     const routedOptions = withPhaseProfile(mod.meta, agentOpts);
     for (const warning of agentAuthoringWarnings(mod.meta, agentOpts, routedOptions)) {
       rc.diagnostics.recordAuthoringWarning(warning.kind, warning.example, scope);
@@ -532,9 +538,19 @@ function createWorkflowAgent(
       scopedOptions.isolation === "worktree" && mod.isolatedWorktreeBaseline !== undefined
         ? { ...scopedOptions, worktreeBaseline: mod.isolatedWorktreeBaseline }
         : scopedOptions;
-    return calls.track(() => runAgent(rc, prompt, executionOptions, resumeContext));
+    return runAgent(rc, prompt, executionOptions, resumeContext);
   }
   return agent;
+}
+
+/**
+ * A script writes `schema: wantJson ? Findings : null` or `tools: readOnly ? ["read"] : null` for "leave it unset", so
+ * a `null` option, or a `false` schema, is dropped here and nothing downstream has to tell the two apart.
+ */
+function withoutUnsetOptions(opts: AgentOptions | undefined): AgentOptions | undefined {
+  if (typeof opts !== "object" || opts === null) return undefined;
+  const set = Object.entries(opts).filter(([key, value]) => value !== null && !(key === "schema" && value === false));
+  return set.length === Object.keys(opts).length ? opts : Object.fromEntries(set);
 }
 
 /**
@@ -577,11 +593,22 @@ export async function runWorkflowWithContext(
   throwIfAborted(rc.signal);
   // The script's agent(), classify() and workflow() calls run under this scope's signal, so the ones it leaves
   // running when it returns stop without stopping the run (or, for a sub-workflow, its parent).
-  const calls = new WorkflowCallScope(rc.signal, rc.runSignal);
+  const calls = new WorkflowCallScope({
+    signal: rc.signal,
+    runSignal: rc.runSignal,
+    subWorkflow: opts.subWorkflow,
+    watch: rc.diagnostics.runaway,
+    onRunaway: (count) => stopRunawayLoop(rc, count),
+  });
   const scopeRc: WorkflowRunContext = { ...rc, signal: calls.signal };
   const agent = createWorkflowAgent(scopeRc, scope, mod, resumeContext, calls);
 
-  const runChild = async (ref: WorkflowRef, childArgs: unknown, options: SubWorkflowOptions | undefined): Promise<unknown> => {
+  const runChild = async (
+    call: SubWorkflowCall,
+    ref: WorkflowRef,
+    childArgs: unknown,
+    options: SubWorkflowOptions | undefined,
+  ): Promise<unknown> => {
     if (depth >= 1) throw new Error("workflow() can only nest one level deep");
     const resolveWorkflow = opts.resolveWorkflow;
     if (!resolveWorkflow) throw new Error("sub-workflows are not enabled in this context");
@@ -603,6 +630,7 @@ export async function runWorkflowWithContext(
           depth: depth + 1,
           progressPrefix: `${childMod.meta.name} ▸ `,
           progressNamespace: childMod.meta.name,
+          subWorkflow: call,
         });
       } finally {
         unlink();
@@ -622,33 +650,25 @@ export async function runWorkflowWithContext(
       throw failure;
     }
   };
-  const workflow: WorkflowApi["workflow"] = (ref, childArgs, options) => calls.track(() => runChild(ref, childArgs, options));
+  const workflow: WorkflowApi["workflow"] = (ref, childArgs, options) =>
+    calls.subWorkflow((call) => runChild(call, ref, childArgs, options));
 
-  const reportFanOut: FanOutReporterFactory = (call) => {
-    const reporter = rc.diagnostics.openFanOut(call, { log: scope.log, locate: mod.locateScriptError, quote: mod.quoteScriptLine, workflow: scriptOwner });
-    return {
-      ...reporter,
-      settled: () => {
-        reporter.settled();
-        // A fan-out whose calls ended before they queued counts once toward a runaway loop, however many items it had.
-        if (reporter.endedBeforeQueue()) noteCallEndedBeforeQueue(rc);
-      },
-    };
+  const scriptErrors = { log: scope.log, locate: mod.locateScriptError, quote: mod.quoteScriptLine, workflow: scriptOwner };
+  const fanOut: PipelineOptions = {
+    signal: rc.signal,
+    abortController: opts.abortController,
+    limit: opts.submissionLimit,
+    startFanOut: (start) => calls.fanOut(start),
+    reportFanOut: (call) => rc.diagnostics.openFanOut(call, scriptErrors),
+    reportMisuse: (error, kind) => rc.diagnostics.recordFanOutMisuse(error, kind, scriptErrors),
   };
-  const parked = (): boolean => calls.parked;
   const api: WorkflowApi = {
     agent,
     classify: (context, classifyOpts) =>
-      calls.track(() => runClassifier(scopeRc, context, { ...classifyOpts, phase: scope.agentOptions({ phase: classifyOpts?.phase }).phase })),
+      calls.call(() => runClassifier(scopeRc, context, { ...classifyOpts, phase: scope.agentOptions({ phase: classifyOpts?.phase }).phase })),
     workflow,
-    parallel: bindParallel({
-      signal: rc.signal,
-      abortController: opts.abortController,
-      limit: opts.submissionLimit,
-      reportFanOut,
-      parked,
-    }),
-    pipeline: bindPipeline({ signal: rc.signal, abortController: opts.abortController, limit: opts.submissionLimit, reportFanOut, parked }),
+    parallel: bindParallel(fanOut),
+    pipeline: bindPipeline(fanOut),
     phase: scope.phase,
     log: scope.log,
     progress: scope.event,
@@ -683,6 +703,24 @@ export async function runWorkflowWithContext(
   // The result is captured, so stopping the calls the script left running cannot change it.
   rc.diagnostics.recordOrphanedCalls(await calls.close(), scope);
   return result;
+}
+
+/**
+ * Stop the whole run because its script loops on calls that start no agent. When the script making them is a
+ * sub-workflow that swallowed its own pause (a usage window), the run pauses as it would have, so it can resume.
+ */
+function stopRunawayLoop(rc: WorkflowRunContext, calls: number): void {
+  if (!rc.stopRun) return;
+  const swallowed: unknown = rc.signal?.aborted ? abortReason(rc.signal) : undefined;
+  if (isWorkflowPauseError(swallowed)) {
+    rc.stopRun(swallowed);
+    return;
+  }
+  const runaway = new WorkflowRunawayLoopError(calls);
+  rc.diagnostics.markReported(runaway);
+  rc.diagnostics.warn("runaway_loop");
+  rc.progress.log(runaway.message);
+  rc.stopRun(runaway);
 }
 
 /**
