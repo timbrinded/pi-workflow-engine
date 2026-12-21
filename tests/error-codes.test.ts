@@ -3,7 +3,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "bun:test";
-import { WorkflowAgentLimitError, WorkflowAgentTimeoutError } from "../.pi/extensions/pi-workflow-engine/src/agent-limits.ts";
+import { WorkflowAgentLimitError, WorkflowAgentTimeoutError, WorkflowRunawayLoopError } from "../.pi/extensions/pi-workflow-engine/src/agent-limits.ts";
 import { WorkflowProviderError } from "../.pi/extensions/pi-workflow-engine/src/agent-retry.ts";
 import { WorkflowBudgetExceededError } from "../.pi/extensions/pi-workflow-engine/src/budget.ts";
 import { WorkflowAgentSkippedError } from "../.pi/extensions/pi-workflow-engine/src/cancellation.ts";
@@ -34,6 +34,7 @@ test("every engine error class carries a code from the fixed vocabulary", () => 
     new WorkflowProviderUsageLimitError({ stopReason: "error", providerMessage: "limit" }),
     new WorkflowHostToolUnavailableError(["mcp__server__tool"], true),
     new WorkflowToolHintUnavailableError(["search"]),
+    new WorkflowRunawayLoopError(10_000),
   ];
 
   assert.deepEqual(errors.map(workflowErrorCode).sort(), [...WORKFLOW_ERROR_CODES].sort());

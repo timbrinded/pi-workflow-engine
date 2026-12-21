@@ -108,6 +108,8 @@ interface RunContextBase {
   worktrees: WorktreeRegistry;
   /** Failure attribution, counters and timing for the whole run, sub-workflows included. */
   diagnostics: RunDiagnostics;
+  /** Abort the whole run with `reason`, sub-workflows included; set by the engine for a top-level run. */
+  stopRun?: (reason: Error) => void;
   /** Host MCP tools subagents may call; set only for a synchronous `workflow` tool run. */
   hostTools?: HostToolBridge;
   /** Classifier routes resolved this run, so repeated `api.classify()` calls skip the credential lookup. */

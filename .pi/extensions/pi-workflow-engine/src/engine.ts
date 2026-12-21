@@ -5,7 +5,7 @@ import { WorkflowAgentLimiter } from "./agent-limits.ts";
 import { agentAuthoringWarnings } from "./authoring-warnings.ts";
 import { defaultAgentRetryScheduler, type AgentRetryScheduler } from "./agent-retry.ts";
 import { resolveWorkflowModelProfiles, type ResolvedWorkflowModelProfiles } from "./model-profiles.ts";
-import { abortReason, isFatalWorkflowError, isWorkflowPauseError, linkAbortSignal, throwIfAborted } from "./cancellation.ts";
+import { abortReason, isFatalWorkflowError, isWorkflowPauseError, linkAbortSignal, throwIfAborted, untilAborted } from "./cancellation.ts";
 import { createBudget, createChildBudget } from "./budget.ts";
 import { runAgent, type AgentExecutionOptions, type CreateAgentSession, type RunContext } from "./agent-runner.ts";
 import { runClassifier } from "./classify.ts";
@@ -249,6 +249,7 @@ export async function runResolvedWorkflow(
       journal,
       worktrees,
       diagnostics,
+      stopRun: (reason) => runAbortController.abort(reason),
       hostTools: resolvedOptions.hostTools,
       classifierRoutes: new Map(),
     };
@@ -651,7 +652,11 @@ export async function runWorkflowWithContext(
 
   let result: unknown;
   try {
-    result = await mod.default(api);
+    // A top-level script is raced against its run's stop, so one that swallows the stop (or a refusal loop the engine
+    // stopped) cannot keep the run alive. A sub-workflow's is awaited directly: a bridge between it and its parent's
+    // script would cut the async stack its errors are located by, and the parent's race already ends the run.
+    const script = mod.default(api);
+    result = await (depth === 0 ? untilAborted(script, rc.signal) : script);
     throwIfAborted(rc.signal);
   } catch (error) {
     // A child's failure is attributed where its parent called it, as a sub-workflow failure.

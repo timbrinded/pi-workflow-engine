@@ -180,6 +180,9 @@ const API_FAN_OUT_CALL = /(?<![\w$])(?:parallel|pipeline)\s*\(/g;
 const FAN_OUT_CALL = /(?<![\w$])(?:parallel|pipeline)\s*\(|\.\s*map\s*\(/g;
 const PHASE_CALL = /(?<![\w$])phase\s*\(/g;
 const AGENT_CALL = /(?<![\w$])agent\s*\(/g;
+const PARALLEL_CALL = /(?<![\w$])parallel\s*\(/g;
+/** A `.map(` whose callback's expression body calls `agent(` or `workflow(` itself, instead of returning a thunk that does. */
+const EAGER_MAP_CALL = /\.\s*map\s*\(\s*(?:async\s+)?(?:\([^()]*\)|[\w$]+)\s*=>\s*(?:api\s*\.\s*)?(?:agent|workflow)\s*\(/g;
 
 /** Why each combinator loses work over agents, and the api call that does not. */
 const PROMISE_COMBINATOR_FIXES: Readonly<Record<string, string | undefined>> = {
@@ -199,7 +202,9 @@ export function lintWorkflowScript(source: string): ScriptLintResult {
 /**
  * Errors: `Promise.all`, `allSettled` or `race` whose bracketed argument calls `agent(` or `workflow(`, which
  * the engine cannot see as a fan-out. A call inside a nested `parallel(` or `pipeline(` is that fan-out's, and
- * those never reject on a recoverable failure, so combining them is fine. Warnings: `phase(` inside a
+ * those never reject on a recoverable failure, so combining them is fine. Also an error: a `parallel(` whose
+ * argument is a `.map(` whose arrow calls `agent(`/`workflow(` directly, so it passes promises, not thunks
+ * (the engine rejects that at run time too, but only after every agent has started). Warnings: `phase(` inside a
  * `parallel(`, `pipeline(` or `.map(` bracket. It aims for no false positives, not full coverage: agents a
  * helper defined outside the bracket starts go unseen.
  */
@@ -222,6 +227,21 @@ function lintMaskedScript(source: string, code: string): ScriptLintResult {
       message: `Promise.${method} over agent() or workflow() calls ${PROMISE_COMBINATOR_FIXES[method] ?? ""}`,
     });
   }
+  for (const parallelCall of bracketRanges(code, PARALLEL_CALL)) {
+    for (const match of code.slice(parallelCall.open + 1, parallelCall.close).matchAll(EAGER_MAP_CALL)) {
+      const at = parallelCall.open + 1 + match.index;
+      // Only the argument's own `.map(` chain: a map nested in another bracket is not what parallel() receives.
+      if (bracketDepth(code, parallelCall.open + 1, at) !== 0) continue;
+      const { line, column } = sourcePosition(source, at);
+      errors.push({
+        line,
+        column: column + 1,
+        message:
+          "api.parallel() takes functions, but this .map() callback calls agent() or workflow() directly, which starts every call as the array is built, outside the run's submission limit; write items.map((item) => () => api.agent(...))",
+      });
+    }
+  }
+  errors.sort((a, b) => a.line - b.line || a.column - b.column);
 
   const fanOuts = bracketRanges(code, FAN_OUT_CALL);
   const warnings: ScriptLintWarning[] = [];
@@ -238,6 +258,17 @@ function bracketRanges(code: string, pattern: RegExp): Array<{ readonly open: nu
     const open = match.index + match[0].length - 1;
     return { open, close: findClosingBracket(code, open) ?? code.length };
   });
+}
+
+/** Net open brackets of any kind in `code` from `start` up to `end`. */
+function bracketDepth(code: string, start: number, end: number): number {
+  let depth = 0;
+  for (let index = start; index < end; index++) {
+    const char = code[index];
+    if (char === "(" || char === "[" || char === "{") depth++;
+    else if (char === ")" || char === "]" || char === "}") depth--;
+  }
+  return depth;
 }
 
 function rejectLintErrors(errors: readonly ScriptLintError[]): void {

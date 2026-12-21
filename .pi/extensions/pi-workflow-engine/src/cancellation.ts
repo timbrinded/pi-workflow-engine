@@ -55,6 +55,36 @@ export function isWorkflowPauseError(error: unknown): error is WorkflowPauseErro
   return safeInstanceOf(error, WorkflowPauseError);
 }
 
+/**
+ * Settles as `work` does, or rejects with `signal`'s reason as soon as it aborts. A workflow script that catches
+ * its run's stop, or keeps calling into a stopped run, cannot then keep the run from ending; its abandoned promise
+ * gets a no-op catch so it never rejects unhandled.
+ */
+export function untilAborted<T>(work: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
+  if (!signal) return work;
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      work.catch(() => undefined);
+      reject(abortReason(signal));
+    };
+    if (signal.aborted) {
+      onAbort();
+      return;
+    }
+    signal.addEventListener("abort", onAbort, { once: true });
+    work.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (error: unknown) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(error);
+      },
+    );
+  });
+}
+
 export function linkAbortSignal(parent: AbortSignal | undefined, controller: AbortController): () => void {
   if (!parent) return () => {};
   if (parent.aborted) {

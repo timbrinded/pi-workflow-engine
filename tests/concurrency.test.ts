@@ -677,3 +677,44 @@ test("a throwing fan-out reporter never changes a fan-out's outcome", async () =
     return item;
   }), [1, null]);
 });
+
+test("parallel rejects a misshapen fan-out before scheduling anything, naming the entry and the fix", async () => {
+  let called = 0;
+  const thunk = async () => {
+    called++;
+    return 1;
+  };
+  const untyped = parallel as unknown as (thunks: unknown) => Promise<unknown>;
+
+  const started = Promise.resolve("already running");
+  await assert.rejects(untyped([thunk, started]), (error: unknown) => {
+    assert.ok(error instanceof TypeError);
+    assert.match(error.message, /entry 1 is a Promise \(it started when the array was built/);
+    assert.match(error.message, /items\.map\(\(item\) => \(\) => api\.agent\(\.\.\.\)\)/);
+    return true;
+  });
+  assert.equal(called, 0, "no thunk runs when any entry is not a function");
+
+  await assert.rejects(untyped(thunk), /api\.parallel\(\) takes an array of functions; received a function/);
+  await assert.rejects(untyped({}), /received an object/);
+  await assert.rejects(untyped(new Set([thunk])), /received a Set/);
+  await assert.rejects(untyped(undefined), /received undefined/);
+  await assert.rejects(untyped([thunk, 3]), /entry 1 is a number/);
+
+  const bound = bindParallel({}) as unknown as (thunks: unknown, options?: unknown) => Promise<unknown>;
+  await assert.rejects(bound([started], { settled: true }), /entry 0 is a Promise/);
+});
+
+test("pipeline rejects a non-array or a non-function stage before any stage runs", async () => {
+  let called = 0;
+  const stage = async (prev: unknown) => {
+    called++;
+    return prev;
+  };
+  const untyped = pipeline as unknown as (items: unknown, ...stages: unknown[]) => Promise<unknown>;
+
+  await assert.rejects(untyped({ a: 1 }, stage), /api\.pipeline\(\) takes an array of items first; received an object/);
+  await assert.rejects(untyped([1, 2], stage, Promise.resolve(1)), /stage 2 is a Promise, not a function/);
+  await assert.rejects(untyped([1], "verify"), /stage 1 is a string, not a function/);
+  assert.equal(called, 0);
+});

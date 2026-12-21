@@ -38,11 +38,13 @@ export class WorkflowCallScope {
    * Start a call in this scope. The promise the script gets settles as the call does while the scope is open, and
    * never once it has closed: the script is done, so a continuation it abandoned neither runs on with a stopped
    * call's error nor rejects unhandled, which ends a Bun process. A no-op catch on that promise keeps a call the
-   * script never awaited from rejecting unhandled; an await still sees its failure.
+   * script never awaited from rejecting unhandled; an await still sees its failure. A call started once the scope was
+   * stopped never settles either: rejecting it at once would let a script that swallows errors spin on new calls
+   * without ever yielding, while the stopped run has already discarded whatever it would return.
    */
   track<T>(start: () => Promise<T>): Promise<T> {
-    // An abandoned continuation calling again after the script finished: nothing would read the result.
-    if (this.closed) return never();
+    // An abandoned continuation calling again after the script finished or its run stopped: nothing would read the result.
+    if (this.closed || this.controller.signal.aborted) return never();
     const call = start();
     this.running.add(call);
     const forScript = this.deliver(call);

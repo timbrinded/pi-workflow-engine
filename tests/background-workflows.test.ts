@@ -141,6 +141,37 @@ async function startRun(
   });
 }
 
+/**
+ * Start a run that stays unsettled after its engine returns until `hold` resolves. The engine ends a stopped script
+ * itself, so a run outlives its stop only when something outside the script holds it, which is what the coordinator's
+ * forced records cover.
+ */
+async function startRunHeldOpen(
+  coordinator: BackgroundWorkflowCoordinator,
+  ctx: ExtensionContext,
+  mod: LoadedWorkflow,
+  runId: string,
+  hold: Promise<void>,
+): Promise<void> {
+  await coordinator.start({
+    ctx,
+    runId,
+    name: mod.meta.name,
+    async run(signal, onStarted) {
+      try {
+        await runWorkflow({ ...ctx, signal }, mod, "", {
+          runId,
+          signal,
+          background: backgroundOrigin(ctx, 1),
+          onRunMetadata: () => onStarted(),
+        });
+      } finally {
+        await hold;
+      }
+    },
+  });
+}
+
 test("background start returns after durable metadata and delivers success once the session is idle", async () => {
   const cwd = await mkdtemp(join(tmpdir(), "pi-workflow-background-success-"));
   const harness: SessionHarness = { branch: [], idle: false };
@@ -545,7 +576,7 @@ test("stop is bounded for an uncooperative workflow and cannot later become succ
     release = resolve;
   });
   try {
-    await startRun(
+    await startRunHeldOpen(
       coordinator,
       ctx,
       workflow("background-forced-stop", async () => {
@@ -553,6 +584,7 @@ test("stop is bounded for an uncooperative workflow and cannot later become succ
         return { summary: "must remain stopped" };
       }),
       "background-forced-stop-run",
+      gate,
     );
 
     const stopped = await coordinator.stop(ctx, "background-forced-stop-run");
@@ -655,10 +687,10 @@ test("shutdown forces an uncooperative workflow checkpoint to paused and it cann
     release = resolve;
   });
   try {
-    await startRun(coordinator, ctx, workflow("background-uncooperative", async () => {
+    await startRunHeldOpen(coordinator, ctx, workflow("background-uncooperative", async () => {
       await gate;
       return { summary: "must not be completed" };
-    }), "background-forced-pause-run");
+    }), "background-forced-pause-run", gate);
 
     await coordinator.sessionShutdown(ctx);
     assert.equal((await new ProjectWorkflowRunStore(cwd).load("background-forced-pause-run"))?.state, "paused");

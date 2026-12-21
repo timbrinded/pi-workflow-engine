@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "bun:test";
+import { Type } from "typebox";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { WorkflowAgentLimiter, WorkflowAgentLimitError } from "../.pi/extensions/pi-workflow-engine/src/agent-limits.ts";
 import { WorkflowBudgetExceededError, type WorkflowBudget } from "../.pi/extensions/pi-workflow-engine/src/budget.ts";
@@ -272,6 +273,30 @@ test("a non-string prompt fails its own row with code script and is marked repor
   const rows = progress.snapshot().phases.flatMap((phase) => phase.agents);
   assert.deepEqual(rows.map((row) => [row.label, row.status, row.errorCode]), [["typo", "failed", "script"]]);
   assert.ok(progress.snapshot().logs.some((line) => line.startsWith("typo failed: agent() prompt must be a string")));
+});
+
+test("an unanswerable schema fails its own row with code script before any session starts", async () => {
+  let sessions = 0;
+  const progress = tracker();
+  const rc = createRunContext({
+    createSession: async () => {
+      sessions++;
+      return createTextSession();
+    },
+    progress,
+  });
+
+  const error = await runAgent(rc, "list the files", { label: "list", schema: Type.Array(Type.String()) }).then(
+    () => undefined,
+    (failure: unknown) => failure,
+  );
+
+  assert.ok(error instanceof TypeError);
+  assert.match(error.message, /agent\(\) schema root must be Type\.Object\(\{ \.\.\. \}\), not an array schema/);
+  assert.equal(rc.diagnostics.isReported(error), true);
+  assert.equal(sessions, 0);
+  const rows = progress.snapshot().phases.flatMap((phase) => phase.agents);
+  assert.deepEqual(rows.map((row) => [row.label, row.status, row.errorCode]), [["list", "failed", "script"]]);
 });
 
 test("an agent cut off by its run stopping gets the stopped code; a provider usage limit keeps its own", async () => {

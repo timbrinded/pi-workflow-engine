@@ -380,6 +380,8 @@ export class RunDiagnostics {
   private untrustableReason: string | undefined;
   private readonly cooldowns = new Map<string, { throttles: number; waitMs: number }>();
   private usageLimit: RunUsageLimit | undefined;
+  /** `agent()` calls refused before they queued since the last one that was admitted or could replay. */
+  private refusalStreak = 0;
   private salvagedPatchCount = 0;
   private readonly salvagedPatchFiles: string[] = [];
   private readonly loggedOnce = new Set<string>();
@@ -396,6 +398,16 @@ export class RunDiagnostics {
   /** Mark an error an engine boundary already attributed. A thrown primitive cannot be marked and stays unreported. */
   markReported(error: unknown): void {
     if (isObjectLike(error)) this.reported.add(error);
+  }
+
+  /** Count one pre-queue refusal and return how many came in a row, with no admitted or replayable call between. */
+  noteRefusal(): number {
+    return ++this.refusalStreak;
+  }
+
+  /** A call passed the pre-queue checks, so the script is not looping on refusals. */
+  noteAdmissibleCall(): void {
+    this.refusalStreak = 0;
   }
 
   isReported(error: unknown): boolean {

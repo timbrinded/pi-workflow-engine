@@ -1,6 +1,6 @@
 import { performance } from "node:perf_hooks";
 import { assertWorkflowBudgetAvailable } from "./budget.ts";
-import { WorkflowAgentTimeoutError } from "./agent-limits.ts";
+import { WorkflowAgentTimeoutError, WorkflowRunawayLoopError } from "./agent-limits.ts";
 import { abortReason, linkAbortSignal, throwIfAborted, WorkflowAgentSkippedError } from "./cancellation.ts";
 import { saveFailedAgentPatch } from "./agent-salvage.ts";
 import { executeAgentAttempt } from "./agent-attempt.ts";
@@ -21,6 +21,7 @@ import type {
 } from "./agent-runner-types.ts";
 import type { AgentResumeBaseContext } from "./resume-context.ts";
 import { unknownErrorMessage } from "./unknown-error.ts";
+import { agentSchemaProblem } from "./structured-output.ts";
 import {
   agentRetryDelayMs,
   retryJitter,
@@ -30,6 +31,13 @@ import { providerCoolingDown, waitForProviderCooldown } from "./provider-cooldow
 import { resolveAgentModelProfile } from "./model-profiles.ts";
 import type { AgentWaitReason } from "./progress-types.ts";
 import { workflowErrorCode, type AgentErrorCode } from "./error-codes.ts";
+
+/**
+ * Pre-queue refusals in a row, with no admitted or replayable call between, after which a run is stopped as a loop
+ * spinning on refusals. Far above any fan-out a script sizes from `api.agents.remaining()`, and reached within a
+ * second by a loop that retries refused calls.
+ */
+export const RUNAWAY_REFUSAL_LIMIT = 10_000;
 
 export type {
   AgentExecutionOptions,
@@ -57,6 +65,8 @@ export async function runAgent(
     const error = new Error(`agent() prompt must be a string; received ${describeAgentPrompt(prompt)}`);
     throw failBeforeQueue(rc, opts, label, error, "script");
   }
+  const schemaProblem = opts.schema === undefined ? undefined : agentSchemaProblem(opts.schema);
+  if (schemaProblem !== undefined) throw failBeforeQueue(rc, opts, label, new TypeError(schemaProblem), "script");
 
   return await rc.perf.time("agent.total_ms", async () => {
     throwIfAborted(rc.signal);
@@ -66,7 +76,8 @@ export async function runAgent(
       : { ...opts, thinkingLevel: routing.thinkingLevel };
     const replay = createAgentReplayPlan(prompt, effectiveOpts);
     const replayable = mayReplay(replay, rc);
-    if (!replayable) refuseBeforeQueue(rc, opts.reserve === true);
+    if (!replayable) await refuseBeforeQueue(rc, opts.reserve === true);
+    rc.diagnostics.noteAdmissibleCall();
 
     const rowId = rc.progress.agentQueued(opts.phase, label);
     const timeoutMs = agentTimeoutMs(rc.agentTimeoutMs, opts.timeoutMs);
@@ -245,14 +256,29 @@ type AgentStep =
  * just to refuse it. Their refusal gets no row: a spent budget, agent limit or usage window refuses every later
  * call, so the run counts refusals and logs the first instead of filling the tree with them.
  */
-function refuseBeforeQueue(rc: RunContext, reserve: boolean): void {
+async function refuseBeforeQueue(rc: RunContext, reserve: boolean): Promise<void> {
   try {
     assertAdmissible(rc, reserve);
   } catch (error) {
     rc.diagnostics.recordRefusal(error, rc.progress);
     rc.diagnostics.markReported(error);
+    const streak = rc.diagnostics.noteRefusal();
+    if (streak >= RUNAWAY_REFUSAL_LIMIT && rc.stopRun) {
+      const runaway = new WorkflowRunawayLoopError(streak);
+      rc.diagnostics.markReported(runaway);
+      rc.progress.log(runaway.message);
+      rc.stopRun(runaway);
+      throw runaway;
+    }
+    // A refusal awaits nothing, so a script retrying refused calls in a loop would never yield and a stop could
+    // never land: let timers, I/O and the stop run before the script sees the refusal.
+    await yieldToEventLoop();
     throw error;
   }
+}
+
+function yieldToEventLoop(): Promise<void> {
+  return new Promise((resolve) => setImmediate(resolve));
 }
 
 /**

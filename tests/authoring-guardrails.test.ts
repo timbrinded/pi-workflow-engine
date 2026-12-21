@@ -184,3 +184,35 @@ test("a script's lint warnings are reported once per run, a child's under its ow
   assert.deepEqual(snapshot.authoringExamples, { phase_in_fan_out: ["script line 7", "child script line 7"] });
   assert.equal(progress.snapshot().logs.filter((line) => line.startsWith("authoring warning phase_in_fan_out ")).length, 2);
 });
+
+test("the compiler rejects parallel() over a map whose callback starts agents directly, naming the line and the fix", () => {
+  const eager = compileError(script([
+    "  const files = [\"a.ts\", \"b.ts\"];",
+    "  return await api.parallel(files.map((file) => api.agent(`Review ${file}`, { profile: \"small\", tools: [] })));",
+  ].join("\n")));
+  assert.equal(
+    eager.message,
+    "inline workflow lint error at script line 4: api.parallel() takes functions, but this .map() callback calls agent() or workflow() directly, which starts every call as the array is built, outside the run's submission limit; write items.map((item) => () => api.agent(...))",
+  );
+  assert.deepEqual(eager.scriptLocation, { line: 4, column: 34 });
+
+  const variants = lintWorkflowScript(script([
+    "  await api.parallel(xs.filter(Boolean).map(async (x) => agent(x)));",
+    "  await parallel(names.map(name => api.workflow(name)), { settled: true });",
+  ].join("\n")));
+  assert.deepEqual(variants.errors.map((error) => error.line), [3, 4]);
+});
+
+test("parallel() over thunks, thunk factories, or a map nested in a thunk is not the eager-map error", () => {
+  const source = script([
+    "  const lens = (x) => () => api.agent(x, { profile: \"small\", tools: [] });",
+    "  await api.parallel(xs.map((x) => () => api.agent(x, { profile: \"small\", tools: [] })));",
+    "  await api.parallel(xs.map((x) => agentThunk(x)));",
+    "  await api.parallel(xs.map(lens));",
+    "  await api.parallel([() => api.pipeline(ys, (y) => api.agent(y, { profile: \"small\", tools: [] }))]);",
+    "  // api.parallel(xs.map((x) => api.agent(x)))",
+    "  const note = \"api.parallel(xs.map((x) => api.agent(x)))\";",
+    "  return note;",
+  ].join("\n"));
+  assert.deepEqual(lintWorkflowScript(source).errors, []);
+});

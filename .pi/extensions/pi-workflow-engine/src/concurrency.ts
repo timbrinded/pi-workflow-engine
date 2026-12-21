@@ -175,10 +175,11 @@ export async function parallel<T>(
   thunks: Array<() => Promise<T>>,
   options: ParallelOptions & Partial<ParallelSettledOptions> = {},
 ): Promise<Array<T | null> | Array<ParallelSettledResult<T>>> {
+  assertParallelThunks(thunks);
   const settled = options.settled === true;
   const reporter = openFanOutReporter(options.reportFanOut, {
     kind: "parallel",
-    size: Array.isArray(thunks) ? thunks.length : 0,
+    size: thunks.length,
     settled,
   });
   const slots = slotReport(reporter, (index) => ({ kind: "parallel", index }));
@@ -222,6 +223,53 @@ export function bindParallel(options: ParallelOptions): WorkflowParallel {
   }
 
   return boundParallel;
+}
+
+/**
+ * A misshapen fan-out is a script bug, so it rejects the call before anything is scheduled instead of becoming
+ * null slots. Passing promises (`items.map((x) => api.agent(...))`) has already started every agent outside the
+ * submission limit, and a non-array never settles, so neither may pass silently.
+ */
+function assertParallelThunks(thunks: unknown): void {
+  if (!Array.isArray(thunks)) {
+    throw new TypeError(
+      `api.parallel() takes an array of functions; received ${describeFanOutValue(thunks)}. Write items.map((item) => () => api.agent(...)).`,
+    );
+  }
+  const index = thunks.findIndex((thunk) => typeof thunk !== "function");
+  if (index === -1) return;
+  const entry: unknown = thunks[index];
+  const started = isThenable(entry) ? " (it started when the array was built, outside the run's submission limit)" : "";
+  throw new TypeError(
+    `api.parallel() takes functions, not promises or values: entry ${index} is ${describeFanOutValue(entry)}${started}. ` +
+      "Write items.map((item) => () => api.agent(...)), not items.map((item) => api.agent(...)).",
+  );
+}
+
+function assertPipelineShape(items: unknown, stages: readonly unknown[]): void {
+  if (!Array.isArray(items)) {
+    throw new TypeError(`api.pipeline() takes an array of items first; received ${describeFanOutValue(items)}.`);
+  }
+  const index = stages.findIndex((stage) => typeof stage !== "function");
+  if (index === -1) return;
+  throw new TypeError(
+    `api.pipeline() stage ${index + 1} is ${describeFanOutValue(stages[index])}, not a function. ` +
+      "Each stage is (prev, item, index) => api.agent(...).",
+  );
+}
+
+function describeFanOutValue(value: unknown): string {
+  if (value === null) return "null";
+  if (value === undefined) return "undefined";
+  if (Array.isArray(value)) return "an array";
+  if (isThenable(value)) return "a Promise";
+  if (typeof value === "function") return "a function";
+  if (typeof value === "object") return value instanceof Set ? "a Set" : value instanceof Map ? "a Map" : "an object";
+  return `a ${typeof value}`;
+}
+
+function isThenable(value: unknown): boolean {
+  return (typeof value === "object" || typeof value === "function") && value !== null && typeof readProperty(value, "then") === "function";
 }
 
 /** A fan-out reporter addressed by slot index. */
@@ -442,9 +490,10 @@ export function bindPipeline(options: PipelineOptions) {
     items: readonly unknown[],
     ...stages: Array<(prev: unknown, item: unknown, index: number) => Promise<unknown>>
   ): Promise<Array<unknown | null>> {
+    assertPipelineShape(items, stages);
     const reporter = openFanOutReporter(options.reportFanOut, {
       kind: "pipeline",
-      size: Array.isArray(items) ? items.length : 0,
+      size: items.length,
       settled: false,
     });
     // The 1-based stage each item reached, so a failure names the stage that threw.
