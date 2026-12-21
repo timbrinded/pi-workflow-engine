@@ -132,16 +132,17 @@ export class ProgressTracker {
     this.publish();
   }
 
+  /** Labels and titles go through `String`: an untyped script may pass an index or a PR number. */
   event(event: WorkflowProgressEvent): void {
     switch (event.type) {
       case "counter":
-        this.counters.set(event.key, { key: event.key, label: event.label, value: event.value });
+        this.counters.set(event.key, { key: event.key, label: String(event.label), value: event.value });
         break;
       case "counter_delta": {
         const current = this.counters.get(event.key);
         this.counters.set(event.key, {
           key: event.key,
-          label: event.label,
+          label: String(event.label),
           value: (current?.value ?? 0) + event.delta,
         });
         break;
@@ -150,10 +151,10 @@ export class ProgressTracker {
         const lane = this.lanes.get(event.lane) ?? [];
         lane.push({
           lane: event.lane,
-          title: event.title,
-          subtitle: event.subtitle,
+          title: String(event.title),
+          subtitle: event.subtitle === undefined ? undefined : String(event.subtitle),
           status: event.status,
-          details: event.details,
+          details: event.details === undefined ? undefined : String(event.details),
           createdAt: Date.now(),
         });
         this.pruneLane(event.lane, lane);

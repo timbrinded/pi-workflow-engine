@@ -356,7 +356,7 @@ export function formatActiveRunLine(run: ActiveWorkflowInspection, now = Date.no
     `${run.runId} ${run.name}`,
     `running ${run.background ? "in the background" : "synchronously"}`,
     `phase ${workflowRunPhase(snapshot)}`,
-    ...agentRowParts(snapshot),
+    ...agentRowParts(snapshot, run.diagnostics?.().counts),
     formatDuration(now - snapshot.startedAt),
   ].join(" · ");
 }
@@ -381,7 +381,7 @@ function formatRetainedRunLine(record: WorkflowRunRecord, resumable: string, now
     `${record.runId} ${workflowRunDisplayName(record)}`,
     record.state,
     `phase ${workflowRunPhase(record.progress)}`,
-    ...agentRowParts(record.progress),
+    ...agentRowParts(record.progress, record.health?.counts),
     formatWorkflowRunDuration(record, now),
     `resumable ${resumable}`,
   ].join(" · ");

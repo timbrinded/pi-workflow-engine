@@ -74,7 +74,7 @@ export const RUN_WARNING_KINDS = [
   "seal_failed",
 ] as const;
 
-/** How many of a run's calls that failed before they were queued get a row and a log line. */
+/** How many of a run's calls that failed before they were queued get a row and a log line, and how many distinct errors. */
 export const MAX_LISTED_REJECTIONS = 100;
 
 export type RunWarningKind = (typeof RUN_WARNING_KINDS)[number];
@@ -121,8 +121,8 @@ export const RUN_DIAGNOSTIC_COUNT_KEYS = [
   /** `api.workflow()` calls that rejected for a reason other than an abort. */
   "subWorkflowFailures",
   /**
-   * Calls that failed before they were queued, past the first {@link MAX_LISTED_REJECTIONS} that got a failed row each:
-   * a script that repeats a call no agent can run would otherwise fill the run's rows with it.
+   * Calls that failed before they were queued, past the first {@link MAX_LISTED_REJECTIONS} and with an error already
+   * listed: a script that repeats a call no agent can run would otherwise fill the run's rows with it.
    */
   "unlistedFailures",
   /** Completed agent calls whose result this run's journal holds, so a resume from it replays them. */
@@ -403,7 +403,10 @@ export class RunDiagnostics {
   /** Writes the report of each fan-out still open. */
   private readonly openFanOuts = new Set<() => void>();
   private scriptClosed = false;
+  /** Errors counted when nothing awaited them, which a fan-out or the run may still attribute to a place. */
+  private readonly unawaited = new WeakSet<object>();
   private listedRejections = 0;
+  private readonly listedRejectionMessages = new Set<string>();
   private slowestAgents: AgentTiming[] = [];
   private agentMs = 0;
   private readonly now: () => number;
@@ -583,7 +586,7 @@ export class RunDiagnostics {
    */
   recordRunFailure(error: unknown, location: ScriptErrorLocation | undefined): void {
     if (location !== undefined) this.failureLine = location.line;
-    if (!this.isReported(error)) this.counts.scriptErrors++;
+    if (!this.isReported(error) && !this.wasUnawaited(error)) this.counts.scriptErrors++;
   }
 
   /**
@@ -604,10 +607,14 @@ export class RunDiagnostics {
    * already attributed it (a failed agent a helper passed on).
    */
   recordUnawaitedRejection(reason: unknown, out: ScriptErrorOutput): void {
-    if (this.scriptClosed || this.isReported(reason)) return;
-    this.markReported(reason);
+    if (this.scriptClosed || this.isReported(reason) || this.wasUnawaited(reason)) return;
+    if (isObjectLike(reason)) this.unawaited.add(reason);
     this.counts.scriptErrors++;
     out.log(`rejected with nothing awaiting it: ${describeThrown(reason, locateSafely(out.locate, reason), out.workflow)}`);
+  }
+
+  private wasUnawaited(error: unknown): boolean {
+    return isObjectLike(error) && this.unawaited.has(error);
   }
 
   /**
@@ -639,9 +646,10 @@ export class RunDiagnostics {
     this.openFanOuts.add(report);
     return {
       onRecoverableFailure: (error, slot) => {
+        if (this.scriptClosed) return;
         if (!call.settled) this.counts.nullSlots++;
         if (this.isReported(error)) return;
-        this.counts.scriptErrors++;
+        if (!this.wasUnawaited(error)) this.counts.scriptErrors++;
         // A rethrow into an enclosing fan-out is the same script error, not a second one.
         this.markReported(error);
         const location = locateSafely(out.locate, error);
@@ -652,6 +660,7 @@ export class RunDiagnostics {
         else scriptErrors.set(key, { error, stage: slot.stage, location, thrown, indexes: [slot.index] });
       },
       onUndefinedResult: () => {
+        if (this.scriptClosed) return;
         this.counts.undefinedSlots++;
         undefinedSlots++;
       },
@@ -660,13 +669,16 @@ export class RunDiagnostics {
   }
 
   /** Whether a call that failed before it was queued gets a row, or is only counted. */
-  listsRejection(out: DiagnosticsLog): boolean {
-    if (this.listedRejections < MAX_LISTED_REJECTIONS) {
+  listsRejection(error: unknown, out: DiagnosticsLog): boolean {
+    const message = unknownErrorMessage(error);
+    const isNew = !this.listedRejectionMessages.has(message) && this.listedRejectionMessages.size < MAX_LISTED_REJECTIONS;
+    if (isNew || this.listedRejections < MAX_LISTED_REJECTIONS) {
       this.listedRejections++;
+      this.listedRejectionMessages.add(message);
       return true;
     }
     this.counts.unlistedFailures++;
-    this.logOnce(out, "unlisted", `more than ${MAX_LISTED_REJECTIONS} calls failed before they were queued; counting the rest without listing them`);
+    this.logOnce(out, "unlisted", `more than ${MAX_LISTED_REJECTIONS} calls failed before they were queued; listing only new errors from here`);
     return false;
   }
 

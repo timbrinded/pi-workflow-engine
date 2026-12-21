@@ -86,6 +86,16 @@ test("ProgressTracker caps lane items and reports overflow", () => {
   }
 });
 
+test("ProgressTracker takes labels and titles an untyped script passes as numbers", () => {
+  const tracker = new ProgressTracker(headlessContext(), "number-test", "number-test-run");
+  tracker.event({ type: "counter", key: "pr", label: 7 as unknown as string, value: 1 });
+  tracker.event({ type: "lane_item", lane: "PRs", title: 1234 as unknown as string, status: "pending" });
+
+  const { counters, lanes } = tracker.snapshot();
+  assert.equal(counters[0]?.label, "7");
+  assert.equal(lanes[0]?.[1][0]?.title, "1234");
+});
+
 test("ProgressTracker snapshots copy retained state", () => {
   const tracker = new ProgressTracker(headlessContext(), "copy-test", "copy-test-run");
   const id = tracker.agentQueued("Copy", "agent");

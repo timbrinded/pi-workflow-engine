@@ -188,6 +188,27 @@ export const LOOP_SCENARIOS: Readonly<Record<string, LoopScenario>> = {
     body: '  let labelled = 0;\n  for (let row = 0; row < 12000; row++) { try { await api.classify({ row }); } catch { labelled++; } }\n  return labelled;',
     expected: { value: 12000 },
   },
+  "no loop: slots that each work through a long bounded list after the agents ran out": {
+    maxAgents: 6,
+    body: [
+      "  const docs = Array.from({ length: 60 }, (_, index) => index);",
+      "  const notes = await api.pipeline(docs, async (doc) => {",
+      "    let read = 0;",
+      '    for (let chunk = 0; chunk < 300; chunk++) { try { await api.agent(`${doc} ${chunk}`, { label: "read", tools: ["read"] }); read++; } catch {} }',
+      "    return read;",
+      "  });",
+      "  return notes.reduce((sum, read) => sum + read, 0);",
+    ].join("\n"),
+    expected: { value: 6 },
+  },
+  "no loop: a long list of fan-outs that only do work of their own": {
+    body: '  let bytes = 0;\n  for (let file = 0; file < 10400; file++) { const [a, b] = await api.parallel([async () => 1, async () => 2]); bytes += a + b; }\n  return [bytes, await api.agent("review", { label: "review", tools: ["read"] })];',
+    expected: { value: [31200, "done"] },
+  },
+  "a loop over fan-outs that only do work of their own": {
+    body: '  const found = [];\n  while (found.length === 0) { await api.parallel([async () => 1]); }',
+    expected: { failure: RUNAWAY, line: 4 },
+  },
   "no loop: one call beside more refused ones than a loop has": {
     maxAgents: 1,
     body: '  const calls = [];\n  for (let i = 0; i < 10050; i++) calls.push(api.agent("find", { label: "find", tools: ["read"] }).catch(() => null));\n  let answered = 0;\n  for (const call of calls) if (await call) answered++;\n  return await api.agent("synthesise", { label: "last", tools: ["read"] }).catch(() => answered);',
@@ -220,6 +241,31 @@ export const REJECTION_SCENARIOS: Readonly<Record<string, LoopScenario>> = {
       '  return await api.agent("plan", { label: "plan", tools: ["read"], timeoutMs: 5000 }).then(async (plan) => { await new Promise((resolve) => setTimeout(resolve, 20)); return plan; });',
     ].join("\n"),
     expected: { value: "done", log: "rejected with nothing awaiting it: TypeError: Cannot read properties of undefined (reading 'length') at script line 5" },
+  },
+  "a script error in forEach(async ...) as the script returns": {
+    body: [
+      '  const text = await api.agent("quick", { label: "quick", tools: ["read"] });',
+      "  const sizes = {};",
+      "  [{}].forEach(async (file) => { sizes[file.meta.path] = 1; });",
+      "  return text;",
+    ].join("\n"),
+    expected: { value: "done", log: "rejected with nothing awaiting it: TypeError: Cannot read properties of undefined (reading 'path') at script line 5" },
+  },
+  "a helper that fails before its slot awaits it": {
+    body: [
+      "  const load = async (file) => file.meta.title;",
+      "  return await api.parallel([{}].map((file) => async () => {",
+      "    const title = load(file);",
+      '    const text = await api.agent("quick", { label: "quick", tools: ["read"] });',
+      "    return text + (await title);",
+      "  }));",
+    ].join("\n"),
+    expected: { value: [null], sites: ["parallel slot index 0 line 3"] },
+  },
+  "a sub-workflow that throws before its first await": {
+    body: '  const x = 1;\n  return await api.workflow("child");',
+    child: '  const check = () => { throw new Error("no input"); };\n  check();',
+    expected: { failure: "Error", line: 4 },
   },
   "parallel over something that is not an array": {
     body: "  const x = 1;\n  return await api.parallel(undefined);",
@@ -289,6 +335,15 @@ export const STOP_SCENARIOS: Readonly<Record<string, LoopScenario>> = {
     body: '  return await api.workflow("child");',
     child: `  try { return await ${audit}; } ${cleanup}`,
     expected: { failure: "Error", log: "child: cleaned up" },
+  },
+  "cleanup after a long list whose every item is caught": {
+    ...CLEANED,
+    body: `  try { for (let file = 0; file < 1500; file++) { try { await api.agent(String(file), { label: "review", tools: ["read"] }); } catch {} } } ${cleanup}`,
+  },
+  "cleanup after a sub-workflow that works through a long list": {
+    ...CLEANED,
+    body: `  try { return await api.parallel([() => api.workflow("child"), () => api.agent("other", { label: "other", tools: ["read"] })]); } ${cleanup}`,
+    child: '  for (let file = 0; file < 1500; file++) { try { await api.agent(String(file), { label: "review", tools: ["read"] }); } catch {} }',
   },
   "cleanup after the script's own wait, whose next call is refused": {
     ...CLEANED,

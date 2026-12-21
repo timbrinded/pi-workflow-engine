@@ -33,8 +33,8 @@ beforeAll(async () => {
       "build", join(import.meta.dirname, "script-loop-runner.ts"), "--target=node", "--packages=external", `--outfile=${bundle}`,
     ], { cwd: root, encoding: "utf8" });
     assert.equal(built.status, 0, built.stderr);
-    const exits = await Promise.all(["foreign", "foreign-agent", "stops", "0/4", "1/4", "2/4", "3/4"].map((mode) => collect(bundle, mode, temp)));
-    foreign = exits.slice(0, 2);
+    const exits = await Promise.all(["foreign", "foreign-agent", "foreign-warn", "stops", "0/4", "1/4", "2/4", "3/4"].map((mode) => collect(bundle, mode, temp)));
+    foreign = exits.slice(0, 3);
   } finally {
     rmSync(dir, { recursive: true, force: true });
     rmSync(temp, { recursive: true, force: true });
@@ -44,7 +44,8 @@ beforeAll(async () => {
 /** Run one share of the scenarios. A loop that starves its event loop ignores every signal but the last one here. */
 async function collect(bundle: string, mode: string, temp: string): Promise<RunnerExit> {
   const env = { ...process.env, TMPDIR: temp, PI_CODING_AGENT_DIR: join(temp, "agent") };
-  const child = spawn("node", [bundle, mode], { cwd: root, stdio: ["ignore", "pipe", "pipe"], env });
+  const args = mode === "foreign-warn" ? ["--unhandled-rejections=warn", bundle, "foreign"] : [bundle, mode];
+  const child = spawn("node", args, { cwd: root, stdio: ["ignore", "pipe", "pipe"], env });
   let stdout = "";
   let errors = "";
   child.stdout.on("data", (chunk) => { stdout += String(chunk); });
@@ -105,3 +106,8 @@ for (const [index, source] of ["the host", "an agent a script started"].entries(
     assert.match(foreign[index]?.stderr ?? "", /not a script's/);
   });
 }
+
+test("on Node started to only warn about unhandled rejections, a rejection that is no script's still only warns", () => {
+  assert.equal(foreign[2]?.code, 0, foreign[2]?.stderr);
+  assert.match(foreign[2]?.stderr ?? "", /UnhandledPromiseRejectionWarning/);
+});

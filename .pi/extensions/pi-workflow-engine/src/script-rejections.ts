@@ -66,13 +66,20 @@ function rejectionGuard(): RejectionGuard {
       owner.onUnawaited(reason);
       return;
     }
-    if (wasDelivered(guard, reason) || process.listenerCount("unhandledRejection") > 1) return;
+    if (wasDelivered(guard, reason) || process.listenerCount("unhandledRejection") > 1 || !nodeRaisesRejections()) return;
     // Raised from a task of its own: throwing here would drop the other rejections Node is reporting.
     queueMicrotask(() => {
       throw reason;
     });
   });
   return guard;
+}
+
+/** Whether Node, had nobody listened, would raise a rejection, or was started to only warn about it or ignore it. */
+function nodeRaisesRejections(): boolean {
+  const options = `${process.env.NODE_OPTIONS ?? ""} ${process.execArgv.join(" ")}`;
+  const mode = [...options.matchAll(/--unhandled-rejections[= ](\S+)/g)].at(-1)?.[1];
+  return mode === undefined || mode === "throw" || mode === "strict";
 }
 
 /** An abortable API rejects with the signal's reason, or with an `AbortError` that carries it as its cause. */

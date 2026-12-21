@@ -87,7 +87,8 @@ async function classifyOnce(
   return await rc.semaphore.run(() => runInGlobalSlot(rc, async (): Promise<ClassifyAttempt> => {
     assertWorkflowBudgetAvailable(rc.budget);
     const model = await cachedClassifierModel(rc, registry, opts.model);
-    const label = opts.label ?? `classify:${model.provider}/${model.id}`;
+    // An untyped script may pass an index.
+    const label = String(opts.label ?? `classify:${model.provider}/${model.id}`);
     // A stalled classifier must not hold a concurrency slot past the limit agents get.
     const timeout = AbortSignal.timeout(rc.agentTimeoutMs);
     const result = await registry.classify(model, context, { signal: rc.signal ? AbortSignal.any([rc.signal, timeout]) : timeout });

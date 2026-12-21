@@ -893,6 +893,12 @@ test("durable writer coalesces progress while preserving the terminal record", a
   assert.equal(saved.at(-1)?.state, "completed");
   assert.equal(saved.at(-1)?.progress.currentPhase, "Done");
   assert.ok(saved.length < 4);
+
+  // Code a stopped script left behind may still log; the ended record is no longer this run's to write.
+  const settled = saved.length;
+  durable.updateProgress(progress("coalesced", { currentPhase: "Late" }), 5);
+  await durable.flush();
+  assert.equal(saved.length, settled);
 });
 
 test("run record retention keeps only the newest configured records", async () => {

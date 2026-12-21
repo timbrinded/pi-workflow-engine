@@ -153,16 +153,20 @@ export function formatRunHealth(
  * A run's agent rows for a one-line run summary, classified as its `Health:` line classifies them:
  * `12/20 agents · 1 failed`, then any stopped rows and refusals (`2 refused (budget)`), which are not failures.
  */
-export function agentRowParts(snapshot: WorkflowProgressSnapshot): string[] {
+export function agentRowParts(
+  snapshot: WorkflowProgressSnapshot,
+  counts: Readonly<Partial<RunDiagnosticCounts>> | undefined,
+): string[] {
   const tally = tallyRows(snapshot);
+  const unlisted = counts?.unlistedFailures ?? 0;
   const refused = formatRefusals([
     [tally.refusedBudget, "budget"],
     [tally.refusedLimit, "limit"],
     [tally.refusedUsageLimit, "usage limit"],
   ]);
   return [
-    `${tally.done}/${tally.total} agents`,
-    `${tally.failed.length} failed`,
+    `${tally.done}/${tally.total + unlisted} agents`,
+    `${tally.failed.length + unlisted} failed`,
     ...(tally.stopped > 0 ? [`${tally.stopped} stopped`] : []),
     ...(refused === undefined ? [] : [refused]),
   ];

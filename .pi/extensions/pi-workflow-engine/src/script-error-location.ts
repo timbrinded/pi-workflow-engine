@@ -188,3 +188,17 @@ function isObjectLike(value: unknown): value is object {
 function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
+
+/** Stack frames kept while a script or one of its calls starts: the engine's own would fill V8's default 10. */
+const SCRIPT_STACK_FRAMES = 50;
+
+/** Start something whose errors must reach back to the script line that started it. */
+export function withScriptFrames<T>(start: () => T): T {
+  const frames = Error.stackTraceLimit;
+  Error.stackTraceLimit = Math.max(frames, SCRIPT_STACK_FRAMES);
+  try {
+    return start();
+  } finally {
+    Error.stackTraceLimit = frames;
+  }
+}

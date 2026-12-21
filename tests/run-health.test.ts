@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "bun:test";
 import type { AgentRowSnapshot, WorkflowProgressSnapshot } from "../.pi/extensions/pi-workflow-engine/src/progress-types.ts";
 import {
+  agentRowParts,
   formatRecoveryHint,
   formatRunHealth,
   isRunHealthDegraded,
@@ -231,6 +232,7 @@ test("calls counted without a row are part of the failed and total agent counts"
   const failed = snapshot({ Find: [row("a"), row("list", { status: "failed", errorCode: "script", error: "bad schema" })] });
   const [line] = formatRunHealth(failed, { counts: { unlistedFailures: 9_900 }, warnings: {}, authoring: {} }, { audience: "record" });
   assert.equal(line, "Health: 1/9902 agents ok · 9901 failed (script ×1, 9900 not listed)");
+  assert.deepEqual(agentRowParts(failed, { unlistedFailures: 9_900 }), ["1/9902 agents", "9901 failed"]);
 });
 
 test("a live run's Health block reads queued and running agents as in progress and leaves the log to its digest", () => {

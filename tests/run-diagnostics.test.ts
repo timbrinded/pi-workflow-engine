@@ -361,6 +361,19 @@ test("a fan-out rejected for its arguments that fails the run is counted as one 
   assert.equal(rc.diagnostics.snapshot().counts.scriptErrors, 1);
 });
 
+test("calls that fail before they are queued are listed up to a cap, and past it only when their error is new", () => {
+  const diagnostics = diagnosticsFor();
+  const out = capture();
+  const schema = new TypeError("bad schema");
+  const listed = Array.from({ length: 120 }, () => diagnostics.listsRejection(schema, out)).filter(Boolean).length;
+
+  assert.equal(listed, 100);
+  assert.equal(diagnostics.listsRejection(new Error("model not found"), out), true);
+  assert.equal(diagnostics.listsRejection(new Error("model not found"), out), false);
+  assert.equal(diagnostics.snapshot().counts.unlistedFailures, 21);
+  assert.equal(out.logs.length, 1);
+});
+
 test("a drop-in workflow whose default export is not async runs like an async one", async () => {
   const progress = tracker();
   const rc = createRunContext({ createSession: TEXT_SESSION, progress });

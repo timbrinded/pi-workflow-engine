@@ -1,5 +1,6 @@
 import { abortReason, linkAbortSignal, WorkflowAbortError } from "./cancellation.ts";
-import type { RunawayWatch, WatchedCall, WatchedCallKind } from "./runaway-watch.ts";
+import { RUNAWAY_LOOP_LIMIT, type RunawayWatch, type WatchedCall, type WatchedCallKind } from "./runaway-watch.ts";
+import { withScriptFrames } from "./script-error-location.ts";
 import { markDelivered, runOutsideScript } from "./script-rejections.ts";
 
 /**
@@ -8,11 +9,11 @@ import { markDelivered, runOutsideScript } from "./script-rejections.ts";
  */
 export const ORPHAN_DRAIN_TIMEOUT_MS = 2_000;
 
-/** How many more calls a stopped script may make, each of which rejects, before it counts as swallowing the stop. */
-const CALLS_AFTER_STOP = 100;
-
-/** Stack frames kept while a call starts: the engine's own would fill V8's default 10 before the script's line. */
-const CALL_STACK_FRAMES = 50;
+/**
+ * How many more calls a stopped script may make, each of which rejects, before it counts as swallowing the stop: enough
+ * for a loop that catches per item to get through a long list and reach its `finally`.
+ */
+const CALLS_AFTER_STOP = RUNAWAY_LOOP_LIMIT;
 
 /**
  * Abort reason for a call still running when its workflow's script returned or threw: nothing reads its result
@@ -157,15 +158,7 @@ export class WorkflowCallScope {
   /** Start a call, or reject it when the script is stopped. One that throws as it starts rejects like any other. */
   private async begin<T>(start: () => Promise<T>): Promise<T> {
     if (this.stopped) throw abortReason(this.signal);
-    const frames = Error.stackTraceLimit;
-    Error.stackTraceLimit = Math.max(frames, CALL_STACK_FRAMES);
-    let call: Promise<T>;
-    try {
-      call = start();
-    } finally {
-      Error.stackTraceLimit = frames;
-    }
-    return await call;
+    return await withScriptFrames(start);
   }
 
   private track<T>(call: Promise<T>, watched: WatchedCall, subWorkflow?: SubWorkflowCall): Promise<T> {

@@ -100,6 +100,9 @@ test("classify resolves an explicit provider/id and rejects unknown refs or a ho
   await runClassifier(explicit.rc, CONTEXT, { model: "cloudflare-workers-ai/@cf/cloudflare/clef", label: "dedup" });
   assert.deepEqual(explicit.classified, [CLEF]);
   assert.equal(explicit.usage.snapshot().agents[0]?.label, "dedup");
+  // An untyped script may label a call with its index.
+  await runClassifier(explicit.rc, CONTEXT, { model: "cloudflare-workers-ai/@cf/cloudflare/clef", label: 3 as unknown as string });
+  assert.equal(explicit.usage.snapshot().agents[1]?.label, "3");
 
   await assert.rejects(() => runClassifier(explicit.rc, CONTEXT, { model: "jev-latest" }), WorkflowClassifierUnavailableError);
   await assert.rejects(() => runClassifier(classifierRun({ available: [] }).rc, CONTEXT), /No classifier model has working credentials/);

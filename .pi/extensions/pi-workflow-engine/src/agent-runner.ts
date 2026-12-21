@@ -287,7 +287,7 @@ function failBeforeQueue(
   error: unknown,
   code?: AgentErrorCode,
 ): unknown {
-  if (rc.diagnostics.listsRejection(rc.progress)) {
+  if (rc.diagnostics.listsRejection(error, rc.progress)) {
     rc.progress.agentFailed(rc.progress.agentQueued(opts.phase, label), error, code);
     rc.progress.log(`${label} failed: ${unknownErrorMessage(error)}`);
   }

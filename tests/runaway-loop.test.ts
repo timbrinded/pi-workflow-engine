@@ -71,8 +71,8 @@ test("a loop that swallows refusals is stopped as a runaway loop instead of spin
   assert.ok(error instanceof WorkflowRunawayLoopError, String(error));
   assert.equal(error.code, "WORKFLOW_RUNAWAY_LOOP");
   assert.equal(error.calls, RUNAWAY_LOOP_LIMIT);
-  // One admitted call, then the refusals, then the 100 a stopped script may still make, then the one that parks it.
-  assert.equal(calls, 1 + RUNAWAY_LOOP_LIMIT + 100 + 1);
+  // One admitted call, then the refusals, then as many again as a stopped script may still make, then the one that parks it.
+  assert.equal(calls, 1 + RUNAWAY_LOOP_LIMIT + RUNAWAY_LOOP_LIMIT + 1);
   assert.ok(progress.snapshot().logs.some((line) => line.startsWith("Stopped the workflow: 10000 calls in a row started no agent")));
 });
 
@@ -100,7 +100,7 @@ test("a refused call yields to the event loop, so a stop lands on a loop long be
       try {
         await api.agent("find", { label: "find", tools: [] });
       } catch {
-        refusals++;
+        if (!api.signal?.aborted) refusals++;
       }
     }
   });
@@ -178,7 +178,7 @@ test("a retried call with a schema no agent can answer yields, so a stop lands o
   let attempts = 0;
   const mod = workflowModule("bad-schema-loop", async (api) => {
     for (;;) {
-      attempts++;
+      if (!api.signal?.aborted) attempts++;
       try {
         await api.agent("list files", { label: "list", tools: [], schema: Type.Array(Type.String()) });
       } catch {
@@ -247,7 +247,7 @@ test("a loop that swallows fan-out failures parks once its run stopped, so the e
   await new Promise((resolve) => setTimeout(resolve, 20));
 
   assert.ok(error instanceof WorkflowRunawayLoopError, String(error));
-  assert.equal(roundsAfterStop, 100);
+  assert.equal(roundsAfterStop, RUNAWAY_LOOP_LIMIT);
 });
 
 test("a fan-out an abandoned script never awaited does not reject unhandled once its run stopped", async () => {

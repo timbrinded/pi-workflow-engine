@@ -231,7 +231,8 @@ export function formatWorkflowRunDetails(
   }
   if (shownAgents.length > 0) {
     lines.push("Agents:", ...shownAgents.map((agent) => `- ${agent}`));
-    if (agents.length > shownAgents.length) lines.push(`… ${agents.length - shownAgents.length} agents hidden`);
+    const hidden = agents.length - shownAgents.length + (record.health?.counts.unlistedFailures ?? 0);
+    if (hidden > 0) lines.push(`… ${hidden} agents hidden`);
   }
   lines.push("Outcome:", retainedWorkflowRunOutcome(record));
   return lines.join("\n");

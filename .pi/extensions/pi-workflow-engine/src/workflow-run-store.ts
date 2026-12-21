@@ -126,7 +126,9 @@ export class DurableWorkflowRun {
     return this.record.state;
   }
 
+  /** Ignored once the run ended or paused: the saved record is then others' to change, as by a user's stop. */
   updateProgress(progress: WorkflowProgressSnapshot, at = Date.now()): void {
+    if (this.record.state !== "queued" && this.record.state !== "running") return;
     this.record = updateWorkflowRunProgress(this.record, progress, at);
     this.queue(this.record);
   }

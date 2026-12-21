@@ -11,7 +11,7 @@ import { runAgent, type AgentExecutionOptions, type CreateAgentSession, type Run
 import { runClassifier } from "./classify.ts";
 import { ProgressTracker } from "./progress.ts";
 import { RUN_ID_LOG_PREFIX, RunDiagnostics, scriptName } from "./run-diagnostics.ts";
-import { workflowErrorLocation } from "./script-error-location.ts";
+import { withScriptFrames, workflowErrorLocation } from "./script-error-location.ts";
 import { createPerfRecorder, formatPerfSummary, type PerfSink } from "./perf.ts";
 import { createChildUsageSink, createWorkflowUsageRecorder, type WorkflowUsageSink } from "./usage.ts";
 import { globalConcurrencyCap, processAgentSlots } from "./global-concurrency.ts";
@@ -273,6 +273,9 @@ export async function runResolvedWorkflow(
   poolShare?.settle();
 
   const workspaceFingerprintAtEnd = await captureEndOfRunFingerprint(ctx.cwd, diagnostics);
+  // A turn of the event loop, so Node has reported what rejected as the script returned (a last `forEach(async ...)`).
+  await new Promise((resolve) => setImmediate(resolve));
+  diagnostics.closeScript();
   const finalizationOutcome = await captureOutcome(() =>
     finalizeWorkflowRun({
       cwd: ctx.cwd,
@@ -698,7 +701,7 @@ export async function runWorkflowWithContext(
     // stopped) cannot keep the run alive. A sub-workflow's is awaited directly: a bridge between it and its parent's
     // script would cut the async stack its errors are located by, and the parent's race already ends the run.
     // A drop-in module's default export need not be async; `Promise.resolve` returns an async one's promise as it is.
-    running = Promise.resolve(runScript(script, () => mod.default(api)));
+    running = Promise.resolve(withScriptFrames(() => runScript(script, () => mod.default(api))));
     result = await (depth === 0 ? untilAborted(running, rc.signal) : running);
     throwIfAborted(rc.signal);
   } catch (error) {
@@ -709,13 +712,10 @@ export async function runWorkflowWithContext(
     }
     // Nothing reads the calls a failed script left running either; a stopped one gets to clean up.
     await calls.close(depth === 0 ? { script: running } : {});
-    if (depth === 0) rc.diagnostics.closeScript();
     throw error;
   }
   // The result is captured, so stopping the calls the script left running cannot change it.
-  const orphaned = await calls.close();
-  if (depth === 0) rc.diagnostics.closeScript();
-  rc.diagnostics.recordOrphanedCalls(orphaned, scope);
+  rc.diagnostics.recordOrphanedCalls(await calls.close(), scope);
   return result;
 }
 

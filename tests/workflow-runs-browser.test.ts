@@ -89,6 +89,8 @@ test("details and the browser name the phase a script's agents are in when it na
   const runs = { activeRunIds: new Set([RUNNING_ID]), resumedAs: new Map<string, string>() };
 
   assert.match(formatWorkflowRunDetails(running, runs, NOW), /^Phase: Verify$/m);
+  const health = { counts: { unlistedFailures: 500 }, warnings: {}, authoring: {} };
+  assert.match(formatWorkflowRunDetails({ ...running, health }, runs, NOW), /^… 500 agents hidden$/m);
   const tui = { requestRender() {}, terminal: { rows: 45, columns: 140 } } as Pick<TUI, "requestRender" | "terminal">;
   const details = render(new WorkflowRunsBrowser({ records: [running], runs }, tui, createTestTheme(), () => {}, { now: () => NOW }), 112).join("\n");
   assert.match(details, /Phases\s+Find → Verify\s+│/);
