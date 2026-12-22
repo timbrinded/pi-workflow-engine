@@ -40,8 +40,6 @@ export class WatchedCall {
   private idle = false;
   /** A call inside this group did something: it ran an agent, replayed one, or asked a classifier. */
   private worked = false;
-  /** A slot of this group ran to its end. */
-  private ran = false;
 
   constructor(
     private readonly watch: RunawayWatch,
@@ -56,11 +54,8 @@ export class WatchedCall {
    * Run one slot of this group (a `parallel` thunk, a pipeline item's whole chain, a sub-workflow's script) as a chain
    * of its own, so the few calls each slot makes do not add up over a script's rounds of fan-outs.
    */
-  async runSlot<T>(start: () => Promise<T>): Promise<T> {
-    const chain: CallChain = { watch: this.watch, group: this, depth: this.chain.depth + 1, epoch: this.watch.admissions, length: 0 };
-    const value = await currentChain.run(chain, start);
-    this.ran = true;
-    return value;
+  runSlot<T>(start: () => Promise<T>): Promise<T> {
+    return currentChain.run({ watch: this.watch, group: this, depth: this.chain.depth + 1, epoch: this.watch.admissions, length: 0 }, start);
   }
 
   /**
@@ -69,8 +64,8 @@ export class WatchedCall {
    * counts once however many of its calls did, so one fan-out over more items than the run admits is not a loop.
    *
    * Two kinds count only toward the run's total, since a script may make one per item of a list as long as it likes and
-   * admit no agent in between: a failed classifier call it falls back from, and a group whose slots did work of their
-   * own (file reads, a computation) without a call.
+   * admit no agent in between: a failed classifier call it falls back from, and a group that made no call, since an
+   * item had nothing to run or its slots did work of their own (file reads, a computation).
    */
   settle(succeeded: boolean): boolean {
     if (this.kind === "classifier") {
@@ -85,7 +80,7 @@ export class WatchedCall {
       if (group !== undefined) group.worked = true;
       return false;
     }
-    if (succeeded && !this.idle && this.ran) {
+    if (succeeded && !this.idle) {
       this.watch.countTowardTotal();
       return true;
     }

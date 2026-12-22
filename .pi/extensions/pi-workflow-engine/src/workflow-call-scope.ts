@@ -15,6 +15,9 @@ export const ORPHAN_DRAIN_TIMEOUT_MS = 2_000;
  */
 const CALLS_AFTER_STOP = RUNAWAY_LOOP_LIMIT;
 
+/** How long it may go on making them once its run ended without it: a loop that waits between calls would take hours. */
+const CALLS_AFTER_END_MS = 60_000;
+
 /**
  * Abort reason for a call still running when its workflow's script returned or threw: nothing reads its result
  * any more, so it stops. It aborts only the scope's own calls, so a completed run stays completed.
@@ -51,7 +54,8 @@ export interface WorkflowCallScopeOptions {
  * - Once the script settled while its run goes on, nothing it left running settles for it, and no new call does: its
  *   result is captured, and code it left behind must not change it.
  * - Once nothing reads its result any more ({@link stopped}), its calls reject so that it can clean up and end. One
- *   that swallows the stop and keeps calling is parked after {@link CALLS_AFTER_STOP}: its next call never settles.
+ *   that swallows the stop and keeps calling is parked after {@link CALLS_AFTER_STOP}, or {@link CALLS_AFTER_END_MS}
+ *   after its run ended: its next call never settles.
  * - A failure, or a call that started no agent, reaches the script only after a turn of the event loop. A script that
  *   retries one in a loop would otherwise never let a timer, I/O or a stop run.
  * - A script looping on calls that start no agent is stopped ({@link RunawayWatch}).
@@ -66,6 +70,8 @@ export class WorkflowCallScope {
   /** The script settled while its run went on. */
   private closed = false;
   private callsAfterStop = 0;
+  /** When {@link close} stopped waiting for the script. */
+  private endedAt = Infinity;
   private notifyParked = (): void => {};
   /** Resolves once the script, or a sub-workflow's it may be waiting for, was parked, so it never settles. */
   private readonly parked = new Promise<void>((resolve) => {
@@ -85,6 +91,11 @@ export class WorkflowCallScope {
   private get stopped(): boolean {
     const parent = this.options.subWorkflow?.parent;
     return this.options.runSignal?.aborted === true || (parent !== undefined && (parent.closed || parent.stopped));
+  }
+
+  /** When this script, or one waiting for it, was given up on; a sub-workflow whose script never ends is not closed. */
+  private get abandonedAt(): number {
+    return Math.min(this.endedAt, this.options.subWorkflow?.parent.abandonedAt ?? Infinity);
   }
 
   /** What the scope's calls run under: its `signal`, and the scope's own once it closes. */
@@ -129,6 +140,7 @@ export class WorkflowCallScope {
       await settledWithin(ending, drainMs);
       return orphaned;
     } finally {
+      this.endedAt = performance.now();
       this.unlink();
     }
   }
@@ -143,11 +155,16 @@ export class WorkflowCallScope {
       const looped = this.options.watch.looping();
       if (looped !== undefined) this.options.onRunaway(looped);
     }
-    if (this.stopped && ++this.callsAfterStop > CALLS_AFTER_STOP) {
+    if (this.stopped && this.swallowsStop()) {
       this.park();
       return undefined;
     }
     return this.options.watch.open(kind);
+  }
+
+  /** Whether a stopped script making another call is no longer cleaning up. */
+  private swallowsStop(): boolean {
+    return ++this.callsAfterStop > CALLS_AFTER_STOP || performance.now() - this.abandonedAt > CALLS_AFTER_END_MS;
   }
 
   private park(): void {

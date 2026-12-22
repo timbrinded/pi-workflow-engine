@@ -403,7 +403,7 @@ export class RunDiagnostics {
   /** Writes the report of each fan-out still open. */
   private readonly openFanOuts = new Set<() => void>();
   private scriptClosed = false;
-  /** Errors counted when nothing awaited them, which a fan-out or the run may still attribute to a place. */
+  /** Errors already counted because nothing awaited them, or as the one that failed the run, but not yet given a slot. */
   private readonly unawaited = new WeakSet<object>();
   private listedRejections = 0;
   private readonly listedRejectionMessages = new Set<string>();
@@ -587,6 +587,8 @@ export class RunDiagnostics {
   recordRunFailure(error: unknown, location: ScriptErrorLocation | undefined): void {
     if (location !== undefined) this.failureLine = location.line;
     if (!this.isReported(error) && !this.wasUnawaited(error)) this.counts.scriptErrors++;
+    // Another promise built on the same failed one can still reject before the script is closed.
+    if (isObjectLike(error)) this.unawaited.add(error);
   }
 
   /**

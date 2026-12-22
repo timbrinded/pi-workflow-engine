@@ -207,3 +207,26 @@ test("once its scope closes, a running call never settles for the script and a n
   });
   assert.equal(lateCallStarted, false);
 });
+
+test("a stopped script that waits between its calls gets a minute after its run ended, a sub-workflow's too", async () => {
+  const run = new AbortController();
+  const options = { signal: run.signal, runSignal: run.signal, watch: new RunawayWatch(), onRunaway: () => {} };
+  const scope = new WorkflowCallScope(options);
+  const child = new WorkflowCallScope({ ...options, subWorkflow: { parent: scope } });
+  run.abort(new Error("stopped by the user"));
+  const answer = async (): Promise<string> => "answer";
+  /** Whether the script would see a call it makes now settle. */
+  const settles = async (from: WorkflowCallScope): Promise<boolean> =>
+    await Promise.race([from.call(answer).then(() => true, () => true), delay(20).then(() => false)]);
+
+  await scope.close({ drainMs: 20, script: new Promise(() => {}) });
+  assert.deepEqual([await settles(scope), await settles(child)], [true, true]);
+
+  const { now } = performance;
+  performance.now = () => now.call(performance) + 61_000;
+  try {
+    assert.deepEqual([await settles(child), await settles(scope)], [false, false]);
+  } finally {
+    performance.now = now;
+  }
+});

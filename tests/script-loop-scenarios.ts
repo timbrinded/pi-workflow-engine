@@ -28,6 +28,7 @@ export interface LoopScenario {
     readonly log?: string;
     /** The script errors the run's record names, as `<site> line <line>`. */
     readonly sites?: readonly string[];
+    readonly scriptErrors?: number;
   };
 }
 
@@ -205,6 +206,10 @@ export const LOOP_SCENARIOS: Readonly<Record<string, LoopScenario>> = {
     body: '  let bytes = 0;\n  for (let file = 0; file < 10400; file++) { const [a, b] = await api.parallel([async () => 1, async () => 2]); bytes += a + b; }\n  return [bytes, await api.agent("review", { label: "review", tools: ["read"] })];',
     expected: { value: [31200, "done"] },
   },
+  "no loop: a long list whose items mostly have nothing to fan out over": {
+    body: '  const notes = [];\n  for (let file = 0; file < 12000; file++) { const todos = file >= 11998 ? [file] : []; notes.push(...await api.parallel(todos.map((todo) => () => api.agent(String(todo), { label: "review", tools: ["read"] })))); }\n  return notes;',
+    expected: { value: ["done", "done"] },
+  },
   "a loop over fan-outs that only do work of their own": {
     body: '  const found = [];\n  while (found.length === 0) { await api.parallel([async () => 1]); }',
     expected: { failure: RUNAWAY, line: 4 },
@@ -266,6 +271,21 @@ export const REJECTION_SCENARIOS: Readonly<Record<string, LoopScenario>> = {
     body: '  const x = 1;\n  return await api.workflow("child");',
     child: '  const check = () => { throw new Error("no input"); };\n  check();',
     expected: { failure: "Error", line: 4 },
+  },
+  "a sub-workflow whose helper throws after an agent": {
+    body: '  const x = 1;\n  return await api.workflow("child");',
+    child: '  const plan = async () => JSON.parse(await api.agent("plan", { label: "plan", tools: ["read"] }));\n  return await plan();',
+    expected: { failure: "SyntaxError", line: 4 },
+  },
+  "a failed helper that two stages await": {
+    body: [
+      "  const plan = async () => { throw new TypeError('no plan'); };",
+      "  const planning = plan();",
+      "  const reviewing = (async () => (await planning).goal)();",
+      "  const goal = await planning;",
+      "  return { goal, review: await reviewing };",
+    ].join("\n"),
+    expected: { failure: "TypeError", line: 3, scriptErrors: 1 },
   },
   "parallel over something that is not an array": {
     body: "  const x = 1;\n  return await api.parallel(undefined);",

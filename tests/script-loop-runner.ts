@@ -25,6 +25,7 @@ export interface LoopReport {
   /** The run's log as it stood when the run ended. */
   readonly logs: readonly string[];
   readonly sites: readonly string[];
+  readonly scriptErrors: number;
   /** Whether something changed the run's record after the run ended. */
   readonly recordRewritten?: boolean;
   /** What the scenario raised that would have ended pi, whose process has no more to catch it than this one. */
@@ -118,6 +119,7 @@ async function run(name: string, scenario: LoopScenario): Promise<LoopReport> {
         ms: Math.round(performance.now() - from),
         stopLines: logs.filter((line) => line.startsWith("Stopped the workflow")).length,
         logs: logs.slice(-20),
+        scriptErrors: diagnostics?.counts.scriptErrors ?? 0,
         sites: (diagnostics?.scriptErrors ?? []).map((site) => `${describeScriptErrorSite(site)} line ${site.line}`),
         runawayWarnings: diagnostics?.warnings.runaway_loop ?? 0,
         ...(diagnostics?.failureLine === undefined ? {} : { line: diagnostics.failureLine }),

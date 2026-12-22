@@ -74,6 +74,7 @@ function checked(name: string, { expected }: LoopScenario): LoopReport {
   if (expected.line !== undefined) assert.equal(report.line, expected.line);
   if (expected.log !== undefined) assert.ok(report.logs.some((line) => line.startsWith(expected.log ?? "")), report.logs.join("\n"));
   if (expected.sites !== undefined) assert.deepEqual(report.sites, expected.sites);
+  if (expected.scriptErrors !== undefined) assert.equal(report.scriptErrors, expected.scriptErrors);
   assert.deepEqual(report.raised, []);
   return report;
 }
